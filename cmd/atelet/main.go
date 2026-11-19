@@ -159,7 +159,8 @@ func main() {
 	if err := serverboot.SetLogLevel(*logLevelFlag); err != nil {
 		serverboot.Fatal(ctx, "Invalid --log-level", err)
 	}
-	if _, err := preview.New(*previewFlags...); err != nil {
+	previewGates, err := preview.New(*previewFlags...)
+	if err != nil {
 		serverboot.Fatal(ctx, "Invalid --preview", err)
 	}
 	if err := pprofCfg.Validate(); err != nil {
@@ -315,6 +316,10 @@ func main() {
 		}
 		defer c.Close()
 		imageProvider = c
+		if !previewGates.IsEnabled(preview.GateImageProviderPlugin) {
+			slog.InfoContext(ctx, "The ImageProviderPlugin preview gate is off; atelet takes no new image provider leases",
+				slog.String("socket", *imageProviderSocket))
+		}
 	}
 
 	sandboxAssetCache, err := openSandboxAssetCache(ctx, *sandboxAssetCacheDir, *sandboxAssetCacheMinAge, *sandboxAssetFetchTimeout, nodepath.ActorsDir, nodepath.WorkersDir())
@@ -470,6 +475,7 @@ func main() {
 		snapshots,
 		workerService,
 		bootID,
+		previewGates,
 	)
 	store.s = wmService
 	if imageProvider != nil {
@@ -797,6 +803,7 @@ type Atelet struct {
 	bootID string
 	// checkpointTimeout is defaultCheckpointTimeout. Shortened in tests.
 	checkpointTimeout time.Duration
+	previewGates      *preview.Gates
 }
 
 // defaultCheckpointTimeout bounds a Checkpoint once it detaches from the
@@ -835,6 +842,7 @@ func NewService(
 	snapshots *snapshottracker.Tracker,
 	workers ateapi.WorkerServiceClient,
 	bootID string,
+	previewGates *preview.Gates,
 ) *Atelet {
 	wms := &Atelet{
 		workerDialer:       workerDialer,
@@ -858,6 +866,7 @@ func NewService(
 		workerActorJWTs:    newWorkerActorJWTs(workers),
 		bootID:             bootID,
 		checkpointTimeout:  defaultCheckpointTimeout,
+		previewGates:       previewGates,
 	}
 	return wms
 }
@@ -2415,7 +2424,7 @@ func (s *Atelet) releaseProviderLeases(ctx context.Context, actorUID string) {
 }
 
 func (s *Atelet) imageSource() imageSource {
-	return imageSource{cache: s.imageCache, provider: s.imageProvider, keychain: s.imageKeychain, authModes: &s.providerAuth, instruments: s.instruments}
+	return imageSource{cache: s.imageCache, provider: s.imageProvider, keychain: s.imageKeychain, authModes: &s.providerAuth, instruments: s.instruments, gates: s.previewGates}
 }
 
 // dialWorker opens (or reuses) the gRPC connection to the target worker
