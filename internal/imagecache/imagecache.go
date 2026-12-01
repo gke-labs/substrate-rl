@@ -220,8 +220,10 @@ type Store struct {
 	// which recordRequest treats as a no-op.
 	requests metric.Int64Counter
 
-	imageSF singleflight.Group
-	layerSF singleflight.Group
+	imageSF      singleflight.Group
+	layerSF      singleflight.Group
+	erofsLayerSF singleflight.Group
+	vmdkSF       singleflight.Group
 
 	// evictMu serializes EvictUnused passes (concurrent passes would fight
 	// over the same candidates for no benefit).
@@ -453,6 +455,9 @@ func (s *Store) sweepTempDirs() error {
 		if err := os.Remove(p); err != nil {
 			return fmt.Errorf("while sweeping orphaned manifest temp file %q: %w", p, err)
 		}
+	}
+	if err := s.sweepVMDKTempDirs(); err != nil {
+		return err
 	}
 	return nil
 }

@@ -65,22 +65,29 @@ func (s *Store) touchRecord(digest v1.Hash) {
 	}
 }
 
-// layerSize returns the layer's recorded allocated bytes. A layer with no
-// allocated file, from an older atelet or a failed unpack-time measurement,
-// is walked once without writing. The result is remembered until
-// SaveMeasuredSizes writes it.
+func layerEROFSSize(layerDir string) int64 {
+	if fi, err := os.Stat(filepath.Join(layerDir, layerEROFSFileName)); err == nil && fi.Mode().IsRegular() {
+		return fi.Size()
+	}
+	return 0
+}
+
+// layerSize returns the layer's recorded allocated bytes (plus any generated
+// layer.erofs image). A layer with no allocated file, from an older atelet or
+// a failed unpack-time measurement, is walked once without writing. The result
+// is remembered until SaveMeasuredSizes writes it.
 func (s *Store) layerSize(layerDir string) (int64, error) {
 	if n, ok, err := recordedLayerSize(layerDir); err != nil || ok {
-		return n, err
+		return n + layerEROFSSize(layerDir), err
 	}
 	if n, ok := s.rememberedSize(layerDir); ok {
-		return n, nil
+		return n + layerEROFSSize(layerDir), nil
 	}
 	n, err := walkLayerSize(layerDir)
 	if err != nil {
 		// A failed walk is neither remembered nor saved, so the next pass
 		// walks again. Its partial total still counts for this pass.
-		return n, err
+		return n + layerEROFSSize(layerDir), err
 	}
 	s.measuredMu.Lock()
 	if s.measured == nil {
@@ -88,7 +95,7 @@ func (s *Store) layerSize(layerDir string) (int64, error) {
 	}
 	s.measured[layerDir] = n
 	s.measuredMu.Unlock()
-	return n, nil
+	return n + layerEROFSSize(layerDir), nil
 }
 
 // SaveMeasuredSizes writes an allocated file for each layer layerSize had
@@ -314,5 +321,6 @@ func (s *Store) CacheSize() (int64, error) {
 		}
 		total += n
 	}
+	total += s.vmdkCacheSize()
 	return total, nil
 }
