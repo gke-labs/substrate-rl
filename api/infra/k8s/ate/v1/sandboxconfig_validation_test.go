@@ -94,6 +94,15 @@ func microVMAssets() map[string]AssetFile {
 	}
 }
 
+func firecrackerAssets() map[string]AssetFile {
+	a := AssetFile{URL: "gs://bucket/asset", SHA256: validSHA256}
+	return map[string]AssetFile{
+		"firecracker": a,
+		"kata-kernel": a,
+		"kata-image":  a,
+	}
+}
+
 // applyVAP installs the shipped ValidatingAdmissionPolicy + binding into the
 // envtest API server and waits for the apiserver to actually enforce it (policy
 // activation is asynchronous), confirmed by a sentinel that must be denied.
@@ -171,6 +180,59 @@ func TestSandboxConfigValidation(t *testing.T) {
 		sc: sandboxConfig("bad-microvm-novfsd", "microvm", map[string]map[string]AssetFile{"amd64": func() map[string]AssetFile {
 			m := microVMAssets()
 			delete(m, "virtiofsd")
+			return m
+		}()}),
+		wantErr: true,
+		errMsg:  "microvm SandboxConfig must define",
+	}, {
+		name:    "valid microvm with firecracker asset set",
+		sc:      sandboxConfig("ok-microvm-firecracker", "microvm", map[string]map[string]AssetFile{"amd64": firecrackerAssets()}),
+		wantErr: false,
+	}, {
+		name:    "valid microvm with chv v1 and firecracker v2",
+		sc:      withVersions(sandboxConfig("ok-microvm-chv-and-fc", "microvm", map[string]map[string]AssetFile{"amd64": microVMAssets()}), sandboxVersion("v2", map[string]map[string]AssetFile{"amd64": firecrackerAssets()})),
+		wantErr: false,
+	}, {
+		name: "microvm firecracker missing kata-image",
+		sc: sandboxConfig("bad-fc-no-image", "microvm", map[string]map[string]AssetFile{"amd64": func() map[string]AssetFile {
+			m := firecrackerAssets()
+			delete(m, "kata-image")
+			return m
+		}()}),
+		wantErr: true,
+		errMsg:  "microvm SandboxConfig must define",
+	}, {
+		name: "microvm firecracker missing kata-kernel",
+		sc: sandboxConfig("bad-fc-no-kernel", "microvm", map[string]map[string]AssetFile{"amd64": func() map[string]AssetFile {
+			m := firecrackerAssets()
+			delete(m, "kata-kernel")
+			return m
+		}()}),
+		wantErr: true,
+		errMsg:  "microvm SandboxConfig must define",
+	}, {
+		name: "microvm mixing firecracker and virtiofsd",
+		sc: sandboxConfig("bad-fc-with-vfsd", "microvm", map[string]map[string]AssetFile{"amd64": func() map[string]AssetFile {
+			m := firecrackerAssets()
+			m["virtiofsd"] = AssetFile{URL: "gs://bucket/asset", SHA256: validSHA256}
+			return m
+		}()}),
+		wantErr: true,
+		errMsg:  "microvm SandboxConfig must define",
+	}, {
+		name: "microvm mixing firecracker and cloud-hypervisor",
+		sc: sandboxConfig("bad-fc-with-chv", "microvm", map[string]map[string]AssetFile{"amd64": func() map[string]AssetFile {
+			m := firecrackerAssets()
+			m["cloud-hypervisor"] = AssetFile{URL: "gs://bucket/asset", SHA256: validSHA256}
+			return m
+		}()}),
+		wantErr: true,
+		errMsg:  "microvm SandboxConfig must define",
+	}, {
+		name: "microvm mixing all five runtime assets",
+		sc: sandboxConfig("bad-chv-with-fc", "microvm", map[string]map[string]AssetFile{"amd64": func() map[string]AssetFile {
+			m := microVMAssets()
+			m["firecracker"] = AssetFile{URL: "gs://bucket/asset", SHA256: validSHA256}
 			return m
 		}()}),
 		wantErr: true,
@@ -350,22 +412,32 @@ func TestShippedSandboxConfigManifests(t *testing.T) {
 	ctx := t.Context()
 	applyVAP(t, ctx)
 
-	for _, path := range []string{
-		"../../../../../manifests/ate-install/sandboxconfig-gvisor.yaml",
-		"../../../../../manifests/ate-install/sandboxconfig-microvm.yaml.tmpl",
+	for _, tc := range []struct {
+		path        string
+		wantDefault bool
+	}{
+		{path: "../../../../../manifests/ate-install/sandboxconfig-gvisor.yaml", wantDefault: true},
+		{path: "../../../../../manifests/ate-install/sandboxconfig-microvm.yaml.tmpl", wantDefault: true},
+		{path: "../../../../../manifests/ate-install/sandboxconfig-firecracker.yaml.tmpl", wantDefault: false},
 	} {
-		t.Run(path, func(t *testing.T) {
-			raw, err := os.ReadFile(path)
+		t.Run(tc.path, func(t *testing.T) {
+			raw, err := os.ReadFile(tc.path)
 			if err != nil {
 				t.Fatalf("read manifest: %v", err)
 			}
-			raw = []byte(strings.NewReplacer("${BUCKET_SCHEME}", "s3", "${BUCKET_NAME}", "test-bucket", "${ASSET_BUCKET_NAME}", "test-bucket").Replace(string(raw)))
+			raw = []byte(strings.NewReplacer(
+				"${BUCKET_SCHEME}", "s3",
+				"${BUCKET_NAME}", "test-bucket",
+				"${ASSET_BUCKET_NAME}", "test-bucket",
+				"${FIRECRACKER_SHA256}", validSHA256,
+			).Replace(string(raw)))
 			sc := &SandboxConfig{}
 			if err := yaml.UnmarshalStrict(raw, sc); err != nil {
 				t.Fatalf("decode manifest: %v", err)
 			}
-			if sc.Annotations[SandboxConfigClassDefaultAnnotation] != "true" {
-				t.Errorf("manifest is not annotated %s=true", SandboxConfigClassDefaultAnnotation)
+			isDefault := sc.Annotations[SandboxConfigClassDefaultAnnotation] == "true"
+			if isDefault != tc.wantDefault {
+				t.Errorf("manifest %s=%v, want %v", SandboxConfigClassDefaultAnnotation, isDefault, tc.wantDefault)
 			}
 			if err := k8sClient.Create(ctx, sc); err != nil {
 				t.Fatalf("Create() unexpected error: %v", err)

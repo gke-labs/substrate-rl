@@ -29,8 +29,9 @@ var deployCmd = &cobra.Command{
 
 // Command paths the deploy subcommands bind their flags to.
 const (
-	deployAteSystemPath     = "deploy ate-system"
-	deploySandboxConfigPath = "deploy sandboxconfig"
+	deployAteSystemPath                = "deploy ate-system"
+	deploySandboxConfigPath            = "deploy sandboxconfig"
+	deployFirecrackerSandboxConfigPath = "deploy firecracker-sandboxconfig"
 )
 
 // deployOptions reads the settings deploy ate-system owns.
@@ -196,6 +197,20 @@ var deploySandboxConfigCmd = &cobra.Command{
 	},
 }
 
+var deployFirecrackerSandboxConfigCmd = &cobra.Command{
+	Use:   "firecracker-sandboxconfig",
+	Short: "Stage amd64 Firecracker and Kata guest assets and apply the firecracker SandboxConfig",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		r := env.Cfg.Resolved()
+		return env.DeployFirecrackerSandboxConfig(cmd.Context(), steps.FirecrackerOptions{
+			BinaryPath: r.String("firecracker.binary"),
+			BinaryURL:  r.String("firecracker.url"),
+			SHA256:     r.String("firecracker.sha256"),
+		})
+	},
+}
+
 var deployPostgresCmd = &cobra.Command{
 	Use:   "postgres",
 	Short: "Deploy the single-replica PostgreSQL StatefulSet",
@@ -221,6 +236,7 @@ func init() {
 		deployAtenetCmd,
 		deployPodCertControllerCmd,
 		deploySandboxConfigCmd,
+		deployFirecrackerSandboxConfigCmd,
 		deployPostgresCmd,
 	)
 
@@ -237,8 +253,27 @@ func init() {
 			Commands: []string{deployAteSystemPath, deploySandboxConfigPath},
 			Usage:    "Default SandboxConfigs to install (comma-separated: gvisor, microvm; default: gvisor,microvm)",
 		},
+		config.Setting{
+			Key: "firecracker.binary", Env: "ATE_FIRECRACKER_BINARY", Flag: "firecracker-binary",
+			Kind: config.KindString, Default: "",
+			Commands: []string{deployFirecrackerSandboxConfigPath},
+			Usage:    "Path to a local amd64 Firecracker binary to stage",
+		},
+		config.Setting{
+			Key: "firecracker.url", Env: "ATE_FIRECRACKER_URL", Flag: "firecracker-url",
+			Kind: config.KindString, Default: "",
+			Commands: []string{deployFirecrackerSandboxConfigPath},
+			Usage:    "URL of an amd64 Firecracker binary or .tgz release archive to download",
+		},
+		config.Setting{
+			Key: "firecracker.sha256", Env: "ATE_FIRECRACKER_SHA256", Flag: "firecracker-sha256",
+			Kind: config.KindString, Default: "",
+			Commands: []string{deployFirecrackerSandboxConfigPath},
+			Usage:    "Optional expected SHA-256 hex digest of the Firecracker binary",
+		},
 	)
 	config.BindCommandFlags(deployAteSystemPath, deployAteSystemCmd.Flags())
 	config.BindCommandFlags(deploySandboxConfigPath, deploySandboxConfigCmd.Flags())
+	config.BindCommandFlags(deployFirecrackerSandboxConfigPath, deployFirecrackerSandboxConfigCmd.Flags())
 	deployAteSystemCmd.Flags().Lookup("setup-csi").NoOptDefVal = "none"
 }
