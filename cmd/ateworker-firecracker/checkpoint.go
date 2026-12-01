@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/fc"
@@ -156,13 +157,14 @@ func (s *AteWorkerService) preparePausedGuest(
 	if hosted != nil {
 		s.readFinal(ctx, hosted)
 	}
-	// Non-MEMORY checkpoints discard guest RAM, so cleanly unmount ext4 volumes before pausing.
-	if !includesMemory(scope) && ra.guestAgent != nil {
-		dctx, dcancel := context.WithTimeout(ctx, 10*time.Second)
-		if derr := ra.guestAgent.DestroySandbox(dctx); derr != nil {
-			slog.WarnContext(ctx, "DestroySandbox before cold-fidelity checkpoint failed", slog.Any("err", derr))
+	// Non-MEMORY checkpoints discard guest RAM, so stop writers and sync ext4 before pausing.
+	if !includesMemory(scope) {
+		if ra.guestAgent == nil {
+			return nil, nil, nil, fmt.Errorf("no guest agent connection to flush filesystems for actor %s", actorUID)
 		}
-		dcancel()
+		if err := flushGuestBeforeColdCheckpoint(ctx, ra.guestAgent, ra.workloadIDs); err != nil {
+			return nil, nil, nil, err
+		}
 	}
 
 	client := fc.NewClient(ra.apiSocket)
@@ -174,6 +176,43 @@ func (s *AteWorkerService) preparePausedGuest(
 		return nil, nil, nil, fmt.Errorf("while pausing guest: %w", pauseErr)
 	}
 	return hosted, ra, client, nil
+}
+
+const coldCheckpointFlushTimeout = 15 * time.Second
+
+type coldCheckpointAgent interface {
+	guestContainerRunner
+	guestSignaler
+	DestroySandbox(ctx context.Context) error
+}
+
+// DestroySandbox alone leaves recent ext4 writes in guest page cache, so stop
+// workloads and invoke global sync(2) via a 1-shot helper before pausing.
+func flushGuestBeforeColdCheckpoint(ctx context.Context, ac coldCheckpointAgent, workloadIDs []string) error {
+	fctx, cancel := context.WithTimeout(ctx, coldCheckpointFlushTimeout)
+	defer cancel()
+	for _, wid := range workloadIDs {
+		_ = ac.SignalProcess(fctx, wid, wid, uint32(syscall.SIGKILL))
+	}
+	for _, wid := range workloadIDs {
+		_, _ = ac.WaitProcess(fctx, wid, wid)
+		if err := ac.RemoveContainer(fctx, wid, 5); err != nil {
+			slog.WarnContext(ctx, "RemoveContainer before cold-fidelity checkpoint failed",
+				slog.String("workload", wid), slog.Any("err", err))
+		}
+	}
+	if err := runGuestOverlayHelper(fctx, ac, guestOverlayHelperSpec{
+		role:    "sync",
+		cid:     nextGuestHelperCID("checkpoint-sync"),
+		args:    []string{"/bin/sh", "-euc", "sync"},
+		timeout: coldCheckpointFlushTimeout,
+	}); err != nil {
+		return fmt.Errorf("while flushing guest filesystems before checkpoint: %w", err)
+	}
+	if err := ac.DestroySandbox(fctx); err != nil {
+		slog.WarnContext(ctx, "DestroySandbox before cold-fidelity checkpoint failed", slog.Any("err", err))
+	}
+	return nil
 }
 
 func (s *AteWorkerService) captureCheckpointArtifacts(

@@ -49,14 +49,24 @@ const (
 	sysInfoOverlayBase     = "/run/kata-containers/sysinfo-overlay"
 )
 
-type guestSystemInfoAgent interface {
-	CopyFile(ctx context.Context, req *agentpb.CopyFileRequest) error
+type guestContainerRunner interface {
 	CreateContainer(ctx context.Context, req *agentpb.CreateContainerRequest) error
 	CloseStdin(ctx context.Context, containerID, execID string) error
 	StartContainer(ctx context.Context, containerID string) error
 	WaitProcess(ctx context.Context, containerID, execID string) (int32, error)
 	RemoveContainer(ctx context.Context, containerID string, timeout uint32) error
 	ReadStderr(ctx context.Context, containerID, execID string, max uint32) ([]byte, error)
+}
+
+type guestSystemInfoAgent interface {
+	CopyFile(ctx context.Context, req *agentpb.CopyFileRequest) error
+	guestContainerRunner
+}
+
+var guestHelperSeq atomic.Uint64
+
+func nextGuestHelperCID(prefix string) string {
+	return fmt.Sprintf("%s-%x-%d", prefix, time.Now().UnixNano(), guestHelperSeq.Add(1))
 }
 
 func hasSystemInfoVolumes(containers []*ateworkerpb.Container) bool {
@@ -89,7 +99,6 @@ type systemInfoSyncer struct {
 	inPlace  bool
 	sentDirs map[string]bool
 	sentSums map[string][32]byte
-	seq      atomic.Uint64
 }
 
 func newSystemInfoSyncer(rootsDir string, volumes []string, inPlace bool) *systemInfoSyncer {
@@ -196,7 +205,7 @@ func (s *systemInfoSyncer) syncInPlaceLocked(ctx context.Context, ac guestSystem
 	for i, f := range staged {
 		rels[i] = f.rel
 	}
-	cid := fmt.Sprintf("sysinfo-sync-%d", s.seq.Add(1))
+	cid := nextGuestHelperCID("sysinfo-sync")
 	if err := runInPlaceSysInfoHelper(ctx, ac, cid, rels); err != nil {
 		return err
 	}
@@ -285,14 +294,22 @@ for rel in "$@"; do
   rm -f "/mnt/.sysinfo-stage/$rel"
 done`
 
-func buildInPlaceSysInfoRequest(cid string, rels []string) *agentpb.CreateContainerRequest {
-	overlayDir := sysInfoOverlayBase + "/" + cid
+type guestOverlayHelperSpec struct {
+	role        string
+	cid         string
+	args        []string
+	extraMounts []*agentpb.Mount
+	timeout     time.Duration
+}
+
+func buildGuestOverlayHelperRequest(h guestOverlayHelperSpec) *agentpb.CreateContainerRequest {
+	// Reuse one non-volatile tmpfs overlay dir per role to avoid leaking dirs across rotations
+	// or hitting EINVAL from persisted incompat/volatile across snapshot generations.
+	overlayDir := sysInfoOverlayBase + "/" + h.role
 	upperDir := overlayDir + "/upper"
 	workDir := overlayDir + "/work"
-	helperRoot := path.Join(ocispec.GuestSharedDir, sysInfoRootDirName, cid)
+	helperRoot := path.Join(ocispec.GuestSharedDir, sysInfoRootDirName, h.cid)
 
-	// Mount a dedicated writable overlay over "/" so Kata's pivot_rootfs operates on a
-	// non-"/" mount and can create /mnt without EROFS on the read-only DAX rootfs.
 	storages := []*agentpb.Storage{{
 		Driver: "overlayfs",
 		Source: "overlay",
@@ -308,27 +325,27 @@ func buildInPlaceSysInfoRequest(cid string, rels []string) *agentpb.CreateContai
 			"upperdir=" + upperDir,
 			"workdir=" + workDir,
 			"index=off",
-			"volatile",
 		},
 		MountPoint: helperRoot,
 	}}
-	args := append([]string{"/bin/sh", "-euc", inPlaceCopyScript, "--"}, rels...)
+	mounts := []*agentpb.Mount{
+		{Destination: "/proc", Type: "proc", Source: "proc"},
+		{Destination: "/dev", Type: "tmpfs", Source: "tmpfs", Options: []string{"nosuid", "strictatime", "mode=755", "size=65536k"}},
+	}
+	mounts = append(mounts, h.extraMounts...)
 	spec := &agentpb.Spec{
 		Version: "1.0.2",
 		Root:    &agentpb.Root{Path: helperRoot, Readonly: false},
 		Process: &agentpb.Process{
-			User: &agentpb.User{UID: 0, GID: 0},
-			Cwd:  "/",
-			Env:  []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"},
-			Args: args,
+			User:         &agentpb.User{UID: 0, GID: 0},
+			Cwd:          "/",
+			Env:          []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"},
+			Args:         h.args,
+			Capabilities: &agentpb.LinuxCapabilities{},
 		},
-		Mounts: []*agentpb.Mount{
-			{Destination: "/proc", Type: "proc", Source: "proc"},
-			{Destination: "/dev", Type: "tmpfs", Source: "tmpfs", Options: []string{"nosuid", "strictatime", "mode=755", "size=65536k"}},
-			{Destination: "/mnt", Type: "bind", Source: ocispec.GuestSharedDir, Options: []string{"rbind", "rw"}},
-		},
+		Mounts: mounts,
 		Linux: &agentpb.Linux{
-			CgroupsPath: "/sysinfo-sync/" + cid,
+			CgroupsPath: "/sysinfo-sync/" + h.cid,
 			Namespaces: []*agentpb.LinuxNamespace{
 				{Type: "mount"},
 				{Type: "pid"},
@@ -338,41 +355,53 @@ func buildInPlaceSysInfoRequest(cid string, rels []string) *agentpb.CreateContai
 		},
 	}
 	return &agentpb.CreateContainerRequest{
-		ContainerId: cid,
-		ExecId:      cid,
+		ContainerId: h.cid,
+		ExecId:      h.cid,
 		OCI:         spec,
 		Storages:    storages,
 	}
 }
 
-func runInPlaceSysInfoHelper(ctx context.Context, ac guestSystemInfoAgent, cid string, rels []string) error {
-	hctx, cancel := context.WithTimeout(ctx, sysInfoHelperTimeout)
+func runGuestOverlayHelper(ctx context.Context, ac guestContainerRunner, h guestOverlayHelperSpec) error {
+	hctx, cancel := context.WithTimeout(ctx, h.timeout)
 	defer cancel()
 
-	if err := ac.CreateContainer(hctx, buildInPlaceSysInfoRequest(cid, rels)); err != nil {
-		return fmt.Errorf("creating system-info helper %q: %w", cid, err)
+	if err := ac.CreateContainer(hctx, buildGuestOverlayHelperRequest(h)); err != nil {
+		return fmt.Errorf("creating %s helper %q: %w", h.role, h.cid, err)
 	}
 	defer func() {
 		rmCtx, rmCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer rmCancel()
-		_ = ac.RemoveContainer(rmCtx, cid, 5)
+		_ = ac.RemoveContainer(rmCtx, h.cid, 5)
 	}()
 
-	if err := ac.CloseStdin(hctx, cid, cid); err != nil {
-		return fmt.Errorf("closing stdin of system-info helper %q: %w", cid, err)
+	if err := ac.CloseStdin(hctx, h.cid, h.cid); err != nil {
+		return fmt.Errorf("closing stdin of %s helper %q: %w", h.role, h.cid, err)
 	}
-	if err := ac.StartContainer(hctx, cid); err != nil {
-		return fmt.Errorf("starting system-info helper %q: %w", cid, err)
+	if err := ac.StartContainer(hctx, h.cid); err != nil {
+		return fmt.Errorf("starting %s helper %q: %w", h.role, h.cid, err)
 	}
-	status, err := ac.WaitProcess(hctx, cid, cid)
+	status, err := ac.WaitProcess(hctx, h.cid, h.cid)
 	if err != nil {
-		return fmt.Errorf("waiting for system-info helper %q: %w", cid, err)
+		return fmt.Errorf("waiting for %s helper %q: %w", h.role, h.cid, err)
 	}
 	if status != 0 {
-		errOut, _ := ac.ReadStderr(hctx, cid, cid, 4096)
-		return fmt.Errorf("system-info helper %q exited with status %d: %s", cid, status, strings.TrimSpace(string(errOut)))
+		errOut, _ := ac.ReadStderr(hctx, h.cid, h.cid, 4096)
+		return fmt.Errorf("%s helper %q exited with status %d: %s", h.role, h.cid, status, strings.TrimSpace(string(errOut)))
 	}
 	return nil
+}
+
+func runInPlaceSysInfoHelper(ctx context.Context, ac guestContainerRunner, cid string, rels []string) error {
+	return runGuestOverlayHelper(ctx, ac, guestOverlayHelperSpec{
+		role: "sysinfo",
+		cid:  cid,
+		args: append([]string{"/bin/sh", "-euc", inPlaceCopyScript, "--"}, rels...),
+		extraMounts: []*agentpb.Mount{
+			{Destination: "/mnt", Type: "bind", Source: ocispec.GuestSharedDir, Options: []string{"rbind", "rw"}},
+		},
+		timeout: sysInfoHelperTimeout,
+	})
 }
 
 func (s *systemInfoSyncer) readIfChanged(hostPath, guestPath string) ([]byte, [32]byte, bool, error) {

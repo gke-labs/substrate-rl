@@ -32,7 +32,7 @@ const (
 	ImageFormatVmdk = "Vmdk"
 	IOEngineSync    = "Sync"
 
-	GuestImagePmemID = "guest-image"
+	GuestImagePmemID = "guest_image"
 	DefaultIfaceID   = "eth0"
 	DefaultGuestCID  = 3
 )

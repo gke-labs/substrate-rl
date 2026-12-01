@@ -103,7 +103,7 @@ func TestConfigureAndStartSchema(t *testing.T) {
 		"/machine-config",
 		"/boot-source",
 		"/serial",
-		"/pmem/guest-image",
+		"/pmem/guest_image",
 		"/drives/etc",
 		"/drives/lower0",
 		"/drives/upper",
@@ -122,7 +122,14 @@ func TestConfigureAndStartSchema(t *testing.T) {
 		}
 	}
 
-	// Verify /pmem/guest-image has root_device=false and read_only=true.
+	// Verify /pmem/guest_image has alphanumeric+underscore ID, root_device=false, read_only=true.
+	for _, id := range []string{GuestImagePmemID, DefaultIfaceID} {
+		for _, r := range id {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_') {
+				t.Errorf("Firecracker API resource ID %q contains disallowed char %q", id, r)
+			}
+		}
+	}
 	pmemBody := (*reqs)[3].body
 	if pmemBody["root_device"] != false || pmemBody["read_only"] != true {
 		t.Errorf("unexpected /pmem body: %+v", pmemBody)

@@ -583,7 +583,7 @@ func (d *actorDisks) driveIDs() []string {
 
 func (d *actorDisks) guestMounts(hasSystemInfo bool) []*agentpb.Storage {
 	var out []*agentpb.Storage
-	// guest-image is attached via /pmem (/dev/pmem0), so the first virtio-blk drive is /dev/vda.
+	// guest_image is attached via /pmem (/dev/pmem0), so the first virtio-blk drive is /dev/vda.
 	nextDisk := 0
 	takeDev := func() string {
 		dev := guestDiskPath(nextDisk)

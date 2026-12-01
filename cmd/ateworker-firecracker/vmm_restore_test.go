@@ -17,27 +17,34 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/containerd/ttrpc"
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/child"
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/fc"
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/kata"
+	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/third_party/kata/agentpb"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/ateworker"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func TestBootArgs(t *testing.T) {
@@ -330,5 +337,229 @@ func TestRestoreGuestReadyErrorAndWaitHelpers(t *testing.T) {
 	files, err := listFiles(dir)
 	if err != nil || len(files) != 1 || files[0] != "a.bin" {
 		t.Errorf("listFiles = (%v, %v), want [a.bin]", files, err)
+	}
+}
+
+func TestConfigureAndDialColdVMStopsProcOnError(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "fc.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"fault_message":"bad config"}`, http.StatusBadRequest)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close(); _ = ln.Close() })
+
+	proc, err := child.Start(exec.Command("sleep", "60"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proc.Stop)
+
+	svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
+	disks := &actorDisks{etc: "/tmp/etc", upper: "/tmp/upper"}
+	if _, err := svc.configureAndDialColdVM(context.Background(), "actor-1", proc, fc.NewClient(sock), "/k", "/img", 1, 128, disks); err == nil {
+		t.Fatal("expected ConfigureAndStart error")
+	}
+	if !proc.Stopped() {
+		t.Error("expected fcProc.Stop() on ConfigureAndStart error")
+	}
+	select {
+	case <-proc.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("child process was not reaped after Stop")
+	}
+}
+
+type testVsockListener struct {
+	addr      net.Addr
+	conns     chan net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (l *testVsockListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *testVsockListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *testVsockListener) Addr() net.Addr { return l.addr }
+
+func TestReconnectAndSyncRestoredGuestClosesAgentOnError(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "clh.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := ttrpc.NewServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Register("grpc.AgentService", map[string]ttrpc.Method{
+		"ReseedRandomDev": func(_ context.Context, unmarshal func(any) error) (any, error) {
+			var req agentpb.ReseedRandomDevRequest
+			if err := unmarshal(&req); err != nil {
+				return nil, err
+			}
+			return &emptypb.Empty{}, nil
+		},
+		"SetGuestDateTime": func(_ context.Context, unmarshal func(any) error) (any, error) {
+			var req agentpb.SetGuestDateTimeRequest
+			_ = unmarshal(&req)
+			return nil, errors.New("clock rejected")
+		},
+	})
+	tln := &testVsockListener{addr: ln.Addr(), conns: make(chan net.Conn, 4), closed: make(chan struct{})}
+	go func() { _ = srv.Serve(context.Background(), tln) }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				br := bufio.NewReader(conn)
+				if _, err := br.ReadString('\n'); err != nil {
+					_ = conn.Close()
+					return
+				}
+				_, _ = fmt.Fprintf(conn, "OK 10000\n")
+				tln.conns <- conn
+			}(c)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close(); _ = srv.Close(); _ = tln.Close() })
+
+	svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
+	_, _, err = svc.reconnectAndSyncRestoredGuest(context.Background(), actorBootParams{actorUID: "actor-1"}, sock, nil, nil)
+	if apierror.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "clock rejected") {
+		t.Fatalf("expected Unavailable wrapping clock error (no nil deref), got %v", err)
+	}
+}
+
+type fakeColdCheckpointAgent struct {
+	mu         sync.Mutex
+	calls      []string
+	lastHelper *agentpb.CreateContainerRequest
+	syncStatus int32
+	syncStderr []byte
+	destroyed  bool
+}
+
+func (f *fakeColdCheckpointAgent) SignalProcess(_ context.Context, cid, _ string, sig uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fmt.Sprintf("Signal:%s:%d", cid, sig))
+	return nil
+}
+
+func (f *fakeColdCheckpointAgent) WaitProcess(_ context.Context, cid, _ string) (int32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "Wait:"+cid)
+	if strings.HasPrefix(cid, "checkpoint-sync-") {
+		return f.syncStatus, nil
+	}
+	return 0, nil
+}
+
+func (f *fakeColdCheckpointAgent) RemoveContainer(_ context.Context, cid string, _ uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "Remove:"+cid)
+	return nil
+}
+
+func (f *fakeColdCheckpointAgent) CreateContainer(_ context.Context, req *agentpb.CreateContainerRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "Create:"+req.ContainerId)
+	f.lastHelper = req
+	return nil
+}
+
+func (f *fakeColdCheckpointAgent) CloseStdin(_ context.Context, cid, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "CloseStdin:"+cid)
+	return nil
+}
+
+func (f *fakeColdCheckpointAgent) StartContainer(_ context.Context, cid string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "Start:"+cid)
+	return nil
+}
+
+func (f *fakeColdCheckpointAgent) ReadStderr(_ context.Context, _, _ string, _ uint32) ([]byte, error) {
+	return f.syncStderr, nil
+}
+
+func (f *fakeColdCheckpointAgent) DestroySandbox(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "DestroySandbox")
+	f.destroyed = true
+	return nil
+}
+
+func TestFlushGuestBeforeColdCheckpoint(t *testing.T) {
+	ac := &fakeColdCheckpointAgent{}
+	if err := flushGuestBeforeColdCheckpoint(context.Background(), ac, []string{"ctr-app", "ctr-sidecar"}); err != nil {
+		t.Fatalf("flushGuestBeforeColdCheckpoint: %v", err)
+	}
+	if ac.lastHelper == nil {
+		t.Fatal("expected sync helper container to run")
+	}
+	cid := ac.lastHelper.ContainerId
+	if !strings.HasPrefix(cid, "checkpoint-sync-") {
+		t.Errorf("unexpected sync helper cid %q", cid)
+	}
+	if ac.lastHelper.OCI.Process.Capabilities == nil {
+		t.Error("sync helper Capabilities must be non-nil")
+	}
+	if !slices.Equal(ac.lastHelper.OCI.Process.Args, []string{"/bin/sh", "-euc", "sync"}) {
+		t.Errorf("sync helper args = %v", ac.lastHelper.OCI.Process.Args)
+	}
+	if slices.Contains(ac.lastHelper.Storages[0].Options, "volatile") {
+		t.Errorf("sync helper overlayfs must not use volatile: %v", ac.lastHelper.Storages[0].Options)
+	}
+	for _, m := range ac.lastHelper.OCI.Mounts {
+		if m.Destination == "/mnt" {
+			t.Errorf("sync helper should not bind-mount /mnt")
+		}
+	}
+	wantCalls := []string{
+		fmt.Sprintf("Signal:ctr-app:%d", syscall.SIGKILL),
+		fmt.Sprintf("Signal:ctr-sidecar:%d", syscall.SIGKILL),
+		"Wait:ctr-app", "Remove:ctr-app",
+		"Wait:ctr-sidecar", "Remove:ctr-sidecar",
+		"Create:" + cid, "CloseStdin:" + cid, "Start:" + cid, "Wait:" + cid, "Remove:" + cid,
+		"DestroySandbox",
+	}
+	if !slices.Equal(ac.calls, wantCalls) {
+		t.Errorf("calls = %v, want %v", ac.calls, wantCalls)
+	}
+
+	// Sync helper failure must fail the checkpoint rather than silently emit unflushed ext4.
+	failAC := &fakeColdCheckpointAgent{syncStatus: 1, syncStderr: []byte("io error")}
+	err := flushGuestBeforeColdCheckpoint(context.Background(), failAC, []string{"ctr-app"})
+	if err == nil || !strings.Contains(err.Error(), "io error") {
+		t.Fatalf("expected sync failure error, got %v", err)
+	}
+	if failAC.destroyed {
+		t.Error("expected DestroySandbox not to run after sync helper failure")
 	}
 }

@@ -185,7 +185,7 @@ func TestPrepareActorDisksVMDKAndGuestMounts(t *testing.T) {
 		t.Errorf("unexpected driveOverrides: %+v", overrides)
 	}
 
-	// Verify /dev/vda is etc (guest-image is /dev/pmem0) and single shared upper.ext4 backs both overlays.
+	// Verify /dev/vda is etc (guest_image is /dev/pmem0) and single shared upper.ext4 backs both overlays.
 	mounts := disks.guestMounts(true)
 	if mounts[0].Source != "/dev/vda" || mounts[0].Fstype != "erofs" || mounts[0].MountPoint != guestBlkBaseDir+"/etc" {
 		t.Errorf("mounts[0] = %+v, want /dev/vda etc erofs", mounts[0])

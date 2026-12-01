@@ -292,7 +292,7 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 	fcBin, kernel, image string,
 	vcpus, memMiB int,
 	disks *actorDisks,
-) (fcProc *child.Process, apiSocket string, ac *kata.AgentClient, retErr error) {
+) (_ *child.Process, _ string, _ *kata.AgentClient, retErr error) {
 	leaf, err := cgroup.OpenActorLeaf(p.actorUID, p.size.MilliCPU, s.leafMemoryHigh(p.size.MemoryBytes))
 	if err != nil {
 		return nil, "", nil, err
@@ -302,18 +302,33 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 		return nil, "", nil, fmt.Errorf("while building tap: %w", err)
 	}
 
-	var client *fc.Client
-	fcProc, client, apiSocket, err = launchFirecracker(ctx, s.selfExe, fcBin, p.actorUID, s.sandboxNetNS(p.actorUID), leaf.SysProcAttr())
+	fcProc, client, apiSocket, err := launchFirecracker(ctx, s.selfExe, fcBin, p.actorUID, s.sandboxNetNS(p.actorUID), leaf.SysProcAttr())
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("while launching firecracker: %w", err)
 	}
+	ac, err := s.configureAndDialColdVM(ctx, p.actorUID, fcProc, client, kernel, image, vcpus, memMiB, disks)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return fcProc, apiSocket, ac, nil
+}
+
+func (s *AteWorkerService) configureAndDialColdVM(
+	ctx context.Context,
+	actorUID string,
+	fcProc *child.Process,
+	client *fc.Client,
+	kernel, image string,
+	vcpus, memMiB int,
+	disks *actorDisks,
+) (_ *kata.AgentClient, retErr error) {
 	defer func() {
 		if retErr != nil {
 			fcProc.Stop()
 		}
 	}()
 
-	vsockPath := kata.VsockSocketPath(p.actorUID)
+	vsockPath := kata.VsockSocketPath(actorUID)
 	pmems := []fc.Pmem{{ID: fc.GuestImagePmemID, PathOnHost: image, RootDevice: false, ReadOnly: true}}
 	if err := client.ConfigureAndStart(ctx, fc.BootConfig{
 		Kernel:    kernel,
@@ -326,16 +341,16 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 		GuestMAC:  actorGuestMAC,
 		VsockPath: vsockPath,
 		Balloon:   defaultBalloonConfig(),
-		Serial:    defaultSerialConfig(p.actorUID),
+		Serial:    defaultSerialConfig(actorUID),
 	}); err != nil {
-		return nil, "", nil, fmt.Errorf("while starting firecracker VM: %w", err)
+		return nil, fmt.Errorf("while starting firecracker VM: %w", err)
 	}
 
-	ac, err = dialBootedAgent(ctx, p.actorUID, vsockPath, fcProc.Done())
+	ac, err := dialBootedAgent(ctx, actorUID, vsockPath, fcProc.Done())
 	if err != nil {
-		return nil, "", nil, err
+		return nil, err
 	}
-	return fcProc, apiSocket, ac, nil
+	return ac, nil
 }
 
 func (s *AteWorkerService) publishRunningActor(

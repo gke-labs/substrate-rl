@@ -322,7 +322,7 @@ func (s *AteWorkerService) reconnectAndSyncRestoredGuest(
 	vsockPath string,
 	stopped <-chan struct{},
 	egress *atunnel.ActorEgress,
-) (guestAC *kata.AgentClient, syncer *systemInfoSyncer, retErr error) {
+) (_ *kata.AgentClient, _ *systemInfoSyncer, retErr error) {
 	guestAC, err := dialAgentAfterRestore(ctx, vsockPath, stopped, vsockResetReseedAttempts)
 	if err != nil {
 		return nil, nil, err
@@ -337,7 +337,7 @@ func (s *AteWorkerService) reconnectAndSyncRestoredGuest(
 		return nil, nil, restoreGuestReadyError(ctx, "stepping restored guest clock", err)
 	}
 	// Restore uses in-place SystemInfo overwrite so pre-snapshot held FDs observe updated files.
-	syncer = newOptionalSystemInfoSyncer(p.actorDirs, p.containers, true)
+	syncer := newOptionalSystemInfoSyncer(p.actorDirs, p.containers, true)
 	if syncer != nil {
 		if err := syncer.Sync(ctx, guestAC); err != nil {
 			return nil, nil, restoreGuestReadyError(ctx, "syncing system-info after restore", err)

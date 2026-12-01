@@ -170,9 +170,16 @@ func TestSystemInfoInPlaceHelperFlow(t *testing.T) {
 	if ac.lastHelper == nil {
 		t.Fatal("expected helper container to run")
 	}
-	wantRoot := path.Join(ocispec.GuestSharedDir, sysInfoRootDirName, "sysinfo-sync-1")
+	firstCID := ac.lastHelper.ContainerId
+	if !strings.HasPrefix(firstCID, "sysinfo-sync-") {
+		t.Fatalf("unexpected helper cid %q", firstCID)
+	}
+	wantRoot := path.Join(ocispec.GuestSharedDir, sysInfoRootDirName, firstCID)
 	if ac.lastHelper.OCI.Root.Path != wantRoot || ac.lastHelper.OCI.Root.Readonly {
 		t.Errorf("unexpected helper root: %+v, want Path=%q Readonly=false", ac.lastHelper.OCI.Root, wantRoot)
+	}
+	if ac.lastHelper.OCI.Process.Capabilities == nil {
+		t.Errorf("helper OCI Process.Capabilities must be non-nil for Kata 4.3.1")
 	}
 	if len(ac.lastHelper.Storages) != 1 {
 		t.Fatalf("expected 1 overlayfs storage on helper container, got %d", len(ac.lastHelper.Storages))
@@ -181,11 +188,14 @@ func TestSystemInfoInPlaceHelperFlow(t *testing.T) {
 	if st.Driver != "overlayfs" || st.Fstype != "overlay" || st.MountPoint != wantRoot {
 		t.Errorf("unexpected helper storage: %+v", st)
 	}
-	wantOverlayDir := sysInfoOverlayBase + "/sysinfo-sync-1"
-	for _, wantOpt := range []string{"lowerdir=/", "upperdir=" + wantOverlayDir + "/upper", "workdir=" + wantOverlayDir + "/work"} {
+	wantOverlayDir := sysInfoOverlayBase + "/sysinfo"
+	for _, wantOpt := range []string{"lowerdir=/", "upperdir=" + wantOverlayDir + "/upper", "workdir=" + wantOverlayDir + "/work", "index=off"} {
 		if !slices.Contains(st.Options, wantOpt) {
 			t.Errorf("helper storage options %v missing %q", st.Options, wantOpt)
 		}
+	}
+	if slices.Contains(st.Options, "volatile") {
+		t.Errorf("helper overlayfs options %v must not contain volatile", st.Options)
 	}
 	for _, wantDir := range []string{sysInfoOverlayBase, wantOverlayDir, wantOverlayDir + "/upper", wantOverlayDir + "/work"} {
 		wantDriverOpt := "io.katacontainers.volume.overlayfs.create_directory=" + wantDir
@@ -202,15 +212,27 @@ func TestSystemInfoInPlaceHelperFlow(t *testing.T) {
 	}
 
 	wantTail := []string{
-		"CreateContainer:sysinfo-sync-1",
-		"CloseStdin:sysinfo-sync-1",
-		"StartContainer:sysinfo-sync-1",
-		"WaitProcess:sysinfo-sync-1",
-		"RemoveContainer:sysinfo-sync-1",
+		"CreateContainer:" + firstCID,
+		"CloseStdin:" + firstCID,
+		"StartContainer:" + firstCID,
+		"WaitProcess:" + firstCID,
+		"RemoveContainer:" + firstCID,
 	}
 	gotTail := ac.calls[len(ac.calls)-len(wantTail):]
 	if !slices.Equal(gotTail, wantTail) {
 		t.Errorf("helper lifecycle = %v, want %v", gotTail, wantTail)
+	}
+
+	// Fresh syncer (simulating a second snapshot generation) gets a distinct CID and reuses /sysinfo overlay dir.
+	sGen2 := newSystemInfoSyncer(roots, []string{"identity"}, true)
+	if err := sGen2.Sync(context.Background(), ac); err != nil {
+		t.Fatalf("gen2 Sync inPlace: %v", err)
+	}
+	if ac.lastHelper.ContainerId == firstCID {
+		t.Errorf("gen2 syncer reused helper cid %q", firstCID)
+	}
+	if !slices.Contains(ac.lastHelper.Storages[0].Options, "upperdir="+wantOverlayDir+"/upper") {
+		t.Errorf("gen2 syncer did not reuse fixed overlay dir: %v", ac.lastHelper.Storages[0].Options)
 	}
 
 	// Unchanged sync must not launch another helper container.
@@ -232,14 +254,14 @@ func TestSystemInfoInPlaceHelperFlow(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "disk full") {
 		t.Fatalf("expected stderr error, got %v", err)
 	}
-	if ac.removedCount != 2 {
-		t.Errorf("RemoveContainer count = %d, want 2", ac.removedCount)
+	if ac.removedCount != 3 {
+		t.Errorf("RemoveContainer count = %d, want 3", ac.removedCount)
 	}
 	ac.waitStatus = 0
 	if err := s.Sync(context.Background(), ac); err != nil {
 		t.Fatalf("retry after helper failure failed: %v", err)
 	}
-	if ac.removedCount != 3 {
+	if ac.removedCount != 4 {
 		t.Errorf("expected retry to re-run helper, removedCount = %d", ac.removedCount)
 	}
 }
