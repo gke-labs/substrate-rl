@@ -1,0 +1,451 @@
+//go:build linux
+
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+
+	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/fc"
+	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/kata"
+	"go.ate.dev/substrate/internal/apierror"
+	"go.ate.dev/substrate/internal/imagecache"
+	"go.ate.dev/substrate/internal/ocispec"
+	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/tarutil"
+	"google.golang.org/grpc/codes"
+)
+
+func TestGuestDiskPath(t *testing.T) {
+	cases := map[int]string{
+		0:  "/dev/vda",
+		1:  "/dev/vdb",
+		25: "/dev/vdz",
+		26: "/dev/vdaa",
+		27: "/dev/vdab",
+	}
+	for n, want := range cases {
+		if got := guestDiskPath(n); got != want {
+			t.Errorf("guestDiskPath(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
+func makeTestActorDirs(t *testing.T) *ateworkerpb.ActorDirs {
+	t.Helper()
+	root := t.TempDir()
+	dirs := &ateworkerpb.ActorDirs{
+		RootDir:                   root,
+		OciBundleDir:              filepath.Join(root, "bundles"),
+		CheckpointDir:             filepath.Join(root, "checkpoint"),
+		RestoreDir:                filepath.Join(root, "restore"),
+		ExternalVolumeMountsDir:   filepath.Join(root, "external"),
+		DurableDirVolumeMountsDir: filepath.Join(root, "durable"),
+		SystemInfoVolumeRootsDir:  filepath.Join(root, "sysinfo"),
+		SandboxAssetsDir:          filepath.Join(root, "assets"),
+	}
+	for _, d := range []string{
+		dirs.OciBundleDir, dirs.CheckpointDir, dirs.RestoreDir,
+		dirs.ExternalVolumeMountsDir, dirs.DurableDirVolumeMountsDir,
+		dirs.SystemInfoVolumeRootsDir, dirs.SandboxAssetsDir,
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dirs
+}
+
+func writeFakeBundleSpec(t *testing.T, actorDirs *ateworkerpb.ActorDirs, containerName string, spec *imagecache.OverlaySpec) {
+	t.Helper()
+	bundle := ociBundlePath(actorDirs, containerName)
+	if err := os.MkdirAll(bundle, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := imagecache.WriteSpec(bundle, spec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newTestDiskStore(t *testing.T) *diskStore {
+	t.Helper()
+	resolv := filepath.Join(t.TempDir(), "resolv.conf")
+	if err := os.WriteFile(resolv, []byte("nameserver 10.96.0.10\nsearch default.svc.cluster.local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := newDiskStore(filepath.Join(t.TempDir(), "cache"), nil, 4<<20)
+	st.podResolv = resolv
+	return st
+}
+
+func TestPrepareActorDisksVMDKAndGuestMounts(t *testing.T) {
+	st := newTestDiskStore(t)
+	dirs := makeTestActorDirs(t)
+
+	vmdkA := &imagecache.VMDKSpec{
+		Key:            "img-shared",
+		Path:           filepath.Join(t.TempDir(), "image.vmdk"),
+		ManifestDigest: "sha256:aaaa",
+	}
+	vmdkVol := &imagecache.VMDKSpec{
+		Key:            "vol-models",
+		Path:           filepath.Join(t.TempDir(), "vol.vmdk"),
+		ManifestDigest: "sha256:bbbb",
+	}
+	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{
+		Layers:    []string{"/cache/layers/l1"},
+		ExtraDirs: []string{"/workspace", "/var/run/ate/identity"},
+		VMDK:      vmdkA,
+		ImageVolumes: []imagecache.ImageVolumeOverlay{{
+			Name:   "models",
+			Layers: []string{"/cache/layers/v1"},
+			VMDK:   vmdkVol,
+		}},
+	})
+	writeFakeBundleSpec(t, dirs, "sidecar", &imagecache.OverlaySpec{
+		Layers: []string{"/cache/layers/l1"},
+		VMDK:   vmdkA,
+	})
+
+	containers := []*ateworkerpb.Container{
+		{
+			Name:                   "app",
+			ImageVolumeMounts:      []*ateworkerpb.VolumeMount{{Name: "models", MountPath: "/models"}},
+			DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{{Name: "data", MountPath: "/data"}},
+			SystemInfoVolumeMounts: []*ateworkerpb.VolumeMount{{Name: "identity", MountPath: "/var/run/ate/identity"}},
+		},
+		{
+			Name: "sidecar",
+		},
+	}
+
+	disks, err := st.prepareActorDisks(context.Background(), dirs, containers, nil)
+	if err != nil {
+		t.Fatalf("prepareActorDisks: %v", err)
+	}
+
+	// Shared lower image key deduplicates across containers.
+	if len(disks.images) != 1 || !slices.Equal(disks.imageOf, []int{0, 0}) {
+		t.Fatalf("expected 1 deduplicated lower image, got images=%+v imageOf=%v", disks.images, disks.imageOf)
+	}
+
+	// Verify etc.erofs starts with EROFS superblock magic and does not carry container ExtraDirs.
+	etcBytes, err := os.ReadFile(disks.etc)
+	if err != nil {
+		t.Fatalf("reading etc.erofs: %v", err)
+	}
+	if len(etcBytes) < 1028 || binary.LittleEndian.Uint32(etcBytes[1024:1028]) != 0xe0f5e1e2 {
+		t.Fatalf("etc.erofs missing EROFS magic")
+	}
+	if strings.Contains(string(etcBytes), "workspace") || strings.Contains(string(etcBytes), "identity") {
+		t.Errorf("etc.erofs must not contain container ExtraDirs (which would shadow rootfs symlinks)")
+	}
+
+	drives := disks.fcDrives()
+	wantIDs := []string{"etc", "lower0", "imgvol0", "durable0", "upper"}
+	if gotIDs := disks.driveIDs(); !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("driveIDs = %v, want %v", gotIDs, wantIDs)
+	}
+	if drives[0].ImageFormat != "" || !drives[0].ReadOnly || drives[0].IOEngine != fc.IOEngineSync {
+		t.Errorf("unexpected etc drive: %+v", drives[0])
+	}
+	if drives[1].ImageFormat != fc.ImageFormatVmdk || !drives[1].ReadOnly || drives[1].IOEngine != fc.IOEngineSync {
+		t.Errorf("unexpected lower0 drive: %+v", drives[1])
+	}
+	if drives[2].ImageFormat != fc.ImageFormatVmdk || !drives[2].ReadOnly {
+		t.Errorf("unexpected imgvol0 drive: %+v", drives[2])
+	}
+	if drives[3].ReadOnly || !drives[3].Discard || drives[4].ReadOnly || !drives[4].Discard {
+		t.Errorf("expected RW discard on durable/upper: %+v %+v", drives[3], drives[4])
+	}
+
+	overrides := disks.driveOverrides()
+	if len(overrides) != len(drives) || overrides[1].DriveID != "lower0" || overrides[1].PathOnHost != vmdkA.Path {
+		t.Errorf("unexpected driveOverrides: %+v", overrides)
+	}
+
+	// Verify /dev/vda is etc (guest-image is /dev/pmem0) and single shared upper.ext4 backs both overlays.
+	mounts := disks.guestMounts(true)
+	if mounts[0].Source != "/dev/vda" || mounts[0].Fstype != "erofs" || mounts[0].MountPoint != guestBlkBaseDir+"/etc" {
+		t.Errorf("mounts[0] = %+v, want /dev/vda etc erofs", mounts[0])
+	}
+	if mounts[1].Source != "/dev/vdb" || mounts[1].MountPoint != guestBlkBaseDir+"/image0" {
+		t.Errorf("mounts[1] = %+v, want /dev/vdb image0", mounts[1])
+	}
+	if mounts[2].Source != "/dev/vdc" || mounts[2].MountPoint != kata.GuestSharedVolumeDir(ocispec.GuestContainerID("app"), "models") {
+		t.Errorf("mounts[2] = %+v, want /dev/vdc imgvol0", mounts[2])
+	}
+	if mounts[3].Source != "/dev/vdd" || mounts[3].Fstype != "ext4" {
+		t.Errorf("mounts[3] = %+v, want /dev/vdd durable0 ext4", mounts[3])
+	}
+	if mounts[4].Driver != "ephemeral" || mounts[4].Fstype != "tmpfs" {
+		t.Errorf("mounts[4] = %+v, want system-info tmpfs", mounts[4])
+	}
+	if mounts[5].Source != "/dev/vde" || mounts[5].MountPoint != guestBlkBaseDir+"/upper" {
+		t.Errorf("mounts[5] = %+v, want /dev/vde shared upper", mounts[5])
+	}
+	if mounts[6].Driver != "overlayfs" || !slices.Contains(mounts[6].Options, "upperdir="+guestBlkBaseDir+"/upper/app/upper") {
+		t.Errorf("mounts[6] = %+v", mounts[6])
+	}
+	if mounts[7].Driver != "overlayfs" || !slices.Contains(mounts[7].Options, "upperdir="+guestBlkBaseDir+"/upper/sidecar/upper") {
+		t.Errorf("mounts[7] = %+v", mounts[7])
+	}
+}
+
+func TestPrepareActorDisksCSIReturnsUnimplemented(t *testing.T) {
+	st := newTestDiskStore(t)
+	dirs := makeTestActorDirs(t)
+	containers := []*ateworkerpb.Container{{
+		Name:                 "app",
+		ExternalVolumeMounts: []*ateworkerpb.VolumeMount{{Name: "pvc", MountPath: "/pvc"}},
+	}}
+	_, err := st.prepareActorDisks(context.Background(), dirs, containers, nil)
+	if apierror.Code(err) != codes.Unimplemented {
+		t.Fatalf("expected Unimplemented for CSI volumes, got %v", err)
+	}
+}
+
+func TestCaptureAndRestoreMemoryDisksAndDigestVerification(t *testing.T) {
+	st := newTestDiskStore(t)
+	dirs := makeTestActorDirs(t)
+	vmdk := &imagecache.VMDKSpec{Key: "k1", Path: "/vmdk/k1/image.vmdk", ManifestDigest: "sha256:1111"}
+	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{Layers: []string{"/l1"}, VMDK: vmdk})
+
+	containers := []*ateworkerpb.Container{{
+		Name:                   "app",
+		DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{{Name: "work", MountPath: "/work"}},
+	}}
+	disks, err := st.prepareActorDisks(context.Background(), dirs, containers, nil)
+	if err != nil {
+		t.Fatalf("prepareActorDisks: %v", err)
+	}
+
+	durableFiles, err := disks.capture(context.Background(), dirs.CheckpointDir, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY)
+	if err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	if !slices.Equal(durableFiles, []string{"durable-dir-work.ext4"}) {
+		t.Fatalf("durableFiles = %v", durableFiles)
+	}
+	for _, f := range []string{"durable-dir-work.ext4", upperSnapshotFile, etcSnapshotFile, diskImageManifestFile} {
+		if _, err := os.Stat(filepath.Join(dirs.CheckpointDir, f)); err != nil {
+			t.Errorf("missing captured file %s: %v", f, err)
+		}
+	}
+
+	// Restore with preserve=true succeeds and leaves checkpoint files intact.
+	restored, err := st.prepareActorDisks(context.Background(), dirs, containers, &restoreSource{
+		dir:      dirs.CheckpointDir,
+		fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		preserve: true,
+	})
+	if err != nil {
+		t.Fatalf("prepareActorDisks restore MEMORY: %v", err)
+	}
+	if !strings.HasPrefix(restored.workDirName, "work-") {
+		t.Errorf("expected fresh workDirName on restore, got %q", restored.workDirName)
+	}
+	if _, err := os.Stat(filepath.Join(dirs.CheckpointDir, upperSnapshotFile)); err != nil {
+		t.Errorf("preserve=true removed checkpoint upper: %v", err)
+	}
+
+	// Digest mismatch fails with FailedPrecondition.
+	vmdkChanged := &imagecache.VMDKSpec{Key: "k1", Path: "/vmdk/k1/image.vmdk", ManifestDigest: "sha256:2222"}
+	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{Layers: []string{"/l1"}, VMDK: vmdkChanged})
+	_, err = st.prepareActorDisks(context.Background(), dirs, containers, &restoreSource{
+		dir:      dirs.CheckpointDir,
+		fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		preserve: true,
+	})
+	if apierror.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition on digest mismatch, got %v", err)
+	}
+}
+
+func TestStageSnapshotDiskPreservesHardLinkedSource(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.ext4")
+	link := filepath.Join(dir, "cached-link.ext4")
+	dst := filepath.Join(dir, "dst.ext4")
+
+	if err := os.WriteFile(src, []byte("original-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(src, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := stageSnapshotDisk(context.Background(), src, dst, false); err != nil {
+		t.Fatalf("stageSnapshotDisk hardlinked: %v", err)
+	}
+	if err := os.WriteFile(dst, []byte("mutated-data!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotLink, err := os.ReadFile(link)
+	if err != nil || string(gotLink) != "original-data" {
+		t.Fatalf("hard-linked cache entry was mutated: got %q, err=%v", gotLink, err)
+	}
+
+	// Single-link with preserve=true also copies instead of renaming.
+	single := filepath.Join(dir, "single.ext4")
+	dstPreserved := filepath.Join(dir, "dst-preserved.ext4")
+	if err := os.WriteFile(single, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageSnapshotDisk(context.Background(), single, dstPreserved, true); err != nil {
+		t.Fatalf("stageSnapshotDisk preserve: %v", err)
+	}
+	if _, err := os.Stat(single); err != nil {
+		t.Fatalf("preserve=true unlinked src: %v", err)
+	}
+
+	// Single-link with preserve=false renames in place (same inode).
+	dstMoved := filepath.Join(dir, "dst-moved.ext4")
+	stBefore, err := os.Stat(single)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stageSnapshotDisk(context.Background(), single, dstMoved, false); err != nil {
+		t.Fatalf("stageSnapshotDisk move: %v", err)
+	}
+	stAfter, err := os.Stat(dstMoved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stBefore.Sys().(*syscall.Stat_t).Ino != stAfter.Sys().(*syscall.Stat_t).Ino {
+		t.Errorf("expected in-place rename to keep inode")
+	}
+}
+
+func TestPrepareActorDisksLegacyTarFallback(t *testing.T) {
+	if _, err := findBinary("mkfs.ext4", "/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4"); err != nil {
+		t.Skip("mkfs.ext4 not installed on test host")
+	}
+	st := newTestDiskStore(t)
+	dirs := makeTestActorDirs(t)
+	vmdk := &imagecache.VMDKSpec{Key: "k1", Path: "/vmdk/k1/image.vmdk", ManifestDigest: "sha256:1111"}
+	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{Layers: []string{"/l1"}, VMDK: vmdk})
+
+	// Build legacy CHV tarballs in restoreDir.
+	upperSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(upperSrc, "marker.txt"), []byte("from-chv-upper"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := tarutil.Create(context.Background(), filepath.Join(dirs.RestoreDir, "rootfs-upper-app.tar"), upperSrc); err != nil {
+		t.Fatal(err)
+	}
+	durableSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(durableSrc, "state.txt"), []byte("from-chv-durable"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := tarutil.Create(context.Background(), filepath.Join(dirs.RestoreDir, "durable-dir-data.tar"), durableSrc); err != nil {
+		t.Fatal(err)
+	}
+
+	containers := []*ateworkerpb.Container{{
+		Name:                   "app",
+		DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{{Name: "data", MountPath: "/data"}},
+	}}
+	disks, err := st.prepareActorDisks(context.Background(), dirs, containers, &restoreSource{
+		dir:      dirs.RestoreDir,
+		fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+		preserve: true,
+	})
+	if err != nil {
+		t.Fatalf("prepareActorDisks legacy tar fallback: %v", err)
+	}
+	if e2fsck, err := findBinary("e2fsck", "/sbin/e2fsck", "/usr/sbin/e2fsck"); err == nil {
+		for _, img := range []string{disks.upper, disks.durables[0].path} {
+			if out, err := exec.Command(e2fsck, "-f", "-n", img).CombinedOutput(); err != nil {
+				t.Fatalf("e2fsck %s failed: %v\n%s", img, err, out)
+			}
+		}
+	}
+	// Legacy durable tar extraction must use a temp dir and leave DurableDirVolumeMountsDir empty.
+	entries, err := os.ReadDir(dirs.DurableDirVolumeMountsDir)
+	if err != nil || len(entries) != 0 {
+		t.Errorf("expected DurableDirVolumeMountsDir untouched, got entries=%v err=%v", entries, err)
+	}
+}
+
+func TestEnsureBundleVMDKSpecAndVerifyDiskImages(t *testing.T) {
+	st := newTestDiskStore(t)
+	dirs := makeTestActorDirs(t)
+
+	// Missing overlay spec fails.
+	if _, err := st.ensureBundleVMDKSpec(context.Background(), ociBundlePath(dirs, "missing")); err == nil {
+		t.Error("expected error when bundle has no overlay spec")
+	}
+
+	// Overlay spec missing VMDK with nil imageStore fails.
+	writeFakeBundleSpec(t, dirs, "novmdk", &imagecache.OverlaySpec{Layers: []string{"/l1"}})
+	if _, err := st.ensureBundleVMDKSpec(context.Background(), ociBundlePath(dirs, "novmdk")); err == nil {
+		t.Error("expected error when VMDK missing and imageStore is nil")
+	}
+
+	// Overlay spec with image volume missing VMDK fails.
+	writeFakeBundleSpec(t, dirs, "novolvmdk", &imagecache.OverlaySpec{
+		Layers:       []string{"/l1"},
+		VMDK:         &imagecache.VMDKSpec{Key: "k", Path: "/p"},
+		ImageVolumes: []imagecache.ImageVolumeOverlay{{Name: "v", Layers: []string{"/vl1"}}},
+	})
+	if _, err := st.ensureBundleVMDKSpec(context.Background(), ociBundlePath(dirs, "novolvmdk")); err == nil {
+		t.Error("expected error when image volume VMDK missing")
+	}
+
+	// Missing rootfs upper tarball on ROOTFS restore returns FailedPrecondition.
+	if err := st.stageLegacyTarUppers(context.Background(), filepath.Join(t.TempDir(), "u.ext4"),
+		[]*ateworkerpb.Container{{Name: "app"}}, t.TempDir()); apierror.Code(err) != codes.FailedPrecondition {
+		t.Errorf("expected FailedPrecondition for missing legacy tars, got %v", err)
+	}
+
+	// verifyDiskImages mismatch paths.
+	ckpt := t.TempDir()
+	imgs := []lowerImage{{Key: "k1", Digest: "sha256:aaa"}}
+	vols := []imageVolumeDisk{{ContainerID: "c1", VolumeName: "v1", Digest: "sha256:bbb"}}
+	if err := verifyDiskImages(ckpt, imgs, vols); apierror.Code(err) != codes.FailedPrecondition {
+		t.Errorf("missing manifest expected FailedPrecondition, got %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ckpt, diskImageManifestFile), []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyDiskImages(ckpt, imgs, vols); err == nil {
+		t.Error("corrupt manifest expected error")
+	}
+	if err := writeDiskImageManifest(ckpt, imgs, vols); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyDiskImages(ckpt, nil, vols); apierror.Code(err) != codes.FailedPrecondition {
+		t.Errorf("image count mismatch expected FailedPrecondition, got %v", err)
+	}
+	if err := verifyDiskImages(ckpt, imgs, nil); apierror.Code(err) != codes.FailedPrecondition {
+		t.Errorf("volume count mismatch expected FailedPrecondition, got %v", err)
+	}
+	if err := verifyDiskImages(ckpt, imgs, []imageVolumeDisk{{ContainerID: "c1", VolumeName: "v1", Digest: "sha256:ccc"}}); apierror.Code(err) != codes.FailedPrecondition {
+		t.Errorf("volume digest mismatch expected FailedPrecondition, got %v", err)
+	}
+	if err := verifyDiskImages(ckpt, imgs, vols); err != nil {
+		t.Errorf("exact verifyDiskImages failed: %v", err)
+	}
+}

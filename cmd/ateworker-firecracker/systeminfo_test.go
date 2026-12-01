@@ -1,0 +1,362 @@
+//go:build linux
+
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/third_party/kata/agentpb"
+	"go.ate.dev/substrate/internal/ocispec"
+)
+
+type fakeSysInfoAgent struct {
+	mu           sync.Mutex
+	calls        []string
+	copied       map[string][]byte
+	createdDirs  []string
+	lastHelper   *agentpb.CreateContainerRequest
+	waitStatus   int32
+	stderrBytes  []byte
+	removedCount int
+}
+
+func newFakeSysInfoAgent() *fakeSysInfoAgent {
+	return &fakeSysInfoAgent{copied: map[string][]byte{}}
+}
+
+func (f *fakeSysInfoAgent) CopyFile(_ context.Context, req *agentpb.CopyFileRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if req.FileMode&syscall.S_IFMT == syscall.S_IFDIR {
+		f.createdDirs = append(f.createdDirs, req.Path)
+		return nil
+	}
+	f.calls = append(f.calls, "CopyFile:"+req.Path)
+	if req.Offset == 0 {
+		f.copied[req.Path] = slices.Clone(req.Data)
+	} else {
+		f.copied[req.Path] = append(f.copied[req.Path], req.Data...)
+	}
+	return nil
+}
+
+func (f *fakeSysInfoAgent) CreateContainer(_ context.Context, req *agentpb.CreateContainerRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "CreateContainer:"+req.ContainerId)
+	f.lastHelper = req
+	return nil
+}
+
+func (f *fakeSysInfoAgent) CloseStdin(_ context.Context, cid, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "CloseStdin:"+cid)
+	return nil
+}
+
+func (f *fakeSysInfoAgent) StartContainer(_ context.Context, cid string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "StartContainer:"+cid)
+	return nil
+}
+
+func (f *fakeSysInfoAgent) WaitProcess(_ context.Context, cid, _ string) (int32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "WaitProcess:"+cid)
+	return f.waitStatus, nil
+}
+
+func (f *fakeSysInfoAgent) RemoveContainer(_ context.Context, cid string, _ uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "RemoveContainer:"+cid)
+	f.removedCount++
+	return nil
+}
+
+func (f *fakeSysInfoAgent) ReadStderr(_ context.Context, _, _ string, _ uint32) ([]byte, error) {
+	return f.stderrBytes, nil
+}
+
+func TestSystemInfoDirectColdBootSync(t *testing.T) {
+	roots := t.TempDir()
+	volDir := filepath.Join(roots, "identity")
+	if err := os.MkdirAll(volDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(volDir, "token"), []byte("tok-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(volDir, ".token.tmp"), []byte("ignore-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ac := newFakeSysInfoAgent()
+	s := newSystemInfoSyncer(roots, []string{"identity"}, false)
+	if err := s.Sync(context.Background(), ac); err != nil {
+		t.Fatalf("Sync direct: %v", err)
+	}
+
+	guestTok := path.Join(ocispec.GuestSharedDir, ocispec.ShareSystemInfo, "identity", "token")
+	if string(ac.copied[guestTok]) != "tok-v1" {
+		t.Fatalf("copied[%s] = %q, want tok-v1", guestTok, ac.copied[guestTok])
+	}
+	if len(ac.copied) != 1 {
+		t.Fatalf("expected atomic temp file to be skipped, got %v", ac.copied)
+	}
+
+	// Second sync with unchanged contents is a no-op.
+	prevCalls := len(ac.calls)
+	if err := s.Sync(context.Background(), ac); err != nil {
+		t.Fatalf("second Sync: %v", err)
+	}
+	if len(ac.calls) != prevCalls {
+		t.Errorf("unchanged Sync issued extra calls: %v", ac.calls[prevCalls:])
+	}
+}
+
+func TestSystemInfoInPlaceHelperFlow(t *testing.T) {
+	roots := t.TempDir()
+	volDir := filepath.Join(roots, "identity")
+	if err := os.MkdirAll(filepath.Join(volDir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(volDir, "token"), []byte("tok-v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(volDir, "sub", "ca.pem"), []byte("cert-v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ac := newFakeSysInfoAgent()
+	s := newSystemInfoSyncer(roots, []string{"identity"}, true)
+	if err := s.Sync(context.Background(), ac); err != nil {
+		t.Fatalf("Sync inPlace: %v", err)
+	}
+
+	stageTok := path.Join(ocispec.GuestSharedDir, sysInfoStageDirName, "identity", "token")
+	stageCA := path.Join(ocispec.GuestSharedDir, sysInfoStageDirName, "identity", "sub", "ca.pem")
+	if string(ac.copied[stageTok]) != "tok-v2" || string(ac.copied[stageCA]) != "cert-v2" {
+		t.Fatalf("unexpected staged files: %+v", ac.copied)
+	}
+	if ac.lastHelper == nil {
+		t.Fatal("expected helper container to run")
+	}
+	wantRoot := path.Join(ocispec.GuestSharedDir, sysInfoRootDirName, "sysinfo-sync-1")
+	if ac.lastHelper.OCI.Root.Path != wantRoot || ac.lastHelper.OCI.Root.Readonly {
+		t.Errorf("unexpected helper root: %+v, want Path=%q Readonly=false", ac.lastHelper.OCI.Root, wantRoot)
+	}
+	if len(ac.lastHelper.Storages) != 1 {
+		t.Fatalf("expected 1 overlayfs storage on helper container, got %d", len(ac.lastHelper.Storages))
+	}
+	st := ac.lastHelper.Storages[0]
+	if st.Driver != "overlayfs" || st.Fstype != "overlay" || st.MountPoint != wantRoot {
+		t.Errorf("unexpected helper storage: %+v", st)
+	}
+	wantOverlayDir := sysInfoOverlayBase + "/sysinfo-sync-1"
+	for _, wantOpt := range []string{"lowerdir=/", "upperdir=" + wantOverlayDir + "/upper", "workdir=" + wantOverlayDir + "/work"} {
+		if !slices.Contains(st.Options, wantOpt) {
+			t.Errorf("helper storage options %v missing %q", st.Options, wantOpt)
+		}
+	}
+	for _, wantDir := range []string{sysInfoOverlayBase, wantOverlayDir, wantOverlayDir + "/upper", wantOverlayDir + "/work"} {
+		wantDriverOpt := "io.katacontainers.volume.overlayfs.create_directory=" + wantDir
+		if !slices.Contains(st.DriverOptions, wantDriverOpt) {
+			t.Errorf("helper storage driver options %v missing %q", st.DriverOptions, wantDriverOpt)
+		}
+	}
+	args := ac.lastHelper.OCI.Process.Args
+	if len(args) != 6 || args[0] != "/bin/sh" || args[1] != "-euc" || args[3] != "--" {
+		t.Fatalf("unexpected helper args: %v", args)
+	}
+	if !slices.Contains(args[4:], "identity/token") || !slices.Contains(args[4:], "identity/sub/ca.pem") {
+		t.Errorf("missing relative targets in helper args: %v", args[4:])
+	}
+
+	wantTail := []string{
+		"CreateContainer:sysinfo-sync-1",
+		"CloseStdin:sysinfo-sync-1",
+		"StartContainer:sysinfo-sync-1",
+		"WaitProcess:sysinfo-sync-1",
+		"RemoveContainer:sysinfo-sync-1",
+	}
+	gotTail := ac.calls[len(ac.calls)-len(wantTail):]
+	if !slices.Equal(gotTail, wantTail) {
+		t.Errorf("helper lifecycle = %v, want %v", gotTail, wantTail)
+	}
+
+	// Unchanged sync must not launch another helper container.
+	before := len(ac.calls)
+	if err := s.Sync(context.Background(), ac); err != nil {
+		t.Fatalf("second inPlace Sync: %v", err)
+	}
+	if len(ac.calls) != before {
+		t.Errorf("unchanged inPlace sync made calls: %v", ac.calls[before:])
+	}
+
+	// Failed helper removes container and does not mark sentSums so retry succeeds.
+	if err := os.WriteFile(filepath.Join(volDir, "token"), []byte("tok-v3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ac.waitStatus = 1
+	ac.stderrBytes = []byte("disk full")
+	err := s.Sync(context.Background(), ac)
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("expected stderr error, got %v", err)
+	}
+	if ac.removedCount != 2 {
+		t.Errorf("RemoveContainer count = %d, want 2", ac.removedCount)
+	}
+	ac.waitStatus = 0
+	if err := s.Sync(context.Background(), ac); err != nil {
+		t.Fatalf("retry after helper failure failed: %v", err)
+	}
+	if ac.removedCount != 3 {
+		t.Errorf("expected retry to re-run helper, removedCount = %d", ac.removedCount)
+	}
+}
+
+func TestInPlaceCopyScriptPreservesInodeForHeldFD(t *testing.T) {
+	mnt := t.TempDir()
+	dstDir := filepath.Join(mnt, "system-info", "identity")
+	stageDir := filepath.Join(mnt, ".sysinfo-stage", "identity")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dstPath := filepath.Join(dstDir, "token")
+	stagePath := filepath.Join(stageDir, "token")
+	if err := os.WriteFile(dstPath, []byte("initial-very-long-identity-token-value"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	held, err := os.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	beforeStat, err := held.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(stagePath, []byte("short-v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	script := strings.ReplaceAll(inPlaceCopyScript, "/mnt", mnt)
+	cmd := exec.Command("/bin/sh", "-euc", script, "--", "identity/token")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("inPlaceCopyScript failed: %v\n%s", err, out)
+	}
+
+	afterStat, err := os.Stat(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeStat.Sys().(*syscall.Stat_t).Ino != afterStat.Sys().(*syscall.Stat_t).Ino {
+		t.Fatalf("inode changed across in-place overwrite!")
+	}
+	buf := make([]byte, 64)
+	n, err := held.ReadAt(buf, 0)
+	if err != nil && err != io.EOF {
+		t.Fatalf("held.ReadAt: %v", err)
+	}
+	if string(buf[:n]) != "short-v2" {
+		t.Fatalf("held FD read %q, want %q", buf[:n], "short-v2")
+	}
+	if _, err := os.Stat(stagePath); !os.IsNotExist(err) {
+		t.Errorf("expected staged file to be removed, stat err = %v", err)
+	}
+}
+
+func TestIsSafeSysInfoRelAndErrors(t *testing.T) {
+	cases := map[string]bool{
+		"identity/token":       true,
+		"identity/sub/ca.pem":  true,
+		"":                     false,
+		"/abs/path":            false,
+		"identity/../secret":   false,
+		"identity/./token":     false,
+		"identity//token":      false,
+		"identity/bad\x00name": false,
+	}
+	for rel, want := range cases {
+		if got := isSafeSysInfoRel(rel); got != want {
+			t.Errorf("isSafeSysInfoRel(%q) = %v, want %v", rel, got, want)
+		}
+	}
+
+	// Missing host root dir is tolerated in both modes; unsafe volume name fails in-place.
+	ac := newFakeSysInfoAgent()
+	s := newSystemInfoSyncer(t.TempDir(), []string{"missing"}, false)
+	if err := s.Sync(context.Background(), ac); err != nil {
+		t.Fatalf("direct Sync missing dir: %v", err)
+	}
+	s.EnableInPlace()
+	if err := s.Sync(context.Background(), ac); err != nil {
+		t.Fatalf("inPlace Sync missing dir: %v", err)
+	}
+	bad := newSystemInfoSyncer(t.TempDir(), []string{"../escape"}, true)
+	if err := bad.Sync(context.Background(), ac); err == nil {
+		t.Error("expected error for unsafe volume name")
+	}
+}
+
+func TestSystemInfoWatcherSyncsLiveRotation(t *testing.T) {
+	roots := t.TempDir()
+	volDir := filepath.Join(roots, "identity")
+	if err := os.MkdirAll(volDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ac := newFakeSysInfoAgent()
+	s := newSystemInfoSyncer(roots, []string{"identity"}, false)
+	stop := s.StartWatcher(context.Background(), ac)
+	defer stop()
+
+	if err := os.WriteFile(filepath.Join(volDir, "token"), []byte("rotated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stageTok := path.Join(ocispec.GuestSharedDir, sysInfoStageDirName, "identity", "token")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ac.mu.Lock()
+		got := string(ac.copied[stageTok])
+		ac.mu.Unlock()
+		if got == "rotated" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("watcher did not sync rotated system-info file in time")
+}
