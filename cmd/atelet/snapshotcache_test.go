@@ -183,6 +183,76 @@ func TestCacheModeFor(t *testing.T) {
 	}
 }
 
+func TestCacheModeForRuntime(t *testing.T) {
+	chv := &sandboxAssetsRecord{
+		SandboxClass: string(atev1.SandboxClassMicroVM),
+		Assets: map[string]assetEntry{
+			"cloud-hypervisor": {URL: "https://example/ch"},
+			"virtiofsd":        {URL: "https://example/virtiofsd"},
+			"kata-kernel":      {URL: "https://example/vmlinux"},
+			"kata-image":       {URL: "https://example/rootfs.img"},
+		},
+	}
+	fc := &sandboxAssetsRecord{
+		SandboxClass: string(atev1.SandboxClassMicroVM),
+		Assets: map[string]assetEntry{
+			"firecracker": {URL: "https://example/firecracker"},
+			"kata-kernel": {URL: "https://example/vmlinux"},
+			"kata-image":  {URL: "https://example/rootfs.img"},
+		},
+	}
+	gvisor := &sandboxAssetsRecord{
+		SandboxClass: string(atev1.SandboxClassGvisor),
+		Assets:       map[string]assetEntry{"gvisor": {URL: "https://example/gvisor.tar.zst"}},
+	}
+
+	if got := cacheModeForRuntime(chv); got != cacheModeCopy {
+		t.Errorf("CHV cacheModeForRuntime = %v, want cacheModeCopy", got)
+	}
+	if got := cacheModeForRuntime(fc); got != cacheModeLink {
+		t.Errorf("Firecracker cacheModeForRuntime = %v, want cacheModeLink", got)
+	}
+	if got := cacheModeForRuntime(gvisor); got != cacheModeLink {
+		t.Errorf("gVisor cacheModeForRuntime = %v, want cacheModeLink", got)
+	}
+	if got := cacheModeForRuntime(nil); got != cacheModeOff {
+		t.Errorf("nil cacheModeForRuntime = %v, want cacheModeOff", got)
+	}
+}
+
+func TestFirecrackerGoldenSharedSnapshotLinksInode(t *testing.T) {
+	s, store, base := newSnapshotCacheHerder(t, map[string]string{
+		"memory-ranges": "golden fc memory",
+		"vmstate":       "golden fc vmstate",
+	})
+	fc := &sandboxAssetsRecord{
+		SandboxClass: string(atev1.SandboxClassMicroVM),
+		Assets:       map[string]assetEntry{"firecracker": {URL: "https://example/firecracker"}},
+	}
+	mode := snapshotCacheMode(&ateletpb.ObjectStorage{
+		SnapshotUri: testSnapshotURI,
+		Sharing:     ateletpb.SnapshotSharing_SNAPSHOT_SHARING_SHARED,
+	}, cacheModeForRuntime(fc))
+	if mode != cacheModeLink {
+		t.Fatalf("shared Firecracker mode = %v, want cacheModeLink", mode)
+	}
+	c1, c2 := restoreDir(t, base, "clone-1"), restoreDir(t, base, "clone-2")
+	files := []string{"memory-ranges", "vmstate"}
+	for _, dir := range []string{c1, c2} {
+		if err := s.downloadExternalCheckpoint(context.Background(), testActor, testSnapshotURI, dir, files, mode); err != nil {
+			t.Fatalf("downloadExternalCheckpoint(%s): %v", dir, err)
+		}
+	}
+	if n := store.gets.Load(); n != 2 {
+		t.Errorf("downloads = %d, want 2 (1 per file across both clones)", n)
+	}
+	fi1, err1 := os.Stat(filepath.Join(c1, "memory-ranges"))
+	fi2, err2 := os.Stat(filepath.Join(c2, "memory-ranges"))
+	if err1 != nil || err2 != nil || !os.SameFile(fi1, fi2) {
+		t.Errorf("Firecracker golden clones do not share memory-ranges inode (%v, %v)", err1, err2)
+	}
+}
+
 // countingObjectStorage counts reads, so a test can pin how many downloads
 // a sequence of restores performed.
 type countingObjectStorage struct {

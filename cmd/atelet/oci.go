@@ -218,11 +218,11 @@ func resolveCapabilities(caps *ateletpb.Capabilities) []string {
 }
 
 // prepareOCIDirectory resolves the container's image and writes the overlay
-// spec the worker composes its rootfs from. It returns the image and the
-// process's working directory, which the worker creates through the overlay.
-// The spec records which images hold provider leases; on failure, the leases
-// this call took are released.
-func prepareOCIDirectory(ctx context.Context, images imageSource, actorUID, containerName, ref string, volumes []*ateletpb.Volume, volumeMounts []*ateletpb.VolumeMount) (_ *imagecache.Image, _ string, err error) {
+// spec the worker composes its rootfs from. When buildVMDK is true
+// (Firecracker), it also populates deterministic flattened EROFS VMDK specs for
+// rootfs and image volumes. The spec records which images hold provider leases;
+// on failure, the leases this call took are released.
+func prepareOCIDirectory(ctx context.Context, images imageSource, imageCache *imagecache.Store, actorUID, containerName, ref string, volumes []*ateletpb.Volume, volumeMounts []*ateletpb.VolumeMount, buildVMDK bool) (_ *imagecache.Image, _ string, err error) {
 	tracer := otel.Tracer("prepareOCIDirectory")
 
 	ctx, span := tracer.Start(ctx, "prepareOCIDirectory")
@@ -230,26 +230,66 @@ func prepareOCIDirectory(ctx context.Context, images imageSource, actorUID, cont
 	defer span.End()
 
 	bundlePath := ateletpath.OCIBundlePath(actorUID, containerName)
-
-	// Clear any previous bundle contents (belt and suspenders:
-	// actordirs.ResetActorDirs already wiped the bundle dir on the Run/Restore
-	// path).
-	if err := imagecache.RemoveAllWritable(bundlePath); err != nil {
-		return nil, "", fmt.Errorf("while clearing bundle %q: %w", bundlePath, err)
+	if err := initBundleDirs(bundlePath); err != nil {
+		return nil, "", err
+	}
+	img, imageVolumes, err := resolveBundleImages(ctx, images, actorUID, containerName, ref, volumes, volumeMounts)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		if img != nil && img.LeaseID != "" {
+			images.release(ctx, img.LeaseID, img.Digest.String())
+		}
+		for _, v := range imageVolumes {
+			if v.LeaseID != "" {
+				images.release(ctx, v.LeaseID, v.ImageDigest)
+			}
+		}
+	}()
+	cwd, err := resolveCwd(&img.Config)
+	if err != nil {
+		return nil, "", fmt.Errorf("while resolving the working directory of container %q: %w", containerName, err)
 	}
 
-	// The bundle's rootfs is composed by worker as an overlay mount just before
-	// the workload runs: the cached image layers are the read-only lowerdirs,
-	// and the bundle-local upper/work hold this actor's private writes (wiped
-	// between runs, preserving the pristine-rootfs-per-run contract the old
-	// full re-untar provided). atelet only prepares the (empty) directories:
-	// it has no CAP_SYS_ADMIN, so it cannot mount.
-	for _, d := range []string{"rootfs", "upper", "work"} {
-		if err := os.MkdirAll(path.Join(bundlePath, d), 0o700); err != nil {
-			return nil, "", fmt.Errorf("in os.MkdirAll for container bundle dir: %w", err)
+	extraDirs := collectExtraDirs(volumeMounts, cwd)
+	spec := &imagecache.OverlaySpec{
+		ImageDigest:  img.Digest.String(),
+		ImageRef:     ref,
+		LeaseID:      img.LeaseID,
+		LowerDirs:    img.LowerDirs(),
+		StoreLayers:  img.LayerDirs,
+		ExtraDirs:    extraDirs,
+		ImageVolumes: imageVolumes,
+	}
+	if buildVMDK {
+		if err := populateContainerVMDKs(ctx, imageCache, containerName, spec); err != nil {
+			return nil, "", err
 		}
 	}
+	if err := imagecache.WriteSpec(bundlePath, spec); err != nil {
+		return nil, "", fmt.Errorf("while writing overlay spec: %w", err)
+	}
 
+	return img, cwd, nil
+}
+
+func initBundleDirs(bundlePath string) error {
+	if err := imagecache.RemoveAllWritable(bundlePath); err != nil {
+		return fmt.Errorf("while clearing bundle %q: %w", bundlePath, err)
+	}
+	for _, d := range []string{"rootfs", "upper", "work"} {
+		if err := os.MkdirAll(path.Join(bundlePath, d), 0o700); err != nil {
+			return fmt.Errorf("in os.MkdirAll for container bundle dir: %w", err)
+		}
+	}
+	return nil
+}
+
+func resolveBundleImages(ctx context.Context, images imageSource, actorUID, containerName, ref string, volumes []*ateletpb.Volume, volumeMounts []*ateletpb.VolumeMount) (_ *imagecache.Image, _ []imagecache.ImageVolumeOverlay, err error) {
 	var (
 		img          *imagecache.Image
 		imageVolumes []imagecache.ImageVolumeOverlay
@@ -281,16 +321,12 @@ func prepareOCIDirectory(ctx context.Context, images imageSource, actorUID, cont
 		return err
 	})
 	if err := g.Wait(); err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
-	cwd, err := resolveCwd(&img.Config)
-	if err != nil {
-		return nil, "", fmt.Errorf("while resolving the working directory of container %q: %w", containerName, err)
-	}
+	return img, imageVolumes, nil
+}
 
-	// Every bind target must exist in the rootfs for the mount to attach, and
-	// the working directory for the process to start; worker creates them
-	// through the mounted overlay (they land in the actor's upper).
+func collectExtraDirs(volumeMounts []*ateletpb.VolumeMount, cwd string) []string {
 	var extraDirs []string
 	for _, vm := range volumeMounts {
 		extraDirs = append(extraDirs, vm.GetMountPath())
@@ -298,19 +334,30 @@ func prepareOCIDirectory(ctx context.Context, images imageSource, actorUID, cont
 	if cwd != "/" {
 		extraDirs = append(extraDirs, cwd)
 	}
-	if err := imagecache.WriteSpec(bundlePath, &imagecache.OverlaySpec{
-		ImageDigest:  img.Digest.String(),
-		ImageRef:     ref,
-		LeaseID:      img.LeaseID,
-		LowerDirs:    img.LowerDirs(),
-		StoreLayers:  img.LayerDirs,
-		ExtraDirs:    extraDirs,
-		ImageVolumes: imageVolumes,
-	}); err != nil {
-		return nil, "", fmt.Errorf("while writing overlay spec: %w", err)
-	}
+	return extraDirs
+}
 
-	return img, cwd, nil
+func populateContainerVMDKs(ctx context.Context, imageCache *imagecache.Store, containerName string, spec *imagecache.OverlaySpec) error {
+	vg, vctx := errgroup.WithContext(ctx)
+	vg.Go(func() error {
+		vmdk, err := imageCache.EnsureVMDK(vctx, spec.StoreLayers, spec.ExtraDirs)
+		if err != nil {
+			return fmt.Errorf("building rootfs VMDK for container %q: %w", containerName, err)
+		}
+		spec.VMDK = vmdk
+		return nil
+	})
+	for i := range spec.ImageVolumes {
+		vg.Go(func() error {
+			vmdk, err := imageCache.EnsureVMDK(vctx, spec.ImageVolumes[i].StoreLayers, nil)
+			if err != nil {
+				return fmt.Errorf("building VMDK for image volume %q: %w", spec.ImageVolumes[i].Name, err)
+			}
+			spec.ImageVolumes[i].VMDK = vmdk
+			return nil
+		})
+	}
+	return vg.Wait()
 }
 
 // resolveCwd reads the image's WORKDIR; none means "/". The OCI spec requires

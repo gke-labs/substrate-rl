@@ -347,6 +347,67 @@ func TestPrepareOCIBundlesStartsInTheImageWorkdir(t *testing.T) {
 	}
 }
 
+func TestPrepareOCIBundlesForRuntimeVMDK(t *testing.T) {
+	useTempNodeDirs(t)
+	host := imageVolumeTestRegistry(t)
+	appImg := pushTestImageWithConfig(t, host+"/app:v1", v1.Config{Cmd: []string{"/bin/app"}, WorkingDir: "/work"},
+		singleFileLayer(t, "bin/app", "binary-bytes"))
+	volImg := pushTestImageWithConfig(t, host+"/data:v1", v1.Config{},
+		singleFileLayer(t, "hello.txt", "volume-bytes"))
+
+	spec := &ateletpb.WorkloadSpec{
+		Volumes: []*ateletpb.Volume{{
+			Name:  "data",
+			Image: &ateletpb.ImageVolumeSource{Reference: volImg},
+		}},
+		Containers: []*ateletpb.Container{{
+			Name:         "app",
+			Image:        appImg,
+			VolumeMounts: []*ateletpb.VolumeMount{{Name: "data", MountPath: "/data"}},
+		}},
+	}
+	s := &Atelet{imageCache: newImageVolumeStore(t)}
+
+	chvRec := &sandboxAssetsRecord{
+		SandboxClass: "microvm",
+		Assets:       map[string]assetEntry{"cloud-hypervisor": {URL: "https://example/ch"}},
+	}
+	if _, err := s.prepareOCIBundlesForRuntime(t.Context(), "actor-chv", resources.ActorRef{}, spec, chvRec); err != nil {
+		t.Fatalf("prepareOCIBundlesForRuntime(CHV): %v", err)
+	}
+	chvOverlay, err := imagecache.ReadSpec(ateletpath.OCIBundlePath("actor-chv", "app"))
+	if err != nil {
+		t.Fatalf("ReadSpec(CHV): %v", err)
+	}
+	if chvOverlay.VMDK != nil || chvOverlay.ImageVolumes[0].VMDK != nil {
+		t.Errorf("CHV bundle unexpectedly populated VMDK: %+v", chvOverlay)
+	}
+
+	fcRec := &sandboxAssetsRecord{
+		SandboxClass: "microvm",
+		Assets:       map[string]assetEntry{"firecracker": {URL: "https://example/fc"}},
+	}
+	if _, err := s.prepareOCIBundlesForRuntime(t.Context(), "actor-fc", resources.ActorRef{}, spec, fcRec); err != nil {
+		t.Fatalf("prepareOCIBundlesForRuntime(Firecracker): %v", err)
+	}
+	fcOverlay, err := imagecache.ReadSpec(ateletpath.OCIBundlePath("actor-fc", "app"))
+	if err != nil {
+		t.Fatalf("ReadSpec(Firecracker): %v", err)
+	}
+	if fcOverlay.VMDK == nil || fcOverlay.VMDK.ManifestDigest == "" {
+		t.Fatalf("Firecracker rootfs VMDK missing: %+v", fcOverlay.VMDK)
+	}
+	if _, err := os.Stat(fcOverlay.VMDK.Path); err != nil {
+		t.Fatalf("Firecracker rootfs image.vmdk missing on disk: %v", err)
+	}
+	if len(fcOverlay.ImageVolumes) != 1 || fcOverlay.ImageVolumes[0].VMDK == nil || fcOverlay.ImageVolumes[0].VMDK.ManifestDigest == "" {
+		t.Fatalf("Firecracker image volume VMDK missing: %+v", fcOverlay.ImageVolumes)
+	}
+	if _, err := os.Stat(fcOverlay.ImageVolumes[0].VMDK.Path); err != nil {
+		t.Fatalf("Firecracker image volume image.vmdk missing on disk: %v", err)
+	}
+}
+
 func TestSnapshotManifestRejectsNonLocalFile(t *testing.T) {
 	manifest, err := json.Marshal(sandboxAssetsRecord{
 		SandboxClass:  "gvisor",

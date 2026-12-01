@@ -956,7 +956,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
 		return nil, err
 	}
-	containerSpecs, err := s.prepareOCIBundles(ctx, actorUID, req.GetSpec())
+	containerSpecs, err := s.prepareOCIBundlesForRuntime(ctx, actorUID, req.GetSpec(), sandboxRec)
 	if err != nil {
 		return nil, err
 	}
@@ -1884,6 +1884,18 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	// The snapshot kind is recorded once the manifest has been read.
 	op.kind = restoreSnapshotKind(directLocal, sandboxRec)
 
+	// Download the memory snapshot and prepare the sandbox assets + OCI bundle
+	// CONCURRENTLY. They are independent — only the final worker.RestoreWorkload
+	// needs both — so overlapping the GCS download (~0.5s warm) with the asset
+	// fetch + image unpack hides whichever leg is shorter, and on a cold node
+	// (uncached assets + image, ~2.5s unpack) that overlap is large.
+	var assetPaths map[string]string
+	var containerSpecs []*ateworkerpb.ContainerSpec
+	// One per leg: a single field written from both goroutines would race.
+	var downloadErr, prepErr error
+	var prepFailedPhase string
+	restoreCacheMode := snapshotCacheMode(durable, cacheModeForRuntime(runtimeRec))
+	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
 		t := time.Now()
 		defer func() {
@@ -1898,11 +1910,26 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 			return nil
 		}
 		// Cache-eligible only when the control plane declared the snapshot
-		// shared; how a hit is served depends on the sandbox class that
-		// consumes it, the one the request resolved, which is what runs the
-		// restored workload.
-		mode := snapshotCacheMode(durable, cacheModeFor(runtimeRec.SandboxClass))
-		return s.downloadExternalCheckpoint(gctx, actor, durable.GetSnapshotUri(), checkpointDir, sandboxRec.SnapshotFiles, mode)
+		// shared; how a hit is served depends on the runtime that consumes it.
+		return s.downloadExternalCheckpoint(gctx, actor, durable.GetSnapshotUri(), checkpointDir, sandboxRec.SnapshotFiles, restoreCacheMode)
+	})
+	g.Go(func() (err error) {
+		defer func() { prepErr = err }()
+		tAssets := time.Now()
+		assetPaths, err = s.ensureSandboxAssets(gctx, runtimeRec, ateletpath.SandboxAssetsDir(actorUID))
+		dAssets = time.Since(tAssets)
+		if err != nil {
+			prepFailedPhase = ateattr.SnapshotPhaseSandboxAssets
+			return err
+		}
+		t := time.Now()
+		containerSpecs, err = s.prepareOCIBundlesForRuntime(gctx, actorUID, req.GetSpec(), runtimeRec)
+		dBundles = time.Since(t)
+		if err != nil {
+			prepFailedPhase = ateattr.SnapshotPhaseOCIUnpack
+			return err
+		}
+		return nil
 	})
 	if err := g.Wait(); err != nil {
 		if isCollateral(err, downloadErr) {
@@ -1975,7 +2002,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 		Fidelity:              toWorkerFidelity(req.GetSnapshot().GetFidelity()),
 		ActorUid:              req.GetActorUid(),
 		ActorDirs:             actorDirs,
-		PreserveRestoreDir:    directLocal,
+		PreserveRestoreDir:    directLocal || (restoreCacheMode == cacheModeLink && isFirecrackerRuntime(runtimeRec)),
 		EgressGateway:         toWorkerEgressGateway(req.GetEgressGateway()),
 		Resources:             toAteworkerResources(req.GetResources()),
 	})
@@ -2333,6 +2360,16 @@ func (s *Atelet) prepareOCIBundles(
 	actorUID string,
 	spec *ateletpb.WorkloadSpec,
 ) ([]*ateworkerpb.ContainerSpec, error) {
+	return s.prepareOCIBundlesForRuntime(ctx, actorUID, spec, nil)
+}
+
+func (s *Atelet) prepareOCIBundlesForRuntime(
+	ctx context.Context,
+	actorUID string,
+	spec *ateletpb.WorkloadSpec,
+	runtimeRec *sandboxAssetsRecord,
+) ([]*ateworkerpb.ContainerSpec, error) {
+	buildVMDK := isFirecrackerRuntime(runtimeRec)
 	// Prepare host folders for volume types that need them.
 	for _, vol := range spec.GetVolumes() {
 		if vol.GetDurableDir() != nil {
@@ -2355,7 +2392,7 @@ func (s *Atelet) prepareOCIBundles(
 			envs = append(envs, fmt.Sprintf("%s=%s", env.GetName(), env.GetValue()))
 		}
 		g.Go(func() error {
-			img, cwd, err := prepareOCIDirectory(gCtx, images, actorUID, ctr.GetName(), ctr.GetImage(), spec.GetVolumes(), ctr.GetVolumeMounts())
+			img, cwd, err := prepareOCIDirectory(gCtx, images, s.imageCache, actorUID, ctr.GetName(), ctr.GetImage(), spec.GetVolumes(), ctr.GetVolumeMounts(), buildVMDK)
 			if err != nil {
 				return wrapFileSystemErr(fmt.Sprintf("while creating %q OCI bundle", ctr.GetName()), err)
 			}
