@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -136,7 +137,7 @@ func (e *Env) prepareFirecrackerDeps(ctx context.Context, opts FirecrackerOption
 	}
 
 	outDir := e.Cfg.Path("bin", firecrackerAssetsDir, firecrackerArch)
-	digests, err := assembleFirecrackerAssets(ctx, defaultMicroVMReleaseBaseURL, outDir, defaultKataVersion, opts, kataDigests)
+	digests, err := e.assembleFirecrackerAssets(ctx, defaultMicroVMReleaseBaseURL, outDir, defaultKataVersion, opts, kataDigests)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +299,7 @@ func firecrackerSourcesNeeded(outDir string, opts FirecrackerOptions, kataDigest
 	return needKata, needFC, nil
 }
 
-func populateFirecrackerAssets(ctx context.Context, releaseBaseURL, outDir, kataVer string, opts FirecrackerOptions, needKata, needFC bool) error {
+func (e *Env) populateFirecrackerAssets(ctx context.Context, releaseBaseURL, outDir, kataVer string, opts FirecrackerOptions, needKata, needFC bool) error {
 	workDir, err := os.MkdirTemp(outDir, ".assemble-*")
 	if err != nil {
 		return fmt.Errorf("while creating temporary directory in %s: %w", outDir, err)
@@ -316,7 +317,7 @@ func populateFirecrackerAssets(ctx context.Context, releaseBaseURL, outDir, kata
 	}
 	if needFC {
 		fcTmp := filepath.Join(workDir, "firecracker")
-		if err := stageFirecrackerBinary(ctx, opts, fcTmp); err != nil {
+		if err := e.stageFirecrackerBinary(ctx, opts, fcTmp); err != nil {
 			return err
 		}
 		if err := os.Rename(fcTmp, filepath.Join(outDir, "firecracker")); err != nil {
@@ -358,7 +359,7 @@ func writeFirecrackerStamp(stampPath, kataVer, fcSHA string) error {
 	return nil
 }
 
-func assembleFirecrackerAssets(ctx context.Context, releaseBaseURL, outDir, kataVer string, opts FirecrackerOptions, kataDigests map[string]string) (map[string]string, error) {
+func (e *Env) assembleFirecrackerAssets(ctx context.Context, releaseBaseURL, outDir, kataVer string, opts FirecrackerOptions, kataDigests map[string]string) (map[string]string, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
@@ -373,7 +374,7 @@ func assembleFirecrackerAssets(ctx context.Context, releaseBaseURL, outDir, kata
 	stampPath := filepath.Join(outDir, assetStampFile)
 	if needKata || needFC {
 		_ = os.Remove(stampPath)
-		if err := populateFirecrackerAssets(ctx, releaseBaseURL, outDir, kataVer, opts, needKata, needFC); err != nil {
+		if err := e.populateFirecrackerAssets(ctx, releaseBaseURL, outDir, kataVer, opts, needKata, needFC); err != nil {
 			return nil, err
 		}
 	}
@@ -456,15 +457,58 @@ func downloadAndExtractFirecrackerKataAssets(ctx context.Context, kataURL, workD
 	return nil
 }
 
-func stageFirecrackerBinary(ctx context.Context, opts FirecrackerOptions, dstPath string) error {
+func isFirecrackerArchiveURL(rawURL string) bool {
+	urlPath := strings.SplitN(rawURL, "?", 2)[0]
+	return strings.HasSuffix(urlPath, ".tgz") || strings.HasSuffix(urlPath, ".tar.gz")
+}
+
+func (e *Env) gcloudProjectFlag() []string {
+	if e.Cfg != nil && e.Cfg.ProjectID != "" {
+		return []string{"--project=" + e.Cfg.ProjectID}
+	}
+	return nil
+}
+
+func (e *Env) stageFirecrackerBinary(ctx context.Context, opts FirecrackerOptions, dstPath string) error {
 	if opts.BinaryPath != "" {
 		return copyRegularExecutable(opts.BinaryPath, dstPath)
 	}
-	urlPath := strings.SplitN(opts.BinaryURL, "?", 2)[0]
-	if strings.HasSuffix(urlPath, ".tgz") || strings.HasSuffix(urlPath, ".tar.gz") {
+	if strings.HasPrefix(opts.BinaryURL, "gs://") {
+		return e.stageFirecrackerFromGCS(ctx, opts.BinaryURL, dstPath)
+	}
+	if isFirecrackerArchiveURL(opts.BinaryURL) {
 		return downloadAndExtractFirecrackerTarGz(ctx, opts.BinaryURL, dstPath)
 	}
 	return downloadToFile(ctx, opts.BinaryURL, dstPath, 0o755)
+}
+
+func (e *Env) stageFirecrackerFromGCS(ctx context.Context, gcsURL, dstPath string) error {
+	if _, err := exec.LookPath("gcloud"); err != nil {
+		return fmt.Errorf("'gcloud' is required to download %s but was not found in PATH: %w", gcsURL, err)
+	}
+	tmpPath := dstPath + ".download"
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	args := append(append([]string{"storage", "cp"}, e.gcloudProjectFlag()...), gcsURL, tmpPath)
+	if err := e.runCmd(ctx, nil, "gcloud", args...); err != nil {
+		return fmt.Errorf("while downloading %s from GCS: %w", gcsURL, err)
+	}
+	if isFirecrackerArchiveURL(gcsURL) {
+		return extractFirecrackerTarGzFile(ctx, tmpPath, dstPath)
+	}
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, dstPath)
+}
+
+func extractFirecrackerTarGzFile(ctx context.Context, archivePath, dstPath string) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return extractFirecrackerTarGz(ctx, f, dstPath)
 }
 
 func copyRegularExecutable(srcPath, dstPath string) error {
@@ -615,10 +659,7 @@ func (e *Env) stageFirecrackerAssetsToRustfs(ctx context.Context, bucket string,
 }
 
 func (e *Env) stageFirecrackerAssetsToGCS(ctx context.Context, bucket string, digests map[string]string) error {
-	var projectFlag []string
-	if e.Cfg.ProjectID != "" {
-		projectFlag = []string{"--project=" + e.Cfg.ProjectID}
-	}
+	projectFlag := e.gcloudProjectFlag()
 
 	prefixURL := fmt.Sprintf("gs://%s/%s/", bucket, microvmAssetsPrefix)
 	lsArgs := append(append([]string{"storage", "ls", "--recursive"}, projectFlag...), prefixURL)

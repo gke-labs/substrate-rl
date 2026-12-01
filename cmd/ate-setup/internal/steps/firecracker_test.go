@@ -221,6 +221,7 @@ func TestFirecrackerOptionsValidate(t *testing.T) {
 		{name: "empty uses cached binary", opts: FirecrackerOptions{}},
 		{name: "local binary", opts: FirecrackerOptions{BinaryPath: "/tmp/firecracker"}},
 		{name: "url with valid sha", opts: FirecrackerOptions{BinaryURL: "https://example.com/fc", SHA256: validSHA}},
+		{name: "gs url with valid sha", opts: FirecrackerOptions{BinaryURL: "gs://bucket/firecracker", SHA256: validSHA}},
 		{name: "both path and url rejected", opts: FirecrackerOptions{BinaryPath: "/a", BinaryURL: "https://b"}, wantErr: true},
 		{name: "short sha rejected", opts: FirecrackerOptions{BinaryPath: "/a", SHA256: "deadbeef"}, wantErr: true},
 		{name: "uppercase sha rejected", opts: FirecrackerOptions{BinaryPath: "/a", SHA256: strings.ToUpper(validSHA)}, wantErr: true},
@@ -353,7 +354,7 @@ func TestAssembleFirecrackerAssetsLocalBinary(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	outDir := t.TempDir()
-	digests, err := assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", FirecrackerOptions{BinaryPath: fcSrc}, kataDigests)
+	digests, err := (&Env{}).assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", FirecrackerOptions{BinaryPath: fcSrc}, kataDigests)
 	if err != nil {
 		t.Fatalf("assembleFirecrackerAssets() = %v", err)
 	}
@@ -420,7 +421,8 @@ func TestAssembleFirecrackerAssetsFromTarGzURLAndRawURL(t *testing.T) {
 		BinaryURL: srv.URL + "/firecracker-v1.19.0-x86_64.tgz",
 		SHA256:    sha256HexString(fcBody),
 	}
-	if _, err := assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", opts, kataDigests); err != nil {
+	env := &Env{}
+	if _, err := env.assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", opts, kataDigests); err != nil {
 		t.Fatalf("assembleFirecrackerAssets() = %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(outDir, "firecracker"))
@@ -432,7 +434,7 @@ func TestAssembleFirecrackerAssetsFromTarGzURLAndRawURL(t *testing.T) {
 	}
 
 	// Re-running with cached Kata files skips re-downloading kata-static.
-	if _, err := assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", FirecrackerOptions{SHA256: opts.SHA256}, kataDigests); err != nil {
+	if _, err := env.assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", FirecrackerOptions{SHA256: opts.SHA256}, kataDigests); err != nil {
 		t.Fatalf("second assembleFirecrackerAssets() = %v", err)
 	}
 	if kataHits != 1 {
@@ -440,7 +442,7 @@ func TestAssembleFirecrackerAssetsFromTarGzURLAndRawURL(t *testing.T) {
 	}
 
 	// Raw binary URL also works.
-	if _, err := assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", FirecrackerOptions{BinaryURL: srv.URL + "/firecracker-raw"}, kataDigests); err != nil {
+	if _, err := env.assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", FirecrackerOptions{BinaryURL: srv.URL + "/firecracker-raw"}, kataDigests); err != nil {
 		t.Fatalf("raw url assembleFirecrackerAssets() = %v", err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(outDir, "firecracker")); string(got) != rawBody {
@@ -459,6 +461,87 @@ func TestAssembleFirecrackerAssetsFromTarGzURLAndRawURL(t *testing.T) {
 	}
 }
 
+func TestAssembleFirecrackerAssetsFromGCSURL(t *testing.T) {
+	silenceStepLog(t)
+
+	const rawBody = "fake-gcs-raw-firecracker"
+	const tgzBody = "fake-gcs-tgz-firecracker"
+	fixtures := t.TempDir()
+	rawFile := filepath.Join(fixtures, "raw-fc")
+	if err := os.WriteFile(rawFile, []byte(rawBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tgzFile := filepath.Join(fixtures, "fc.tgz")
+	tgzBytes := buildFirecrackerTarGz(t, []tarTestEntry{
+		{name: "release-v1.19.0-x86_64/firecracker-v1.19.0-x86_64", typeflag: tar.TypeReg, body: tgzBody},
+	})
+	if err := os.WriteFile(tgzFile, tgzBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	callsFile := filepath.Join(t.TempDir(), "gcloud-calls.txt")
+	script := "#!/bin/sh\necho \"$*\" >> " + callsFile + "\nsrc=\"\"\ndst=\"\"\nfor arg in \"$@\"; do\n  src=\"$dst\"\n  dst=\"$arg\"\ndone\ncase \"$src\" in\n  *raw-fc) cp " + rawFile + " \"$dst\" ;;\n  *.tgz|*.tar.gz) cp " + tgzFile + " \"$dst\" ;;\n  *) exit 1 ;;\nesac\n"
+	writeFakeCLI(t, binDir, "gcloud", script)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	outDir := t.TempDir()
+	for name, body := range map[string]string{"vmlinux": "k", "rootfs.img": "r"} {
+		if err := os.WriteFile(filepath.Join(outDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kataDigests := map[string]string{"vmlinux": sha256HexString("k"), "rootfs.img": sha256HexString("r")}
+
+	envWithProject := &Env{Cfg: &config.Config{Root: t.TempDir(), ProjectID: "proj-1"}}
+	rawOpts := FirecrackerOptions{BinaryURL: "gs://shared-bucket/fc/raw-fc", SHA256: sha256HexString(rawBody)}
+	if _, err := envWithProject.assembleFirecrackerAssets(t.Context(), "http://unused", outDir, "4.3.1", rawOpts, kataDigests); err != nil {
+		t.Fatalf("raw gs:// assembleFirecrackerAssets() = %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(outDir, "firecracker"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm()&0o111 == 0 {
+		t.Errorf("firecracker mode = %v, want executable bit set", fi.Mode())
+	}
+
+	envNoProject := &Env{}
+	for _, url := range []string{"gs://shared-bucket/fc/firecracker.tgz", "gs://shared-bucket/fc/firecracker.tar.gz"} {
+		opts := FirecrackerOptions{BinaryURL: url, SHA256: sha256HexString(tgzBody)}
+		if _, err := envNoProject.assembleFirecrackerAssets(t.Context(), "http://unused", outDir, "4.3.1", opts, kataDigests); err != nil {
+			t.Fatalf("%s assembleFirecrackerAssets() = %v", url, err)
+		}
+		got, err := os.ReadFile(filepath.Join(outDir, "firecracker"))
+		if err != nil || string(got) != tgzBody {
+			t.Fatalf("%s staged = %q (err=%v), want %q", url, got, err, tgzBody)
+		}
+	}
+
+	calls, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(calls), "storage cp --project=proj-1 gs://shared-bucket/fc/raw-fc ") {
+		t.Errorf("missing expected project-scoped gcloud cp in:\n%s", calls)
+	}
+	if !strings.Contains(string(calls), "storage cp gs://shared-bucket/fc/firecracker.tgz ") {
+		t.Errorf("missing expected unscoped gcloud cp in:\n%s", calls)
+	}
+
+	if err := envNoProject.stageFirecrackerFromGCS(t.Context(), "gs://shared-bucket/fc/missing", filepath.Join(t.TempDir(), "fc")); err == nil || !strings.Contains(err.Error(), "from GCS") {
+		t.Errorf("failed gcloud cp err = %v, want 'from GCS'", err)
+	}
+	if err := extractFirecrackerTarGzFile(t.Context(), filepath.Join(t.TempDir(), "missing.tgz"), filepath.Join(t.TempDir(), "fc")); err == nil {
+		t.Error("extractFirecrackerTarGzFile(missing) succeeded, want error")
+	}
+
+	t.Setenv("PATH", t.TempDir())
+	if err := envNoProject.stageFirecrackerFromGCS(t.Context(), "gs://shared-bucket/fc/raw-fc", filepath.Join(t.TempDir(), "fc")); err == nil || !strings.Contains(err.Error(), "'gcloud' is required") {
+		t.Errorf("missing gcloud err = %v, want gcloud required error", err)
+	}
+}
+
 func TestAssembleFirecrackerAssetsErrors(t *testing.T) {
 	silenceStepLog(t)
 
@@ -466,7 +549,7 @@ func TestAssembleFirecrackerAssetsErrors(t *testing.T) {
 	kataDigests := map[string]string{"vmlinux": sha256HexString("k"), "rootfs.img": sha256HexString("r")}
 
 	// Missing firecracker with neither path nor url.
-	if _, err := assembleFirecrackerAssets(t.Context(), "http://unused", outDir, "4.3.1", FirecrackerOptions{}, kataDigests); err == nil || !strings.Contains(err.Error(), "supply --firecracker-binary") {
+	if _, err := (&Env{}).assembleFirecrackerAssets(t.Context(), "http://unused", outDir, "4.3.1", FirecrackerOptions{}, kataDigests); err == nil || !strings.Contains(err.Error(), "supply --firecracker-binary") {
 		t.Fatalf("missing binary err = %v, want supply hint", err)
 	}
 
@@ -486,7 +569,7 @@ func TestAssembleFirecrackerAssetsErrors(t *testing.T) {
 		}
 	}
 	opts := FirecrackerOptions{BinaryPath: fcSrc, SHA256: sha256HexString("different-bytes")}
-	if _, err := assembleFirecrackerAssets(t.Context(), "http://unused", outDir, "4.3.1", opts, kataDigests); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+	if _, err := (&Env{}).assembleFirecrackerAssets(t.Context(), "http://unused", outDir, "4.3.1", opts, kataDigests); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
 		t.Fatalf("mismatch err = %v, want sha256 mismatch", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(outDir, assetStampFile)); !errors.Is(statErr, os.ErrNotExist) {

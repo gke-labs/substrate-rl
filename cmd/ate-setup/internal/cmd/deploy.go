@@ -263,7 +263,7 @@ func init() {
 			Key: "firecracker.url", Env: "ATE_FIRECRACKER_URL", Flag: "firecracker-url",
 			Kind: config.KindString, Default: "",
 			Commands: []string{deployFirecrackerSandboxConfigPath},
-			Usage:    "URL of an amd64 Firecracker binary or .tgz release archive to download",
+			Usage:    "URL (http(s):// or gs://) of an amd64 Firecracker binary or .tgz/.tar.gz release archive to download",
 		},
 		config.Setting{
 			Key: "firecracker.sha256", Env: "ATE_FIRECRACKER_SHA256", Flag: "firecracker-sha256",
