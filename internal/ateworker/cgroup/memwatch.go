@@ -42,11 +42,28 @@ const (
 	memoryOvershootMax = 16 << 20
 )
 
+// MemoryWatchConfig configures a MemoryWatch.
+type MemoryWatchConfig struct {
+	// IncludeFilePages counts memory.stat "file" (which includes shmem) for MAP_PRIVATE file-backed guest RAM.
+	IncludeFilePages bool
+}
+
 // MemoryWatch decides when a cgroup with memory.high at its limit is stuck
 // there and should be killed, from how much of the recent past it spent
 // stalled on memory. Check it on a timer, one MemoryWatch per cgroup.
 type MemoryWatch struct {
+	cfg     MemoryWatchConfig
 	samples []stallSample
+}
+
+// NewMemoryWatch returns a MemoryWatch configured with cfg.
+func NewMemoryWatch(cfg MemoryWatchConfig) MemoryWatch {
+	return MemoryWatch{cfg: cfg}
+}
+
+// Reset clears collected stall samples while preserving configuration.
+func (w *MemoryWatch) Reset() {
+	w.samples = w.samples[:0]
 }
 
 type stallSample struct {
@@ -80,7 +97,7 @@ func (w *MemoryWatch) Check(dir string, limit uint64, now time.Time) (bool, uint
 	}
 	// page cache aside, e.g. a snapshot write's dirty pages, which reclaim
 	// can't drop until they're written back
-	used, err := memoryUsed(dir)
+	used, err := memoryUsedFor(dir, w.cfg)
 	if err != nil {
 		return false, current, err
 	}
@@ -91,13 +108,18 @@ func (w *MemoryWatch) Check(dir string, limit uint64, now time.Time) (bool, uint
 		w.samples = w.samples[:0]
 		return false, current, nil
 	}
+	stuck, err := w.recordStallAndEvaluate(dir, now)
+	return stuck, current, err
+}
+
+func (w *MemoryWatch) recordStallAndEvaluate(dir string, now time.Time) (bool, error) {
 	stall, err := memoryStall(dir)
 	if err != nil {
-		return false, current, err
+		return false, err
 	}
 	high, err := memoryHighEvents(dir)
 	if err != nil {
-		return false, current, err
+		return false, err
 	}
 	w.samples = append(w.samples, stallSample{at: now, stall: stall, high: high})
 	// drop what fell out of the window, keeping one sample at or before its start
@@ -107,10 +129,10 @@ func (w *MemoryWatch) Check(dir string, limit uint64, now time.Time) (bool, uint
 	first := w.samples[0]
 	span := now.Sub(first.at)
 	if span < memoryStallMinWindow {
-		return false, current, nil
+		return false, nil
 	}
 	stalled := time.Duration(stall-first.stall) * time.Microsecond
-	return high > first.high && float64(stalled) >= memoryStallKill*float64(span), current, nil
+	return high > first.high && float64(stalled) >= memoryStallKill*float64(span), nil
 }
 
 // memoryCurrent reads memory.current. A missing file is an error wrapping
@@ -135,8 +157,18 @@ func memoryUsed(dir string) (uint64, error) {
 	return sumMemoryStat(dir, memoryUsedStats...)
 }
 
+func memoryUsedFor(dir string, cfg MemoryWatchConfig) (uint64, error) {
+	if cfg.IncludeFilePages {
+		return sumMemoryStat(dir, memoryUsedWithFileStats...)
+	}
+	return memoryUsed(dir)
+}
+
 // memoryUsedStats are the memory.stat keys memoryUsed sums
 var memoryUsedStats = []string{"anon", "shmem", "kernel", "sock"}
+
+// memoryUsedWithFileStats includes "file" (which already contains shmem in cgroup v2 memory.stat).
+var memoryUsedWithFileStats = []string{"anon", "file", "kernel", "sock"}
 
 // sumMemoryStat sums keys from one read of dir's memory.stat, which must have
 // anon.

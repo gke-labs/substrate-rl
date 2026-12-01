@@ -102,3 +102,45 @@ func TestMemoryGuardPaused(t *testing.T) {
 		t.Error("Check() killed after Resume(0)")
 	}
 }
+
+func TestMemoryGuardIncludeFilePagesPreservedAcrossResume(t *testing.T) {
+	const limit = 256 << 20
+	root, name := t.TempDir(), "uid-file"
+	dir := filepath.Join(root, name)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	over := limit + 32<<20
+	for f, v := range map[string]string{
+		"memory.current": strconv.Itoa(over) + "\n",
+		"memory.stat":    "anon 1048576\nfile " + strconv.Itoa(over-1048576) + "\nkernel 0\nsock 0\nshmem 0\n",
+		"cgroup.kill":    "",
+		"cgroup.events":  "populated 0\nfrozen 0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var defaultGuard MemoryGuard
+	defaultGuard.Resume(limit)
+	if _, ok := defaultGuard.Check(context.Background(), root, name); ok {
+		t.Fatal("default MemoryGuard killed a file-page-dominated cgroup")
+	}
+
+	g := NewMemoryGuard(MemoryWatchConfig{IncludeFilePages: true})
+	g.SetWatchConfig(MemoryWatchConfig{IncludeFilePages: true})
+	g.Resume(limit)
+	g.Pause()
+	g.Resume(limit)
+	kill, ok := g.Check(context.Background(), root, name)
+	if !ok {
+		t.Fatal("MemoryGuard with IncludeFilePages did not kill file-backed cgroup after Pause/Resume")
+	}
+	if err := <-kill.Done; err != nil {
+		t.Fatalf("kill failed: %v", err)
+	}
+	if !killWritten(t, root, name) {
+		t.Fatal("cgroup.kill was not written")
+	}
+}

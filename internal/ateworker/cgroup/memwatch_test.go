@@ -210,4 +210,30 @@ func TestMemoryUsed(t *testing.T) {
 	if got, err := memoryUsed(dir); err != nil || got != 1+2+4+8 {
 		t.Errorf("memoryUsed() = %d, %v, want 15", got, err)
 	}
+	if got, err := memoryUsedFor(dir, MemoryWatchConfig{IncludeFilePages: true}); err != nil || got != 1+104+2+4 {
+		t.Errorf("memoryUsedFor(IncludeFilePages=true) = %d, %v, want 111", got, err)
+	}
+}
+
+func TestMemoryWatchIncludeFilePages(t *testing.T) {
+	const limit uint64 = 256 << 20
+	dir := t.TempDir()
+	current := limit + limit/16 + 1
+	// Most memory sits in file (MAP_PRIVATE file-backed guest RAM) with low anon.
+	writeCgroupFiles(t, dir, map[string]string{
+		"memory.current":      fmt.Sprint(current),
+		"memory.stat":         memoryStat(16<<20, current-16<<20),
+		"memory.pressure":     "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+		"memory.events.local": "high 0\n",
+	})
+
+	var defaultWatch MemoryWatch
+	if got, _, err := defaultWatch.Check(dir, limit, time.Now()); err != nil || got {
+		t.Errorf("default Check() = %v, %v, want false (file pages excluded)", got, err)
+	}
+
+	fileWatch := NewMemoryWatch(MemoryWatchConfig{IncludeFilePages: true})
+	if got, _, err := fileWatch.Check(dir, limit, time.Now()); err != nil || !got {
+		t.Errorf("IncludeFilePages Check() = %v, %v, want true", got, err)
+	}
 }
