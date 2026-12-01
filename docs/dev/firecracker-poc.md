@@ -16,14 +16,18 @@ with no `virtiofsd` sidecar, and registers an opt-in `SandboxConfig/firecracker`
 - **Firecracker `main` / `v1.19+` `x86_64` binary** — release `v1.18.0` is too old
   because it lacks read-only VMDK support (`firecracker-microvm/firecracker#5741`)
   and `drive_overrides` / `pmem_overrides` on `/snapshot/load`. Obtain the binary
-  in one of two ways:
-  - **Prebuilt binary (recommended)**: point `--firecracker-url` at a shared GCS
-    object (`gs://<bucket>/...`, raw binary or `.tgz`/`.tar.gz`; requires `gcloud`
-    in `PATH`), an `http(s)://` URL, or a local file via `--firecracker-binary`.
-  - **Build from source**: clone `firecracker-microvm/firecracker` on `main` and
-    run `./tools/devtool -y build --release`. Our verified build is commit
-    `5d68cf7f` (SHA-256
+  in either of two ways:
+  - **Build from source (requires Docker)**:
+    ```sh
+    git clone --depth 1 https://github.com/firecracker-microvm/firecracker.git /tmp/firecracker-main
+    (cd /tmp/firecracker-main && ./tools/devtool -y build --release)
+    # Output: /tmp/firecracker-main/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker
+    ```
+    Tested commit: `5d68cf7f` (SHA-256
     `dabb8dc0aea8e8a46280405158ce91ac9572059f88633898ef563116930b156d`).
+  - **Prebuilt binary (optional)**: point `--firecracker-url` at a shared GCS
+    object (`gs://<bucket>/...`, raw binary or `.tgz`/`.tar.gz`; requires `gcloud`
+    in `PATH`) or an `http(s)://` URL.
 
 ## Setup (2 steps)
 
@@ -41,17 +45,25 @@ go run ./cmd/ate-setup --kind deploy ate-system \
 ```
 
 On GKE, run your standard `go run ./cmd/ate-setup deploy ate-system ...` command
-with your cluster flags (`--project`, `--bucket`, `KO_DOCKER_REPO`, etc.).
+with your cluster flags (`--gcp-project-id`, `--storage-bucket-name`,
+`--ko-docker-repo`, etc.).
 
 ### 2. Stage assets and apply `SandboxConfig/firecracker`
 
-Pass a shared GCS URL (or `http(s)://` URL) — or swap `--firecracker-url` for
-`--firecracker-binary /path/to/firecracker`. Add `--kind` when targeting Kind.
+Pass your locally built binary via `--firecracker-binary` (add `--kind` when
+targeting Kind):
+
+```sh
+go run ./cmd/ate-setup deploy firecracker-sandboxconfig \
+  --firecracker-binary /tmp/firecracker-main/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker
+```
+
+Or pull a prebuilt binary from GCS / HTTP instead:
 
 ```sh
 go run ./cmd/ate-setup deploy firecracker-sandboxconfig \
   --firecracker-url gs://<bucket>/<path-to-firecracker> \
-  --firecracker-sha256 dabb8dc0aea8e8a46280405158ce91ac9572059f88633898ef563116930b156d
+  --firecracker-sha256 <64-hex-sha256>
 ```
 
 This downloads Kata 4.3.1 (`vmlinux` and `rootfs.img`, skipping `virtiofsd`) into
