@@ -18,7 +18,21 @@ git clone --depth 1 https://github.com/firecracker-microvm/firecracker.git /tmp/
 
 ### 2. Deploy or upgrade `ate-system`
 
-Deploy `ate-system` on your GKE cluster as usual. Cloud Hypervisor (`SandboxConfig/microvm`) remains the default for `sandboxClass: microvm`.
+```sh
+go run ./cmd/ate-setup deploy ate-system \
+  --context="${KUBECTL_CONTEXT}" \
+  --gcp-project-id="${PROJECT_ID}" \
+  --gcp-cluster-location="${CLUSTER_LOCATION}" \
+  --gcp-cluster-name="${CLUSTER_NAME}" \
+  --ko-docker-repo="${KO_DOCKER_REPO}" \
+  --ko-default-platforms=linux/amd64 \
+  --storage-bucket-name="${BUCKET_NAME}" \
+  --snapshot-location="gs://${BUCKET_NAME}/" \
+  --snapshot-transfer-gsa-name="${SNAPSHOT_TRANSFER_GSA_NAME}" \
+  --credential-provider='{"name":"k8s.io"}'
+```
+
+If you already have an install config (e.g. `~/.cache/ate-setup/installs/<cluster>.yaml`), pass `--config <path>` instead. Cloud Hypervisor (`SandboxConfig/microvm`) remains the default for `sandboxClass: microvm`.
 
 ### 3. Stage assets and apply `SandboxConfig/firecracker`
 
@@ -113,7 +127,7 @@ kubectl delete namespace ate-demo-counter-firecracker
 
 ## Bare-metal A/B summary
 
-5-round alternating `bperf` on `swebench-astropy-7336` (GKE `c3-highcpu-192-metal`, p50):
+5-round alternating benchmark on `swebench-astropy-7336` (GKE `c3-highcpu-192-metal`, p50):
 
 | Metric | Cloud Hypervisor | Firecracker | Delta |
 |---|---:|---:|---:|
