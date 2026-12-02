@@ -1,18 +1,17 @@
-# Running the Firecracker microVM worker (PoC)
+# Running the Firecracker microVM worker on GKE (PoC)
 
-The `firecracker-worker` branch in `jiayimeow/substrate-private` adds a standalone
-`amd64` Firecracker worker (`cmd/ateworker-firecracker`) alongside the existing
-Cloud Hypervisor worker (`cmd/ateworker-microvm`, kept untouched). It boots the
-same pinned Kata 4.3.1 kernel and rootfs image over `virtio-blk` / read-only VMDK
+The `firecracker-worker` branch adds a standalone `amd64` Firecracker worker
+(`cmd/ateworker-firecracker`) alongside the existing Cloud Hypervisor worker
+(`cmd/ateworker-microvm`, kept untouched). It boots the same pinned Kata 4.3.1
+kernel and rootfs image over `virtio-pmem` DAX + read-only VMDK (`virtio-blk`)
 with no `virtiofsd` sidecar, and registers an opt-in `SandboxConfig/firecracker`
 (`sandboxClass: microvm`, without `is-class-default`).
 
 ## Prerequisites
 
-- **`amd64` cluster with `/dev/kvm`** — either a local Linux/KVM Kind cluster
-  (see [microvm-local.md](microvm-local.md)) or GKE bare-metal nodes (e.g.
-  `c3-highcpu-192-metal`), plus the base tooling from the
-  [README Quickstart](../../README.md#quickstart-development).
+- **GKE cluster with `amd64` bare-metal / KVM nodes** (e.g. `c3-highcpu-192-metal`),
+  configured with `kubectl`, `gcloud`, and an Artifact Registry / GCR repo for
+  `KO_DOCKER_REPO`.
 - **Firecracker `main` / `v1.19+` `x86_64` binary** — release `v1.18.0` is too old
   because it lacks read-only VMDK support (`firecracker-microvm/firecracker#5741`)
   and `drive_overrides` / `pmem_overrides` on `/snapshot/load`. Obtain the binary
@@ -27,50 +26,47 @@ with no `virtiofsd` sidecar, and registers an opt-in `SandboxConfig/firecracker`
     `dabb8dc0aea8e8a46280405158ce91ac9572059f88633898ef563116930b156d`).
   - **Prebuilt binary (optional)**: point `--firecracker-url` at a shared GCS
     object (`gs://<bucket>/...`, raw binary or `.tgz`/`.tar.gz`; requires `gcloud`
-    in `PATH`) or an `http(s)://` URL.
+    in `PATH`).
 
 ## Setup (2 steps)
 
-### 1. Deploy the control plane
+### 1. Deploy or upgrade `ate-system`
 
-Install or upgrade `ate-system` as usual. Cloud Hypervisor's `SandboxConfig/microvm`
-stays the default for `sandboxClass: microvm`.
-
-On Kind:
-
-```sh
-go run ./cmd/ate-setup --kind deploy ate-system \
-  --credential-provider='{"name":"k8s.io"}' \
-  --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ate-system/sa/atenet-client
-```
-
-On GKE, run your standard `go run ./cmd/ate-setup deploy ate-system ...` command
-with your cluster flags (`--gcp-project-id`, `--storage-bucket-name`,
-`--ko-docker-repo`, etc.).
+Deploy `ate-system` on your GKE cluster as usual with your cluster flags
+(`--context`, `--gcp-project-id`, `--gcp-cluster-location`, `--gcp-cluster-name`,
+`--storage-bucket-name`, `--snapshot-location`, `--ko-docker-repo`,
+`--ko-default-platforms=linux/amd64`, etc.). Cloud Hypervisor's
+`SandboxConfig/microvm` remains the default for `sandboxClass: microvm`.
 
 ### 2. Stage assets and apply `SandboxConfig/firecracker`
 
-Pass your locally built binary via `--firecracker-binary` (add `--kind` when
-targeting Kind):
+Pass your locally built binary via `--firecracker-binary` along with the same
+GKE flags:
 
 ```sh
 go run ./cmd/ate-setup deploy firecracker-sandboxconfig \
+  --context="${KUBECTL_CONTEXT}" \
+  --gcp-project-id="${PROJECT_ID}" \
+  --storage-bucket-name="${BUCKET_NAME}" \
   --firecracker-binary /tmp/firecracker-main/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker
 ```
 
-Or pull a prebuilt binary from GCS / HTTP instead:
+Or pull a prebuilt binary from GCS instead:
 
 ```sh
 go run ./cmd/ate-setup deploy firecracker-sandboxconfig \
+  --context="${KUBECTL_CONTEXT}" \
+  --gcp-project-id="${PROJECT_ID}" \
+  --storage-bucket-name="${BUCKET_NAME}" \
   --firecracker-url gs://<bucket>/<path-to-firecracker> \
   --firecracker-sha256 <64-hex-sha256>
 ```
 
 This downloads Kata 4.3.1 (`vmlinux` and `rootfs.img`, skipping `virtiofsd`) into
 `bin/firecracker-assets/amd64/`, verifies SHA-256 digests, uploads the three
-content-addressed objects under `microvm-assets/amd64/<sha256>` (in-cluster
-`rustfs` on Kind or `gs://<bucket>-assets` on GKE), updates the `SandboxConfig`
-admission policy, and applies `SandboxConfig/firecracker`.
+content-addressed objects to `gs://${BUCKET_NAME}-assets/microvm-assets/amd64/<sha256>`,
+updates the `SandboxConfig` admission policy, and applies
+`SandboxConfig/firecracker`.
 
 ## Running any workload
 
@@ -109,12 +105,10 @@ The checked-in Firecracker manifests are
 and
 [`demos/counter/counter-firecracker-template.yaml.tmpl`](../../demos/counter/counter-firecracker-template.yaml.tmpl).
 
-1. Set `KO_DOCKER_REPO` (`localhost:5001` on Kind, or your Artifact Registry repo
-   on GKE) and `KO_DEFAULTPLATFORMS=linux/amd64`, then deploy the `WorkerPool`
-   and `ActorTemplate`:
+1. Build and deploy the `WorkerPool` and `ActorTemplate`:
 
 ```sh
-export KO_DOCKER_REPO=localhost:5001   # or your registry on GKE
+export KO_DOCKER_REPO=gcr.io/${PROJECT_ID}/ate-images   # or your Artifact Registry repo
 export KO_DEFAULTPLATFORMS=linux/amd64
 
 ./hack/run-tool.sh ko resolve --base-import-paths -f demos/counter/counter-firecracker.yaml.tmpl \
@@ -132,17 +126,15 @@ kubectl get workerpools -n ate-demo-counter-firecracker
 kubectl ate get actor-templates -a ate-demo-counter-firecracker
 ```
 
-3. Create an actor and start a local proxy (install the plugin first with
-   `go install ./cmd/kubectl-ate` if needed):
+3. Create an actor and test a `MEMORY` suspend/resume round-trip (install the
+   plugin first with `go install ./cmd/kubectl-ate` if needed):
 
 ```sh
 kubectl ate create actor my-counter-1 -a ate-demo-counter-firecracker --template counter-firecracker
 kubectl ate proxy actor my-counter-1 -a ate-demo-counter-firecracker
 ```
 
-4. In a second terminal, increment the counter, suspend (`MEMORY` fidelity is
-   configured on the template; pass `--mode=sync` to wait for object-store upload),
-   and hit it again to resume:
+In a second terminal:
 
 ```sh
 curl -X POST http://localhost:8000
@@ -154,7 +146,7 @@ curl -X POST http://localhost:8000
 # preserved memory count: 2 | preserved file counter: 2 | preserved rootfs counter: 2
 ```
 
-5. Clean up when done:
+4. Clean up when done:
 
 ```sh
 kubectl ate delete actor my-counter-1 -a ate-demo-counter-firecracker
@@ -165,7 +157,7 @@ kubectl delete namespace ate-demo-counter-firecracker
 
 ## Known scope and limitations
 
-- **`amd64` only** — `arm64` is not wired in this PoC.
+- **GKE `amd64` only** — `arm64` is not wired in this PoC.
 - **No external CSI volumes** — `ExternalVolumes` requests return `Unimplemented`.
 - **No `jailer`** — workers use a capability-dropped network-namespace helper and
   Firecracker's default per-thread seccomp filters.
