@@ -5,6 +5,11 @@ on:
     # Weekly on Mondays at 15:00 UTC
     - cron: "0 15 * * 1"
   workflow_dispatch:
+    inputs:
+      upstream_branch:
+        description: "Upstream branch in agent-substrate/substrate to compare against"
+        required: false
+        default: "main"
 
 permissions:
   contents: read
@@ -19,35 +24,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Compare against agent-substrate/substrate main
-        shell: bash
-        run: |
-          set -euo pipefail
-          git remote add upstream https://github.com/agent-substrate/substrate.git
-          git fetch upstream main --quiet
-
-          BEHIND=$(git rev-list --count HEAD..upstream/main)
-          AHEAD=$(git rev-list --count upstream/main..HEAD)
-
-          {
-            echo "## Upstream Sync Status"
-            echo ""
-            echo "- **Upstream:** \`agent-substrate/substrate\` (\`main\`)"
-            echo "- **Commits behind upstream:** ${BEHIND}"
-            echo "- **Commits ahead of upstream:** ${AHEAD}"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          if [ "$BEHIND" -gt 0 ]; then
-            {
-              echo "### Recent Unsynced Upstream Commits (up to 20)"
-              echo '```text'
-              git log --oneline -n 20 HEAD..upstream/main
-              echo '```'
-              echo ""
-              echo "Follow \`docs/upstreaming.md\` (Section 3) to fast-forward \`upstream-main\` and open a \`sync/upstream-YYYY-MM-DD\` PR."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::notice::substrate-rl main is ${BEHIND} commit(s) behind agent-substrate/substrate main."
-          else
-            echo "substrate-rl is up to date with agent-substrate/substrate main." >> "$GITHUB_STEP_SUMMARY"
-          fi
+      - name: Compare against agent-substrate/substrate
+        env:
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+        run: bash .github/scripts/fork/check-upstream-sync.sh

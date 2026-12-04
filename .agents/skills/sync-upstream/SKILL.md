@@ -75,8 +75,8 @@ Upstream merges often bump dependency versions or alter module graphs across cor
    ```bash
    git diff --name-only origin/main..HEAD -- '*go.mod' '*go.sum' '*pyproject.toml' '*requirements*.txt' '*uv.lock' '*package.json' '*package-lock.json' '*Cargo.toml' '*Cargo.lock' '*MODULE.bazel'
    ```
-2. Run the appropriate ecosystem sync/tidy commands for every affected manifest so both core packages and `rl/` packages resolve cleanly against updated upstream dependencies:
-   - **Go:** `go mod tidy` (and `go work sync` if a `go.work` exists)
+2. Run the appropriate ecosystem sync/tidy commands for every affected manifest so both core packages and fork modules (`rl/`, `repos/*`) resolve cleanly against updated upstream dependencies:
+   - **Go (with vendoring):** `go mod tidy && go mod vendor` (and run `go mod tidy` in any sub-modules under `repos/*` that import core packages)
    - **Python:** `uv lock` / project-configured dependency sync (follow virtual env / project tooling—never global `pip install`)
    - **Node/TS:** `npm install` / `pnpm install` (matching existing lockfile)
    - **Rust:** `cargo update --workspace`

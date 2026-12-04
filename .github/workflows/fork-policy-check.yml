@@ -68,9 +68,11 @@ jobs:
             const forkOnlyPrefixes = [
               'rl/',
               'benchmarks/rl/',
+              'benchmarking/rl/',
               'docs/',
               '.github/',
               '.agents/',
+              'vendor/',
             ];
             const forkOnlyExact = new Set([
               'README.md',
@@ -98,6 +100,7 @@ jobs:
               if (
                 f.filename.startsWith('rl/') ||
                 f.filename.startsWith('benchmarks/rl/') ||
+                f.filename.startsWith('benchmarking/rl/') ||
                 isSamePackageRlFile(f.filename)
               ) {
                 rlFiles.push(f.filename);

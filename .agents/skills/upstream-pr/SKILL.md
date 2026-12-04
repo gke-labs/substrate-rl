@@ -13,8 +13,13 @@ Follow this procedure to extract clean, self-contained changes from `gke-labs/su
 
 ## Prerequisites & Guardrails
 
-- Read [`docs/fork-policy.md`](../../../docs/fork-policy.md) and [`docs/upstreaming.md`](../../../docs/upstreaming.md) if you need policy details.
-- **Never** include `rl/`, `benchmarks/rl/`, `docs/rl/`, same-package `rl_*.*`/`*_rl.*` files, `docs/fork-*.md`, or `FORK-ONLY(substrate-rl)` comments in an upstream PR.
+- Read [`docs/fork-policy.md`](../../../docs/fork-policy.md), [`docs/upstreaming.md`](../../../docs/upstreaming.md), and upstream `AGENTS.md` / `CONTRIBUTING.md`.
+- **Never** include `rl/`, `benchmarks/rl/`, `benchmarking/rl/`, `docs/rl/`, same-package `rl_*.*`/`*_rl.*` files, `docs/fork-*.md`, or `FORK-ONLY(substrate-rl)` comments in an upstream PR.
+- **Follow upstream contributor rules:**
+  - Never add AI co-author or assisted-by trailers.
+  - Never sign off DCO (`Signed-off-by`) on behalf of a human; remind the human contributor to certify DCO.
+  - Include `AI use:` in the upstream PR description explaining how AI assisted.
+  - Keep commit messages and PR descriptions brief, plain English, and free of em-dashes or filler.
 - **Never** push to `upstream` or `upstream-main`, and **always** ask the user for explicit confirmation before pushing a branch or running `gh pr create` against `agent-substrate/substrate`.
 
 ## Step 1: Verify Git State & Remotes
