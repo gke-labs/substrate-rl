@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"syscall"
 	"unsafe"
 
 	"github.com/vishvananda/netlink"
@@ -92,16 +91,13 @@ type tunIfReq struct {
 
 // addSingleQueueTap creates a persistent single-queue tap directly via /dev/net/tun
 // and closes the raw fd before returning without registering it in Go's epoll poller
-// (avoiding deferred kernel fput/tun_detach races) and under syscall.ForkLock.RLock
-// (preventing concurrent subprocess clones from inheriting the open tun fd).
+// (avoiding deferred kernel fput/tun_detach races).
 func addSingleQueueTap(name string, mtu int) ([]*os.File, error) {
 	if len(name) >= unix.IFNAMSIZ {
 		return nil, fmt.Errorf("tap name %q exceeds IFNAMSIZ-1", name)
 	}
-	syscall.ForkLock.RLock()
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
-		syscall.ForkLock.RUnlock()
 		return nil, fmt.Errorf("open /dev/net/tun: %w", err)
 	}
 	var req tunIfReq
@@ -110,31 +106,25 @@ func addSingleQueueTap(name string, mtu int) ([]*os.File, error) {
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETIFF), uintptr(unsafe.Pointer(&req)))
 	if errno != 0 {
 		_ = unix.Close(fd)
-		syscall.ForkLock.RUnlock()
 		return nil, fmt.Errorf("TUNSETIFF %q: %w", name, errno)
 	}
 	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETOWNER), uintptr(os.Geteuid()))
 	if errno != 0 {
 		_ = unix.Close(fd)
-		syscall.ForkLock.RUnlock()
 		return nil, fmt.Errorf("TUNSETOWNER %q: %w", name, errno)
 	}
 	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETGROUP), uintptr(os.Getegid()))
 	if errno != 0 {
 		_ = unix.Close(fd)
-		syscall.ForkLock.RUnlock()
 		return nil, fmt.Errorf("TUNSETGROUP %q: %w", name, errno)
 	}
 	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETPERSIST), 1)
 	if errno != 0 {
 		_ = unix.Close(fd)
-		syscall.ForkLock.RUnlock()
 		return nil, fmt.Errorf("TUNSETPERSIST %q: %w", name, errno)
 	}
-	closeErr := unix.Close(fd)
-	syscall.ForkLock.RUnlock()
-	if closeErr != nil {
-		return nil, fmt.Errorf("close /dev/net/tun: %w", closeErr)
+	if err := unix.Close(fd); err != nil {
+		return nil, fmt.Errorf("close /dev/net/tun: %w", err)
 	}
 	if mtu > 0 {
 		if link, err := netlink.LinkByName(name); err == nil && link.Attrs().MTU != mtu {

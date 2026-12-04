@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -51,6 +52,11 @@ type netNSExecDeps struct {
 }
 
 func RunNetNSExec(args []string) error {
+	// setns, prctl (capbset/ambient/no_new_privs), capset, and execve are all
+	// per-OS-thread in Linux. Pin this goroutine to one OS thread so the Go
+	// scheduler cannot migrate us onto another M (which would still be in the
+	// worker pod's netns with full capabilities!) between setns/dropCaps and execve.
+	runtime.LockOSThread()
 	return runNetNSExecWith(args, netNSExecDeps{
 		setns:    unix.Setns,
 		closeFD:  unix.Close,
@@ -128,6 +134,7 @@ func CommandInNetNS(
 		return nil, nil, err
 	}
 	cmd := exec.Command(selfExe, NetNSExecFlag, string(raw))
+	cmd.Env = append(os.Environ(), "GOMAXPROCS=1", "GOGC=off")
 	cmd.ExtraFiles = []*os.File{nsFile}
 	if baseAttr != nil {
 		attr := *baseAttr
