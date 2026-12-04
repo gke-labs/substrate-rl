@@ -28,7 +28,7 @@ import (
 
 const (
 	snapshotWriteHeadroom = 16 << 20
-	snapshotWriteSlots    = 2
+	snapshotWriteSlots    = 8
 	memoryReservedBytes   = 32<<20 + snapshotWriteSlots*snapshotWriteHeadroom
 )
 

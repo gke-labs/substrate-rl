@@ -90,7 +90,8 @@ func addSingleQueueTap(name string, mtu int) ([]*os.File, error) {
 		Owner:     uint32(os.Geteuid()),
 		Group:     uint32(os.Getegid()),
 	}
-	return tap.Fds, netlink.LinkAdd(tap)
+	err := netlink.LinkAdd(tap)
+	return tap.Fds, err
 }
 
 func configureGatewayTap(name string) error {

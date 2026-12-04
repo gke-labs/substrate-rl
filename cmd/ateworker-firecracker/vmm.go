@@ -194,7 +194,7 @@ func waitFCAPISocket(ctx context.Context, proc *child.Process, apiSocket, consol
 		case <-readyCtx.Done():
 		}
 	}()
-	if err := fc.WaitReady(readyCtx, apiSocket, 5*time.Second); err != nil {
+	if err := fc.WaitReady(readyCtx, apiSocket, 30*time.Second); err != nil {
 		select {
 		case <-proc.Done():
 			return fmt.Errorf("firecracker exited before serving its API socket: %s (see %s)", proc.Exit(), consoleLog)

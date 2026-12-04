@@ -171,12 +171,12 @@ func TestMemoryWatchConfigAndBooking(t *testing.T) {
 	if !fcMemoryWatchConfig.IncludeFilePages {
 		t.Fatal("fcMemoryWatchConfig must set IncludeFilePages=true for MAP_PRIVATE snapshot restores")
 	}
-	if got := actorBooking(1 << 30); got != (1<<30)+4<<20+8<<20 {
+	if got := actorBooking(1<<30, 1<<30); got != (1<<30)+4<<20+8<<20 {
 		t.Errorf("actorBooking(1GiB) = %d", got)
 	}
 	svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
 	svc.throttleMemory = true
-	if got := svc.leafMemoryHigh(512 << 20); got != actorBooking(512<<20) {
+	if got := svc.leafMemoryHigh(512 << 20); got != actorBooking(512<<20, 512<<20) {
 		t.Errorf("leafMemoryHigh = %d", got)
 	}
 	svc.throttleMemory = false
@@ -288,10 +288,10 @@ func TestAdmitActorAndAssetResolution(t *testing.T) {
 	a1 := resources.ActorAttribution{UID: "00000000-0000-4000-8000-000000000001"}
 	a2 := resources.ActorAttribution{UID: "00000000-0000-4000-8000-000000000002"}
 
-	if _, _, err := svc.admitActor(a1, false, 128<<20); err != nil {
+	if _, _, err := svc.admitActor(a1, false, 128<<20, 128<<20); err != nil {
 		t.Fatalf("admitActor a1: %v", err)
 	}
-	if _, _, err := svc.admitActor(a2, false, 128<<20); apierror.Code(err) != codes.ResourceExhausted {
+	if _, _, err := svc.admitActor(a2, false, 128<<20, 128<<20); apierror.Code(err) != codes.ResourceExhausted {
 		t.Fatalf("admitActor over capacity expected ResourceExhausted, got %v", err)
 	}
 	if _, _, _, err := svc.resolveAssets(map[string]string{}); err == nil {
