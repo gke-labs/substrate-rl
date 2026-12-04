@@ -85,7 +85,7 @@ var (
 	tunnelConfig = atunnel.RegisterFlags(pflag.CommandLine)
 
 	readinessListenAddress = pflag.String("readiness-listen-address", "0.0.0.0:8080", "Address for the HTTP /readyz and /healthz probes")
-	maxActors              = pflag.Int("max-actors", 1000, "How many actors this worker will host at once")
+	maxActors              = pflag.Int("max-actors", 4000, "How many actors this worker will host at once")
 	usageSampleInterval    = pflag.Duration("usage-sample-interval", time.Minute, "How often the ateworker samples actor resource usage.")
 )
 

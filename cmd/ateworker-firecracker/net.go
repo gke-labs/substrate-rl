@@ -21,10 +21,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"syscall"
+	"unsafe"
 
 	"github.com/vishvananda/netlink"
 	"go.ate.dev/substrate/internal/ateworker/actornet"
 	"go.ate.dev/substrate/internal/netns"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -81,17 +84,66 @@ func deleteExistingLink(name string) {
 	}
 }
 
+type tunIfReq struct {
+	Name  [unix.IFNAMSIZ]byte
+	Flags uint16
+	pad   [40 - unix.IFNAMSIZ - 2]byte
+}
+
+// addSingleQueueTap creates a persistent single-queue tap directly via /dev/net/tun
+// and closes the raw fd before returning without registering it in Go's epoll poller
+// (avoiding deferred kernel fput/tun_detach races) and under syscall.ForkLock.RLock
+// (preventing concurrent subprocess clones from inheriting the open tun fd).
 func addSingleQueueTap(name string, mtu int) ([]*os.File, error) {
-	tap := &netlink.Tuntap{
-		LinkAttrs: netlink.LinkAttrs{Name: name, MTU: mtu},
-		Mode:      netlink.TUNTAP_MODE_TAP,
-		Flags:     netlink.TUNTAP_NO_PI | netlink.TUNTAP_VNET_HDR,
-		Queues:    1,
-		Owner:     uint32(os.Geteuid()),
-		Group:     uint32(os.Getegid()),
+	if len(name) >= unix.IFNAMSIZ {
+		return nil, fmt.Errorf("tap name %q exceeds IFNAMSIZ-1", name)
 	}
-	err := netlink.LinkAdd(tap)
-	return tap.Fds, err
+	syscall.ForkLock.RLock()
+	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		syscall.ForkLock.RUnlock()
+		return nil, fmt.Errorf("open /dev/net/tun: %w", err)
+	}
+	var req tunIfReq
+	copy(req.Name[:], name)
+	req.Flags = uint16(unix.IFF_TAP | unix.IFF_NO_PI | unix.IFF_VNET_HDR)
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETIFF), uintptr(unsafe.Pointer(&req)))
+	if errno != 0 {
+		_ = unix.Close(fd)
+		syscall.ForkLock.RUnlock()
+		return nil, fmt.Errorf("TUNSETIFF %q: %w", name, errno)
+	}
+	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETOWNER), uintptr(os.Geteuid()))
+	if errno != 0 {
+		_ = unix.Close(fd)
+		syscall.ForkLock.RUnlock()
+		return nil, fmt.Errorf("TUNSETOWNER %q: %w", name, errno)
+	}
+	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETGROUP), uintptr(os.Getegid()))
+	if errno != 0 {
+		_ = unix.Close(fd)
+		syscall.ForkLock.RUnlock()
+		return nil, fmt.Errorf("TUNSETGROUP %q: %w", name, errno)
+	}
+	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETPERSIST), 1)
+	if errno != 0 {
+		_ = unix.Close(fd)
+		syscall.ForkLock.RUnlock()
+		return nil, fmt.Errorf("TUNSETPERSIST %q: %w", name, errno)
+	}
+	closeErr := unix.Close(fd)
+	syscall.ForkLock.RUnlock()
+	if closeErr != nil {
+		return nil, fmt.Errorf("close /dev/net/tun: %w", closeErr)
+	}
+	if mtu > 0 {
+		if link, err := netlink.LinkByName(name); err == nil && link.Attrs().MTU != mtu {
+			if err := netlink.LinkSetMTU(link, mtu); err != nil {
+				return nil, fmt.Errorf("LinkSetMTU %q: %w", name, err)
+			}
+		}
+	}
+	return nil, nil
 }
 
 func configureGatewayTap(name string) error {
