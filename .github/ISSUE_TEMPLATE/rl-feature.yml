@@ -1,0 +1,44 @@
+name: RL Feature or Performance Proposal
+description: Propose an RL-focused feature, optimization, or benchmark in substrate-rl
+title: "[RL] "
+labels: ["rl"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation / Problem Statement
+      description: What RL workload bottleneck or capability gap does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: High-level design, affected components, and expected performance/behavior impact.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: classification
+    attributes:
+      label: Expected Fork Classification
+      description: See docs/fork-policy.md for definitions.
+      options:
+        - upstream-first (submit directly to agent-substrate/substrate)
+        - upstream-candidate (validate in substrate-rl, then stream upstream)
+        - fork-only (RL-specific; keep isolated in substrate-rl)
+    validations:
+      required: true
+
+  - type: input
+    id: upstream_link
+    attributes:
+      label: Related Upstream Issue / PR (optional)
+      placeholder: https://github.com/agent-substrate/substrate/issues/...
+
+  - type: textarea
+    id: isolation
+    attributes:
+      label: Core File Impact & Isolation Plan
+      description: Which core upstream files (if any) will need changes, and how can RL-specific logic stay isolated under rl/?

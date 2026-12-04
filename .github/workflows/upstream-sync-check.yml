@@ -1,0 +1,30 @@
+name: Upstream Sync Status
+
+on:
+  schedule:
+    # Weekly on Mondays at 15:00 UTC
+    - cron: "0 15 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream_branch:
+        description: "Upstream branch in agent-substrate/substrate to compare against"
+        required: false
+        default: "main"
+
+permissions:
+  contents: read
+
+jobs:
+  check-upstream-sync:
+    name: Check Divergence vs agent-substrate/substrate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout substrate-rl
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compare against agent-substrate/substrate
+        env:
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+        run: bash .github/scripts/fork/check-upstream-sync.sh

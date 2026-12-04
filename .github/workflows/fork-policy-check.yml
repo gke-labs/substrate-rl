@@ -1,0 +1,151 @@
+name: Fork Policy Check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  validate-fork-policy:
+    name: Validate Fork Policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check target branch, classification, and core-file hygiene
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const baseRef = pr.base.ref;
+            const body = pr.body || '';
+
+            // 1. Block PRs targeting upstream-main
+            if (baseRef === 'upstream-main') {
+              core.setFailed(
+                'PRs must not target `upstream-main`. `upstream-main` is a read-only mirror of `agent-substrate/substrate` `main`. Target `main` instead (see docs/fork-policy.md).'
+              );
+              return;
+            }
+
+            // 2. Require exactly one fork classification checkbox
+            const classifications = [
+              'upstream-first',
+              'upstream-candidate',
+              'fork-only',
+              'upstream-sync',
+            ];
+            const selected = classifications.filter((tag) => {
+              const regex = new RegExp(`-\\s*\\[[xX]\\]\\s*\`?${tag}\`?`, 'm');
+              return regex.test(body);
+            });
+
+            if (selected.length === 0) {
+              core.setFailed(
+                'Missing Fork Classification in PR description. Check exactly one of: `upstream-first`, `upstream-candidate`, `fork-only`, or `upstream-sync` (see docs/fork-policy.md).'
+              );
+              return;
+            }
+            if (selected.length > 1) {
+              core.setFailed(
+                `Multiple Fork Classifications checked (${selected.join(', ')}). Check exactly one classification and split mixed changes into separate PRs (see docs/fork-policy.md).`
+              );
+              return;
+            }
+
+            const classification = selected[0];
+            core.info(`Fork classification: ${classification}`);
+
+            // 3. Inspect changed files
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+
+            const forkOnlyPrefixes = [
+              'rl/',
+              'benchmarks/rl/',
+              'benchmarking/rl/',
+              'docs/',
+              '.github/',
+              '.agents/',
+              'vendor/',
+            ];
+            const forkOnlyExact = new Set([
+              'README.md',
+              'AGENTS.md',
+              'LICENSE',
+            ]);
+
+            const isForkPath = (filename) =>
+              forkOnlyExact.has(filename) ||
+              forkOnlyPrefixes.some((p) => filename.startsWith(p));
+
+            const isSamePackageRlFile = (filename) => {
+              const base = filename.split('/').pop() || '';
+              return /^rl_/.test(base) || /_rl\.[^.]+$/.test(base);
+            };
+
+            const coreFiles = [];
+            const rlFiles = [];
+            let updatedDivergenceLedger = false;
+
+            for (const f of files) {
+              if (f.filename === 'docs/fork-divergence.md') {
+                updatedDivergenceLedger = true;
+              }
+              if (
+                f.filename.startsWith('rl/') ||
+                f.filename.startsWith('benchmarks/rl/') ||
+                f.filename.startsWith('benchmarking/rl/') ||
+                isSamePackageRlFile(f.filename)
+              ) {
+                rlFiles.push(f.filename);
+              } else if (!isForkPath(f.filename)) {
+                coreFiles.push(f.filename);
+              }
+            }
+
+            await core.summary
+              .addHeading('Fork Policy Check')
+              .addTable([
+                [
+                  { data: 'Check', header: true },
+                  { data: 'Result', header: true },
+                ],
+                ['Target Branch', `\`${baseRef}\``],
+                ['Classification', `\`${classification}\``],
+                ['Core Upstream Files Modified', String(coreFiles.length)],
+                ['RL-Isolated Files Modified', String(rlFiles.length)],
+                ['`docs/fork-divergence.md` Updated', updatedDivergenceLedger ? 'Yes' : 'No'],
+              ])
+              .write();
+
+            // 4. Warn if an upstream-bound PR mixes RL-isolated files with core upstream edits
+            if (
+              (classification === 'upstream-candidate' || classification === 'upstream-first') &&
+              coreFiles.length > 0 &&
+              rlFiles.length > 0
+            ) {
+              core.warning(
+                'This upstream-bound PR modifies both core upstream files and RL-isolated files (`rl/`, `benchmarks/rl/`, or `rl_*`/`*_rl` files). ' +
+                'Split RL-only additions into a separate `fork-only` PR or atomic commits so core changes can be cleanly cherry-picked upstream (see docs/fork-policy.md).'
+              );
+            }
+
+            // 5. Require docs/fork-divergence.md update when modifying core upstream files
+            if (
+              (classification === 'fork-only' || classification === 'upstream-candidate') &&
+              coreFiles.length > 0 &&
+              !updatedDivergenceLedger
+            ) {
+              core.setFailed(
+                `This \`${classification}\` PR modifies ${coreFiles.length} core upstream file(s) ` +
+                `(${coreFiles.slice(0, 5).join(', ')}${coreFiles.length > 5 ? ', ...' : ''}) ` +
+                'without updating `docs/fork-divergence.md`. Please record the delta in `docs/fork-divergence.md` (see docs/fork-policy.md).'
+              );
+              return;
+            }
