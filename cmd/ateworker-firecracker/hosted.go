@@ -34,18 +34,19 @@ import (
 )
 
 type hostedActor struct {
-	attribution resources.ActorAttribution
-	network     *actornet.SandboxSession
-	vm          *runningActor
-	guest       *guestStatsTarget
-	usage       *workerstats.Activation
-	memoryBytes int64
+	attribution      resources.ActorAttribution
+	network          *actornet.SandboxSession
+	vm               *runningActor
+	guest            *guestStatsTarget
+	usage            *workerstats.Activation
+	memoryBytes      int64
+	limitMemoryBytes int64
 }
 
 func (s *AteWorkerService) admitActor(
 	attribution resources.ActorAttribution,
 	resumesGuest bool,
-	memoryBytes int64,
+	memoryBytes, limitMemoryBytes int64,
 ) (*hostedActor, *actornet.SandboxSession, error) {
 	s.actorsMu.Lock()
 	defer s.actorsMu.Unlock()
@@ -56,9 +57,10 @@ func (s *AteWorkerService) admitActor(
 		return nil, nil, apierror.ResourceExhausted("worker is full: %d actors", s.maxActors)
 	}
 	hosted := &hostedActor{
-		attribution: attribution,
-		usage:       workerstats.NewActivation(time.Now(), resumesGuest),
-		memoryBytes: memoryBytes,
+		attribution:      attribution,
+		usage:            workerstats.NewActivation(time.Now(), resumesGuest),
+		memoryBytes:      memoryBytes,
+		limitMemoryBytes: limitMemoryBytes,
 	}
 	s.actors[attribution.UID] = hosted
 	return hosted, stale, nil
@@ -68,10 +70,10 @@ func (s *AteWorkerService) hostActor(
 	ctx context.Context,
 	attribution resources.ActorAttribution,
 	resumesGuest bool,
-	memoryBytes int64,
+	memoryBytes, limitMemoryBytes int64,
 ) (*hostedActor, error) {
 	uid := attribution.UID
-	hosted, stale, err := s.admitActor(attribution, resumesGuest, memoryBytes)
+	hosted, stale, err := s.admitActor(attribution, resumesGuest, memoryBytes, limitMemoryBytes)
 	if err != nil {
 		return nil, err
 	}

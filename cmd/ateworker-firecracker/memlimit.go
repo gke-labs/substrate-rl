@@ -38,10 +38,13 @@ var (
 	fcMemoryWatchConfig = cgroup.MemoryWatchConfig{IncludeFilePages: true}
 )
 
-func actorBooking(memoryBytes int64) int64 {
+func actorBooking(memoryBytes, limitMemoryBytes int64) int64 {
 	const gib = 1 << 30
+	if limitMemoryBytes <= 0 {
+		limitMemoryBytes = memoryBytes
+	}
 	perGiB := actorOverhead.GetMemoryBytesPerGib()
-	return memoryBytes + actorOverhead.GetMemoryBytes() + memoryBytes/gib*perGiB + memoryBytes%gib*perGiB/gib
+	return memoryBytes + actorOverhead.GetMemoryBytes() + limitMemoryBytes/gib*perGiB + limitMemoryBytes%gib*perGiB/gib
 }
 
 func (s *AteWorkerService) unbookedMemory(podLimit int64) int64 {
@@ -49,7 +52,7 @@ func (s *AteWorkerService) unbookedMemory(podLimit int64) int64 {
 	s.actorsMu.RLock()
 	defer s.actorsMu.RUnlock()
 	for _, h := range s.actors {
-		unbooked -= actorBooking(h.memoryBytes)
+		unbooked -= actorBooking(h.memoryBytes, h.limitMemoryBytes)
 	}
 	return unbooked
 }
@@ -58,7 +61,7 @@ func (s *AteWorkerService) leafMemoryHigh(memoryBytes int64) int64 {
 	if !s.throttleMemory || memoryBytes <= 0 {
 		return 0
 	}
-	return actorBooking(memoryBytes)
+	return actorBooking(memoryBytes, memoryBytes)
 }
 
 func (s *AteWorkerService) armMemoryGuard(ra *runningActor, memoryBytes int64) {

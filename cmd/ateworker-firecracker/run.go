@@ -62,10 +62,11 @@ type actorBootParams struct {
 	templateAtespace string
 	templateName     string
 	containers       []*ateworkerpb.Container
-	assetPaths       map[string]string
-	egressGateway    *ateworkerpb.EgressGateway
-	size             sizing.SandboxSize
-	from             *restoreSource
+	assetPaths        map[string]string
+	egressGateway     *ateworkerpb.EgressGateway
+	size              sizing.SandboxSize
+	bookedMemoryBytes int64
+	from              *restoreSource
 }
 
 func (p actorBootParams) attribution() resources.ActorAttribution {
@@ -155,9 +156,10 @@ func bootParamsFromRequest(req workloadBootRequest) actorBootParams {
 		templateAtespace: req.GetActorTemplateAtespace(),
 		templateName:     req.GetActorTemplateName(),
 		containers:       req.GetSpec().GetContainers(),
-		assetPaths:       req.GetRuntimeAssetPaths(),
-		egressGateway:    req.GetEgressGateway(),
-		size:             sizing.FromLimits(req.GetResources().GetLimits()),
+		assetPaths:        req.GetRuntimeAssetPaths(),
+		egressGateway:     req.GetEgressGateway(),
+		size:              sizing.FromLimits(req.GetResources().GetLimits()),
+		bookedMemoryBytes: sizing.BookedMemoryBytes(req.GetResources()),
 	}
 }
 
@@ -183,7 +185,7 @@ func (s *AteWorkerService) runUnderActivation(
 	if err := s.endPreviousActivation(ctx, attr.UID, p.actorDirs); err != nil {
 		return err
 	}
-	if _, err := s.hostActor(ctx, attr, resumesGuest, p.size.MemoryBytes); err != nil {
+	if _, err := s.hostActor(ctx, attr, resumesGuest, p.bookedMemoryBytes, p.size.MemoryBytes); err != nil {
 		return err
 	}
 	defer func() {
@@ -207,7 +209,7 @@ func (s *AteWorkerService) coldBootActorRetrying(ctx context.Context, p actorBoo
 		}
 		slog.WarnContext(ctx, "Micro-VM stopped before the kata-agent answered; retrying cold boot",
 			slog.String("id", p.actorUID), slog.Int("attempt", attempt), slog.Any("err", err))
-		if _, err := s.hostActor(ctx, p.attribution(), false, p.size.MemoryBytes); err != nil {
+		if _, err := s.hostActor(ctx, p.attribution(), false, p.bookedMemoryBytes, p.size.MemoryBytes); err != nil {
 			return err
 		}
 	}
