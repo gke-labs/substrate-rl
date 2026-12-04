@@ -1,0 +1,43 @@
+name: Upstream Candidate Tracking
+description: Track a feature, performance win, or fix in substrate-rl slated to be streamed to agent-substrate/substrate
+title: "[Upstream] "
+labels: ["upstream-candidate"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Change Summary
+      description: What capability or performance improvement should be upstreamed to agent-substrate/substrate?
+    validations:
+      required: true
+
+  - type: textarea
+    id: fork_commits
+    attributes:
+      label: Fork PR(s) / Commit SHA(s)
+      description: List the substrate-rl PR(s) or atomic commit SHAs to cherry-pick.
+    validations:
+      required: true
+
+  - type: input
+    id: upstream_issue
+    attributes:
+      label: Upstream Issue URL
+      description: Link to the tracking issue in agent-substrate/substrate (open one early for non-trivial changes).
+      placeholder: https://github.com/agent-substrate/substrate/issues/...
+
+  - type: input
+    id: upstream_pr
+    attributes:
+      label: Upstream PR URL
+      placeholder: https://github.com/agent-substrate/substrate/pull/...
+
+  - type: checkboxes
+    id: readiness
+    attributes:
+      label: Upstreaming Readiness Checklist
+      options:
+        - label: Decoupled from rl/ and fork-only code
+        - label: No FORK-ONLY(substrate-rl) markers included
+        - label: Builds and passes tests on clean upstream/main
+        - label: docs/fork-divergence.md updated
