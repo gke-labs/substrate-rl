@@ -34,7 +34,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   run-tests:
-    runs-on: ubuntu-latest
+    # FORK-ONLY(substrate-rl): this repo is private, so ubuntu-latest is a
+    # 2 vCPU machine with 14 GB of free disk. On it this job runs out of disk,
+    # golangci-lint times out, and the job reaches its 45 minute limit. The
+    # self-hosted runner has 8 vCPU and 120 GB.
+    runs-on: [self-hosted, linux, x64, substrate-rl-ci]
     # A bound well clear of the observed runtime. Without one the platform
     # default applies, and a wedged step burns a free-tier slot for six hours.
     timeout-minutes: 45
@@ -43,15 +47,6 @@ jobs:
       # a shared path means the last writer wins.
       ARTIFACTS: ${{ github.workspace }}/_artifacts
     steps:
-    # FORK-ONLY(substrate-rl): the hosted runner runs out of disk in this job
-    # ("No space left on device"). Remove preinstalled toolchains that the job
-    # does not use, before the checkout and the builds.
-    - name: Free runner disk space
-      run: |
-        df -h /
-        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-          /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-        df -h /
     - name: Checkout
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       with:
@@ -159,7 +154,10 @@ jobs:
     name: >-
       ${{ (matrix.dataplane == 'envoy' && matrix.preview == 'off') && 'e2e-test'
         || format('e2e-test ({0}{1})', matrix.dataplane, matrix.preview == 'on' && ', preview' || '') }}
-    runs-on: ubuntu-latest
+    # FORK-ONLY(substrate-rl): the kind cluster and the demo pools request
+    # about 3 vCPU. ubuntu-latest for a private repo has 2, and the scheduler
+    # rejects a worker pod with "Insufficient cpu". See run-tests above.
+    runs-on: [self-hosted, linux, x64, substrate-rl-ci]
     # Cluster bring-up, image builds and two sequential lanes; generous, but far
     # short of the six-hour platform default a hung lane would otherwise consume.
     timeout-minutes: 120
@@ -213,15 +211,6 @@ jobs:
         ${{ github.ref == 'refs/heads/main' && matrix.dataplane == 'envoy' && matrix.preview == 'off'
           && '--cache-to type=gha,mode=max,scope=envoy-dataplane,ignore-error=true' || '' }}
     steps:
-    # FORK-ONLY(substrate-rl): the hosted runner runs out of disk in this job
-    # ("No space left on device"). Remove preinstalled toolchains that the job
-    # does not use, before the checkout and the builds.
-    - name: Free runner disk space
-      run: |
-        df -h /
-        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-          /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-        df -h /
     - name: Checkout
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
     - name: Setup Go
