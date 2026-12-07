@@ -1,3 +1,7 @@
+---
+docsite: false
+---
+
 # Fork Operating Policy
 
 `gke-labs/substrate-rl` is a **soft fork** of [`agent-substrate/substrate`](https://github.com/agent-substrate/substrate) focused on Reinforcement Learning (RL) workloads, performance optimizations, and experimentation.
