@@ -43,6 +43,15 @@ jobs:
       # a shared path means the last writer wins.
       ARTIFACTS: ${{ github.workspace }}/_artifacts
     steps:
+    # FORK-ONLY(substrate-rl): the hosted runner runs out of disk in this job
+    # ("No space left on device"). Remove preinstalled toolchains that the job
+    # does not use, before the checkout and the builds.
+    - name: Free runner disk space
+      run: |
+        df -h /
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+          /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        df -h /
     - name: Checkout
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       with:
@@ -204,6 +213,15 @@ jobs:
         ${{ github.ref == 'refs/heads/main' && matrix.dataplane == 'envoy' && matrix.preview == 'off'
           && '--cache-to type=gha,mode=max,scope=envoy-dataplane,ignore-error=true' || '' }}
     steps:
+    # FORK-ONLY(substrate-rl): the hosted runner runs out of disk in this job
+    # ("No space left on device"). Remove preinstalled toolchains that the job
+    # does not use, before the checkout and the builds.
+    - name: Free runner disk space
+      run: |
+        df -h /
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+          /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        df -h /
     - name: Checkout
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
     - name: Setup Go
