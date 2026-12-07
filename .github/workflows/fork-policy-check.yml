@@ -11,6 +11,9 @@ permissions:
 jobs:
   validate-fork-policy:
     name: Validate Fork Policy
+    # Dependabot writes its own PR description and rewrites it on each rebase,
+    # so it cannot carry a classification. Its PRs only bump dependencies.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Check target branch, classification, and core-file hygiene
