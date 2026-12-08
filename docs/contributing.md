@@ -22,6 +22,11 @@ was for a different project), you probably don't need to do it again.
 Visit <https://cla.developers.google.com/> to see your current agreements or to
 sign a new one.
 
+The `cla/google` check also fails on upstream sync PRs, because upstream
+authors sign the Developer Certificate of Origin and not the Google CLA. That
+failure is expected; see the
+[Upstream Sync Policy](fork-policy.md#4-upstream-sync-policy).
+
 ### Review our community guidelines
 
 This project follows
