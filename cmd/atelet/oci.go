@@ -72,13 +72,14 @@ type imageSource struct {
 	// lease.
 	authModes   *providerAuthModes
 	instruments *Instruments
+	gates       *preview.Gates
 }
 
 // ensure returns ref's image. A digest ref already in the cache is served from
 // it. If the provider prepares the image, it does so under the lease leaseID,
 // and the Image's LeaseID is set. The caller releases the lease with release.
 func (s imageSource) ensure(ctx context.Context, ref, leaseID string) (*imagecache.Image, error) {
-	if s.provider == nil || !preview.IsEnabled(preview.GateImageProviderPlugin) {
+	if s.provider == nil || s.gates == nil || !s.gates.IsEnabled(preview.GateImageProviderPlugin) {
 		return s.cache.EnsureImage(ctx, ref)
 	}
 	if img, err := s.cache.CachedImage(ctx, ref); err != nil || img != nil {

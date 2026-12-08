@@ -22,6 +22,8 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 
 	"go.ate.dev/substrate/cmd/atenet/internal/router/ingress"
+	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/serverboot/pprofserver"
 )
 
 type atenetRouter string
@@ -174,23 +176,31 @@ type routerConfig struct {
 	// every egress CONNECT fail closed and is correct for an ingress-only
 	// router (it never sees the egress listener).
 	ActorIdentityCAFile string
-	// WarmRouteCacheTTL is how long the ingress router caches a running actor's
-	// worker placement before re-checking ateapi. 0 disables the cache.
-	WarmRouteCacheTTL time.Duration
 	// EgressPolicyCacheTTL is how long the egress handler reuses a fetched
 	// EgressPolicy, and so how long a policy change takes to bite. 0 disables
 	// the cache.
 	EgressPolicyCacheTTL time.Duration
+
+	// Gates are the router's preview gates.
+	Gates *preview.Gates
+
+	// IngressCache configures the ingress-cache filter. It only applies with
+	// the IngressCache preview gate.
+	IngressCache IngressCacheConfig
 
 	// CredentialProvider configures egress credential injection on the MITM leg.
 	// Only the egress gateway sets it, and only when injection is enabled: a
 	// CredentialProvider with no Addresses leaves the injector disabled, so a
 	// request that needs an injection is denied. See egress.Handler.
 	CredentialProvider credentialProviderConfig
+	// TokenExchangeCAFile holds PEM certificates the egress gateway trusts for
+	// token exchange endpoints, in addition to the system roots.
+	TokenExchangeCAFile string
 
 	LogLevel    string
 	MetricsAddr string
 	HealthAddr  string
+	Pprof       *pprofserver.Config
 	// OtlpCollectorAddress is the OTLP gRPC collector that Envoy reports
 	// tracing spans to, as host:port or an http:// URL. It defaults to
 	// OTEL_EXPORTER_OTLP_ENDPOINT — Envoy gets its whole configuration over
@@ -310,6 +320,9 @@ func (c routerConfig) validate() error {
 	if err := c.CredentialProvider.validate(); err != nil {
 		return err
 	}
+	if err := c.Pprof.Validate(); err != nil {
+		return err
+	}
 
 	if c.ExtProcMaxRequests < 0 {
 		return fmt.Errorf("--extproc-max-requests must not be negative, got %d (0 derives it from --parked-request-max)", c.ExtProcMaxRequests)
@@ -321,12 +334,6 @@ func (c routerConfig) validate() error {
 	// Only the Envoy ingress router uses this flag; agentgateway always uses CONNECT.
 	if c.UpstreamConnect && c.UpstreamCredentialBundlePath == "" && c.Mode.ServesIngress() && c.atenetRouter() == atenetRouterEnvoy {
 		return fmt.Errorf("--upstream-connect (on by default) requires --upstream-credential-bundle: atunnel's CONNECT listener accepts only mTLS. Set --upstream-connect=false to dial atunnel without it")
-	}
-	if c.WarmRouteCacheTTL < 0 {
-		return fmt.Errorf("--warm-route-cache-ttl must not be negative, got %s (0 disables the cache)", c.WarmRouteCacheTTL)
-	}
-	if c.WarmRouteCacheTTL > 0 && c.atenetRouter() != atenetRouterEnvoy {
-		return fmt.Errorf("--warm-route-cache-ttl is only supported with --atenet-dataplane=%s (got %q): stale-route response eviction requires Envoy ext_proc response headers", atenetRouterEnvoy, c.atenetRouter())
 	}
 	if c.EgressPolicyCacheTTL < 0 {
 		return fmt.Errorf("--egress-policy-cache-ttl must not be negative, got %s (0 disables the cache)", c.EgressPolicyCacheTTL)
