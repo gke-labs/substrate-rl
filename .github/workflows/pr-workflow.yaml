@@ -37,7 +37,9 @@ jobs:
   # own code on each of its PRs; this fork needs e2e for its own delta and for
   # upstream syncs, and has one self-hosted runner that runs one job at a time.
   #
-  #   - PR that changes only docs, the site, or CI config: no e2e.
+  #   - PR that changes only docs, the site, CI config, or build and test
+  #     tools that run-tests already exercises: no e2e. hack/tools/kind and
+  #     hack/tools/ko are not in that list, because only e2e uses them.
   #   - Other PRs, merge queue, push to main: the default lane (envoy, preview off).
   #   - Weekly schedule, sync/upstream-* PRs, release-* branches: every lane
   #     (both dataplanes, preview off and on).
@@ -63,6 +65,9 @@ jobs:
         HEAD_REF: ${{ github.head_ref }}
         BASE_REF: ${{ github.base_ref }}
         MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
+        # Paths that cannot change what e2e tests (extended regular expression).
+        NO_E2E_PATHS: >-
+          ^(docs/|site/|\.agents/|\.github/|tools/|LICENSE$)|\.md$|^hack/tools/(buf|code-generator|controller-gen|go-licenses|golangci-lint|gotestsum|kube-api-linter|protoc-gen-go|protoc-gen-go-grpc|setup-envtest)/|^repos/[^/]+/hack/tools/
       run: |
         run=true
         full=false
@@ -79,7 +84,7 @@ jobs:
               # HEAD is the merge commit; its first parent is the base branch.
               # A change to this workflow counts as code, so it gets tested.
               code="$(git diff --name-only HEAD^1 HEAD \
-                | grep -v -E '^(docs/|site/|\.agents/|\.github/|LICENSE$)|\.md$' || true)"
+                | grep -v -E "${NO_E2E_PATHS}" || true)"
               wf="$(git diff --name-only HEAD^1 HEAD \
                 | grep -x -F '.github/workflows/pr-workflow.yaml' || true)"
               if [[ -z "${code}" && -z "${wf}" ]]; then
@@ -282,6 +287,10 @@ jobs:
         # (CGO_ENABLED=0, -trimpath), so ko got no cache hits from it.
         cache: false
     - name: Restore Go build cache
+      # FORK-ONLY(substrate-rl): the self-hosted runner keeps ~/.cache/go-build
+      # and ~/go/pkg/mod between jobs. Restoring the archive over them took
+      # 16 minutes of disk writes and gave nothing new.
+      if: runner.environment == 'github-hosted'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |
@@ -387,7 +396,8 @@ jobs:
     - name: Save Go build cache
       # Main only, so PRs restore the latest main build rather than each
       # storing its own copy.
-      if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.dataplane == 'envoy' && matrix.preview == 'off' }}
+      # FORK-ONLY(substrate-rl): not on the self-hosted runner, see the restore step.
+      if: ${{ !cancelled() && runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && matrix.dataplane == 'envoy' && matrix.preview == 'off' }}
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |

@@ -1,3 +1,7 @@
+---
+docsite: false
+---
+
 # Upstreaming & Sync Runbook
 
 This runbook provides the exact git workflows for syncing from [`agent-substrate/substrate`](https://github.com/agent-substrate/substrate) and streaming features or fixes back upstream.
