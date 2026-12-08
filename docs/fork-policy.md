@@ -36,6 +36,8 @@ Every PR in `substrate-rl` **must** declare one of four classifications in its P
 3. **`fork-only`** — RL-specific features, experiments, benchmarks, or temporary workarounds that are not intended for `agent-substrate/substrate` right now.
 4. **`upstream-sync`** — A periodic merge of `upstream-main` into `main`, or cleanup removing fork patches that have been absorbed upstream.
 
+Dependabot PRs are exempt: the Fork Policy Check skips them, because Dependabot writes the PR description and the PR only bumps dependencies.
+
 ---
 
 ## 3. Code & Directory Isolation Rules
