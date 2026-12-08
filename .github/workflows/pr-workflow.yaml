@@ -287,6 +287,10 @@ jobs:
         # (CGO_ENABLED=0, -trimpath), so ko got no cache hits from it.
         cache: false
     - name: Restore Go build cache
+      # FORK-ONLY(substrate-rl): the self-hosted runner keeps ~/.cache/go-build
+      # and ~/go/pkg/mod between jobs. Restoring the archive over them took
+      # 16 minutes of disk writes and gave nothing new.
+      if: runner.environment == 'github-hosted'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |
@@ -392,7 +396,8 @@ jobs:
     - name: Save Go build cache
       # Main only, so PRs restore the latest main build rather than each
       # storing its own copy.
-      if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.dataplane == 'envoy' && matrix.preview == 'off' }}
+      # FORK-ONLY(substrate-rl): not on the self-hosted runner, see the restore step.
+      if: ${{ !cancelled() && runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && matrix.dataplane == 'envoy' && matrix.preview == 'off' }}
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |
