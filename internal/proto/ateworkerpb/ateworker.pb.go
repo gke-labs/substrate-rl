@@ -502,7 +502,13 @@ type RunWorkloadRequest struct {
 	// +k8s:optional
 	Resources *ResourceRequirements `protobuf:"bytes,10,opt,name=resources,proto3" json:"resources,omitempty"`
 	// +k8s:required
-	ActorDirs     *ActorDirs `protobuf:"bytes,12,opt,name=actor_dirs,json=actorDirs,proto3" json:"actor_dirs,omitempty"`
+	ActorDirs *ActorDirs `protobuf:"bytes,12,opt,name=actor_dirs,json=actorDirs,proto3" json:"actor_dirs,omitempty"`
+	// The API server-assigned identity of this Run call, bound to its runtime.
+	// Empty when called by an older API server.
+	//
+	// +k8s:optional
+	// +k8s:format=k8s-uuid
+	ActivationUid string `protobuf:"bytes,13,opt,name=activation_uid,json=activationUid,proto3" json:"activation_uid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -612,6 +618,13 @@ func (x *RunWorkloadRequest) GetActorDirs() *ActorDirs {
 		return x.ActorDirs
 	}
 	return nil
+}
+
+func (x *RunWorkloadRequest) GetActivationUid() string {
+	if x != nil {
+		return x.ActivationUid
+	}
+	return ""
 }
 
 // EgressGateway configures tunneled egress for one actor activation.
@@ -870,9 +883,11 @@ type ContainerSpec struct {
 	// resources are the container's own declared limits, if any.
 	//
 	// +k8s:optional
+	// +k8s:subfield(requests)=+k8s:forbidden
 	Resources *ResourceRequirements `protobuf:"bytes,4,opt,name=resources,proto3" json:"resources,omitempty"`
-	// user is the process identity, the image's USER resolved against its
-	// /etc/passwd and /etc/group. Unset is root.
+	// user is the process identity, the image's USER and the template's
+	// security_context resolved against the image's /etc/passwd and /etc/group.
+	// Unset is root.
 	User *ProcessUser `protobuf:"bytes,5,opt,name=user,proto3" json:"user,omitempty"`
 	// cwd is the process working directory, the image's WORKDIR. Empty is "/".
 	Cwd           string `protobuf:"bytes,6,opt,name=cwd,proto3" json:"cwd,omitempty"`
@@ -1019,7 +1034,12 @@ type ResourceRequirements struct {
 	// limits is the maximum amount of compute resources allowed.
 	//
 	// +k8s:optional
-	Limits        *Resources `protobuf:"bytes,1,opt,name=limits,proto3" json:"limits,omitempty"`
+	Limits *Resources `protobuf:"bytes,1,opt,name=limits,proto3" json:"limits,omitempty"`
+	// requests is the amount of compute resources booked on the worker.
+	// Each zero dimension defaults to limits.
+	//
+	// +k8s:optional
+	Requests      *Resources `protobuf:"bytes,2,opt,name=requests,proto3" json:"requests,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1057,6 +1077,13 @@ func (*ResourceRequirements) Descriptor() ([]byte, []int) {
 func (x *ResourceRequirements) GetLimits() *Resources {
 	if x != nil {
 		return x.Limits
+	}
+	return nil
+}
+
+func (x *ResourceRequirements) GetRequests() *Resources {
+	if x != nil {
+		return x.Requests
 	}
 	return nil
 }
@@ -1255,7 +1282,7 @@ type HttpGetAction struct {
 	//
 	// +k8s:required
 	// +k8s:maxLength=1024 # matches ateapi.HttpGetAction.path
-	// +k8s:customValidation # RFC 3986 path shape; no regex/pattern tag exists
+	// +k8s:format=ate-http-probe-path
 	Path string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
 	// TCP port to connect to (1..65535).
 	//
@@ -1599,8 +1626,14 @@ type RestoreWorkloadRequest struct {
 	//
 	// +k8s:optional
 	PreserveRestoreDir bool `protobuf:"varint,14,opt,name=preserve_restore_dir,json=preserveRestoreDir,proto3" json:"preserve_restore_dir,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// The API server-assigned identity of this Restore call, bound to its runtime.
+	// Empty when called by an older API server.
+	//
+	// +k8s:optional
+	// +k8s:format=k8s-uuid
+	ActivationUid string `protobuf:"bytes,15,opt,name=activation_uid,json=activationUid,proto3" json:"activation_uid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RestoreWorkloadRequest) Reset() {
@@ -1722,6 +1755,13 @@ func (x *RestoreWorkloadRequest) GetPreserveRestoreDir() bool {
 		return x.PreserveRestoreDir
 	}
 	return false
+}
+
+func (x *RestoreWorkloadRequest) GetActivationUid() string {
+	if x != nil {
+		return x.ActivationUid
+	}
+	return ""
 }
 
 type RestoreWorkloadResponse struct {
@@ -1847,7 +1887,8 @@ type WorkloadStatsSample struct {
 	// Measurements. All four are zero when source is STATS_SOURCE_UNSPECIFIED,
 	// which means "not measured" rather than "measured as zero".
 	//
-	// memory_current_bytes and memory_working_set_bytes are absolute.
+	// memory_current_bytes and memory_working_set_bytes are absolute. They are
+	// zero and not measured when memory_unmeasured is set.
 	MemoryCurrentBytes uint64 `protobuf:"varint,8,opt,name=memory_current_bytes,json=memoryCurrentBytes,proto3" json:"memory_current_bytes,omitempty"`
 	// High-water mark of memory_current_bytes, as the source reports it: the
 	// cgroup source restarts it on a restore, the guest-agent source brings the
@@ -1869,8 +1910,13 @@ type WorkloadStatsSample struct {
 	// The activation this sample belongs to, as the unix-nano time it began. A
 	// Run or Restore starts one.
 	EpochUnixNano int64 `protobuf:"varint,13,opt,name=epoch_unix_nano,json=epochUnixNano,proto3" json:"epoch_unix_nano,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Set when memory_current_bytes and memory_working_set_bytes were not
+	// measured although source is set: the reading is of a gVisor sandbox with no
+	// process left, as after it died. Its cgroup keeps the CPU counter and the
+	// memory peak, but the memory went with the processes.
+	MemoryUnmeasured bool `protobuf:"varint,14,opt,name=memory_unmeasured,json=memoryUnmeasured,proto3" json:"memory_unmeasured,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *WorkloadStatsSample) Reset() {
@@ -1992,6 +2038,13 @@ func (x *WorkloadStatsSample) GetEpochUnixNano() int64 {
 		return x.EpochUnixNano
 	}
 	return 0
+}
+
+func (x *WorkloadStatsSample) GetMemoryUnmeasured() bool {
+	if x != nil {
+		return x.MemoryUnmeasured
+	}
+	return false
 }
 
 type GetWorkloadStatsResponse struct {
@@ -2153,7 +2206,7 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"\x04spec\x18\a \x01(\v2\x17.ateworker.WorkloadSpecR\x04spec\x123\n" +
 	"\n" +
 	"actor_dirs\x18\b \x01(\v2\x14.ateworker.ActorDirsR\tactorDirs\"\x1b\n" +
-	"\x19TerminateWorkloadResponse\"\x99\x05\n" +
+	"\x19TerminateWorkloadResponse\"\xc0\x05\n" +
 	"\x12RunWorkloadRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x1d\n" +
 	"\n" +
@@ -2169,7 +2222,8 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"\tresources\x18\n" +
 	" \x01(\v2\x1f.ateworker.ResourceRequirementsR\tresources\x123\n" +
 	"\n" +
-	"actor_dirs\x18\f \x01(\v2\x14.ateworker.ActorDirsR\tactorDirs\x1aD\n" +
+	"actor_dirs\x18\f \x01(\v2\x14.ateworker.ActorDirsR\tactorDirs\x12%\n" +
+	"\x0eactivation_uid\x18\r \x01(\tR\ractivationUid\x1aD\n" +
 	"\x16RuntimeAssetPathsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x11\n" +
@@ -2198,9 +2252,10 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"\vProcessUser\x12\x10\n" +
 	"\x03uid\x18\x01 \x01(\rR\x03uid\x12\x10\n" +
 	"\x03gid\x18\x02 \x01(\rR\x03gid\x12'\n" +
-	"\x0fadditional_gids\x18\x03 \x03(\rR\x0eadditionalGids\"D\n" +
+	"\x0fadditional_gids\x18\x03 \x03(\rR\x0eadditionalGids\"v\n" +
 	"\x14ResourceRequirements\x12,\n" +
-	"\x06limits\x18\x01 \x01(\v2\x14.ateworker.ResourcesR\x06limits\"U\n" +
+	"\x06limits\x18\x01 \x01(\v2\x14.ateworker.ResourcesR\x06limits\x120\n" +
+	"\brequests\x18\x02 \x01(\v2\x14.ateworker.ResourcesR\brequests\"U\n" +
 	"\tResources\x12%\n" +
 	"\x0ecpu_millicores\x18\x01 \x01(\x03R\rcpuMillicores\x12!\n" +
 	"\fmemory_bytes\x18\x02 \x01(\x03R\vmemoryBytes\"@\n" +
@@ -2231,7 +2286,7 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"actor_dirs\x18\t \x01(\v2\x14.ateworker.ActorDirsR\tactorDirs\"s\n" +
 	"\x1aCheckpointWorkloadResponse\x12%\n" +
 	"\x0esnapshot_files\x18\x01 \x03(\tR\rsnapshotFiles\x12.\n" +
-	"\x13data_snapshot_files\x18\x02 \x03(\tR\x11dataSnapshotFiles\"\x8c\x06\n" +
+	"\x13data_snapshot_files\x18\x02 \x03(\tR\x11dataSnapshotFiles\"\xb3\x06\n" +
 	"\x16RestoreWorkloadRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x1d\n" +
 	"\n" +
@@ -2249,7 +2304,8 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"\tresources\x18\v \x01(\v2\x1f.ateworker.ResourceRequirementsR\tresources\x123\n" +
 	"\n" +
 	"actor_dirs\x18\r \x01(\v2\x14.ateworker.ActorDirsR\tactorDirs\x120\n" +
-	"\x14preserve_restore_dir\x18\x0e \x01(\bR\x12preserveRestoreDir\x1aD\n" +
+	"\x14preserve_restore_dir\x18\x0e \x01(\bR\x12preserveRestoreDir\x12%\n" +
+	"\x0eactivation_uid\x18\x0f \x01(\tR\ractivationUid\x1aD\n" +
 	"\x16RuntimeAssetPathsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x11\n" +
@@ -2257,7 +2313,7 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"\x17RestoreWorkloadResponse\x12!\n" +
 	"\fworker_epoch\x18\x01 \x01(\x03R\vworkerEpoch\"6\n" +
 	"\x17GetWorkloadStatsRequest\x12\x1b\n" +
-	"\tactor_uid\x18\x01 \x01(\tR\bactorUid\"\xc2\x04\n" +
+	"\tactor_uid\x18\x01 \x01(\tR\bactorUid\"\xef\x04\n" +
 	"\x13WorkloadStatsSample\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x1d\n" +
 	"\n" +
@@ -2273,7 +2329,8 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	" \x01(\x04R\x15memoryWorkingSetBytes\x12$\n" +
 	"\x0ecpu_usage_usec\x18\v \x01(\x04R\fcpuUsageUsec\x121\n" +
 	"\x15observed_at_unix_nano\x18\f \x01(\x03R\x12observedAtUnixNano\x12&\n" +
-	"\x0fepoch_unix_nano\x18\r \x01(\x03R\repochUnixNano\"R\n" +
+	"\x0fepoch_unix_nano\x18\r \x01(\x03R\repochUnixNano\x12+\n" +
+	"\x11memory_unmeasured\x18\x0e \x01(\bR\x10memoryUnmeasured\"R\n" +
 	"\x18GetWorkloadStatsResponse\x126\n" +
 	"\x06sample\x18\x01 \x01(\v2\x1e.ateworker.WorkloadStatsSampleR\x06sample\"\x1f\n" +
 	"\x1dGetActiveWorkloadStatsRequest\"Z\n" +
@@ -2358,36 +2415,37 @@ var file_internal_proto_ateworkerpb_ateworker_proto_depIdxs = []int32{
 	11, // 14: ateworker.ContainerSpec.resources:type_name -> ateworker.ResourceRequirements
 	10, // 15: ateworker.ContainerSpec.user:type_name -> ateworker.ProcessUser
 	12, // 16: ateworker.ResourceRequirements.limits:type_name -> ateworker.Resources
-	15, // 17: ateworker.WakeupProbe.http_get:type_name -> ateworker.HttpGetAction
-	7,  // 18: ateworker.CheckpointWorkloadRequest.spec:type_name -> ateworker.WorkloadSpec
-	0,  // 19: ateworker.CheckpointWorkloadRequest.fidelity:type_name -> ateworker.SnapshotFidelity
-	2,  // 20: ateworker.CheckpointWorkloadRequest.actor_dirs:type_name -> ateworker.ActorDirs
-	7,  // 21: ateworker.RestoreWorkloadRequest.spec:type_name -> ateworker.WorkloadSpec
-	27, // 22: ateworker.RestoreWorkloadRequest.runtime_asset_paths:type_name -> ateworker.RestoreWorkloadRequest.RuntimeAssetPathsEntry
-	0,  // 23: ateworker.RestoreWorkloadRequest.fidelity:type_name -> ateworker.SnapshotFidelity
-	6,  // 24: ateworker.RestoreWorkloadRequest.egress_gateway:type_name -> ateworker.EgressGateway
-	11, // 25: ateworker.RestoreWorkloadRequest.resources:type_name -> ateworker.ResourceRequirements
-	2,  // 26: ateworker.RestoreWorkloadRequest.actor_dirs:type_name -> ateworker.ActorDirs
-	1,  // 27: ateworker.WorkloadStatsSample.source:type_name -> ateworker.StatsSource
-	22, // 28: ateworker.GetWorkloadStatsResponse.sample:type_name -> ateworker.WorkloadStatsSample
-	22, // 29: ateworker.GetActiveWorkloadStatsResponse.samples:type_name -> ateworker.WorkloadStatsSample
-	5,  // 30: ateworker.Worker.RunWorkload:input_type -> ateworker.RunWorkloadRequest
-	17, // 31: ateworker.Worker.CheckpointWorkload:input_type -> ateworker.CheckpointWorkloadRequest
-	19, // 32: ateworker.Worker.RestoreWorkload:input_type -> ateworker.RestoreWorkloadRequest
-	21, // 33: ateworker.Worker.GetWorkloadStats:input_type -> ateworker.GetWorkloadStatsRequest
-	24, // 34: ateworker.Worker.GetActiveWorkloadStats:input_type -> ateworker.GetActiveWorkloadStatsRequest
-	3,  // 35: ateworker.Worker.TerminateWorkload:input_type -> ateworker.TerminateWorkloadRequest
-	16, // 36: ateworker.Worker.RunWorkload:output_type -> ateworker.RunWorkloadResponse
-	18, // 37: ateworker.Worker.CheckpointWorkload:output_type -> ateworker.CheckpointWorkloadResponse
-	20, // 38: ateworker.Worker.RestoreWorkload:output_type -> ateworker.RestoreWorkloadResponse
-	23, // 39: ateworker.Worker.GetWorkloadStats:output_type -> ateworker.GetWorkloadStatsResponse
-	25, // 40: ateworker.Worker.GetActiveWorkloadStats:output_type -> ateworker.GetActiveWorkloadStatsResponse
-	4,  // 41: ateworker.Worker.TerminateWorkload:output_type -> ateworker.TerminateWorkloadResponse
-	36, // [36:42] is the sub-list for method output_type
-	30, // [30:36] is the sub-list for method input_type
-	30, // [30:30] is the sub-list for extension type_name
-	30, // [30:30] is the sub-list for extension extendee
-	0,  // [0:30] is the sub-list for field type_name
+	12, // 17: ateworker.ResourceRequirements.requests:type_name -> ateworker.Resources
+	15, // 18: ateworker.WakeupProbe.http_get:type_name -> ateworker.HttpGetAction
+	7,  // 19: ateworker.CheckpointWorkloadRequest.spec:type_name -> ateworker.WorkloadSpec
+	0,  // 20: ateworker.CheckpointWorkloadRequest.fidelity:type_name -> ateworker.SnapshotFidelity
+	2,  // 21: ateworker.CheckpointWorkloadRequest.actor_dirs:type_name -> ateworker.ActorDirs
+	7,  // 22: ateworker.RestoreWorkloadRequest.spec:type_name -> ateworker.WorkloadSpec
+	27, // 23: ateworker.RestoreWorkloadRequest.runtime_asset_paths:type_name -> ateworker.RestoreWorkloadRequest.RuntimeAssetPathsEntry
+	0,  // 24: ateworker.RestoreWorkloadRequest.fidelity:type_name -> ateworker.SnapshotFidelity
+	6,  // 25: ateworker.RestoreWorkloadRequest.egress_gateway:type_name -> ateworker.EgressGateway
+	11, // 26: ateworker.RestoreWorkloadRequest.resources:type_name -> ateworker.ResourceRequirements
+	2,  // 27: ateworker.RestoreWorkloadRequest.actor_dirs:type_name -> ateworker.ActorDirs
+	1,  // 28: ateworker.WorkloadStatsSample.source:type_name -> ateworker.StatsSource
+	22, // 29: ateworker.GetWorkloadStatsResponse.sample:type_name -> ateworker.WorkloadStatsSample
+	22, // 30: ateworker.GetActiveWorkloadStatsResponse.samples:type_name -> ateworker.WorkloadStatsSample
+	5,  // 31: ateworker.Worker.RunWorkload:input_type -> ateworker.RunWorkloadRequest
+	17, // 32: ateworker.Worker.CheckpointWorkload:input_type -> ateworker.CheckpointWorkloadRequest
+	19, // 33: ateworker.Worker.RestoreWorkload:input_type -> ateworker.RestoreWorkloadRequest
+	21, // 34: ateworker.Worker.GetWorkloadStats:input_type -> ateworker.GetWorkloadStatsRequest
+	24, // 35: ateworker.Worker.GetActiveWorkloadStats:input_type -> ateworker.GetActiveWorkloadStatsRequest
+	3,  // 36: ateworker.Worker.TerminateWorkload:input_type -> ateworker.TerminateWorkloadRequest
+	16, // 37: ateworker.Worker.RunWorkload:output_type -> ateworker.RunWorkloadResponse
+	18, // 38: ateworker.Worker.CheckpointWorkload:output_type -> ateworker.CheckpointWorkloadResponse
+	20, // 39: ateworker.Worker.RestoreWorkload:output_type -> ateworker.RestoreWorkloadResponse
+	23, // 40: ateworker.Worker.GetWorkloadStats:output_type -> ateworker.GetWorkloadStatsResponse
+	25, // 41: ateworker.Worker.GetActiveWorkloadStats:output_type -> ateworker.GetActiveWorkloadStatsResponse
+	4,  // 42: ateworker.Worker.TerminateWorkload:output_type -> ateworker.TerminateWorkloadResponse
+	37, // [37:43] is the sub-list for method output_type
+	31, // [31:37] is the sub-list for method input_type
+	31, // [31:31] is the sub-list for extension type_name
+	31, // [31:31] is the sub-list for extension extendee
+	0,  // [0:31] is the sub-list for field type_name
 }
 
 func init() { file_internal_proto_ateworkerpb_ateworker_proto_init() }

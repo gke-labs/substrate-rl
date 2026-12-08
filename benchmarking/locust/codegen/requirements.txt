@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Build-time dependencies for generate.sh and for the nighthawk-ingress
-# image's descriptor build. Kept apart from the load test's runtime
+# Build-time dependencies for generate.sh and for the descriptor build of the
+# nighthawk-ingress and nighthawk-egress images. Kept apart from the load test's runtime
 # requirements.txt so that generating the protos does not pull in locust, the
 # opentelemetry exporters and google-cloud-storage.
 #
@@ -21,7 +21,7 @@
 # It is pinned because the generated files stamp the version that produced
 # them ("Protobuf Python Version" in *_pb2.py, GRPC_GENERATED_VERSION in
 # *_pb2_grpc.py), and the protobuf runtime refuses to load gencode newer than
-# itself. When bumping this pin, keep the floors in ../requirements.txt and
+# itself. When bumping this pin, keep the floors in
 # ../../nighthawk-ingress/requirements.txt at or above the versions the new
 # gencode reports.
 grpcio-tools==1.84.1

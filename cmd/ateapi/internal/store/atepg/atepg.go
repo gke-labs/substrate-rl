@@ -28,6 +28,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -66,17 +67,20 @@ type Persistence struct {
 	// ownerPool applies migrations and maintains outbox partitions.
 	// probePool serves only Ping, so request traffic can never hold the
 	// connection a readiness probe needs.
-	watchPool             *pgxpool.Pool
-	ownerPool             *pgxpool.Pool
-	probePool             *pgxpool.Pool
-	ownsWatchPool         bool
-	ownsOwnerPool         bool
-	ownsProbePool         bool
-	policyManager         *authz.PolicyManager
-	leaseTTL              time.Duration
-	pollFailureCloseAfter time.Duration
-	stopMaintenance       context.CancelFunc
-	maintenanceDone       chan struct{}
+	watchPool                *pgxpool.Pool
+	ownerPool                *pgxpool.Pool
+	probePool                *pgxpool.Pool
+	ownsWatchPool            bool
+	ownsOwnerPool            bool
+	ownsProbePool            bool
+	policyManager            *authz.PolicyManager
+	leaseTTL                 time.Duration
+	pollFailureCloseAfter    time.Duration
+	outboxLockTimeout        time.Duration
+	outboxCreateLockTimeouts atomic.Int64
+	outboxDropLockTimeouts   atomic.Int64
+	stopMaintenance          context.CancelFunc
+	maintenanceDone          chan struct{}
 	// watchMu guards watchers, the live WatchWorkers channels.
 	watchMu  sync.Mutex
 	watchers map[chan store.WorkerEvent]struct{}
@@ -316,6 +320,7 @@ func newPersistence(ctx context.Context, pool, watchPool, ownerPool, probePool *
 		probePool:             probePool,
 		leaseTTL:              defaultLeaseTTL,
 		pollFailureCloseAfter: outboxPollFailureCloseAfter,
+		outboxLockTimeout:     outboxMaintenanceLockTimeout,
 		stopMaintenance:       stopMaintenance,
 		maintenanceDone:       make(chan struct{}),
 		watchers:              make(map[chan store.WorkerEvent]struct{}),
@@ -328,7 +333,10 @@ func newPersistence(ctx context.Context, pool, watchPool, ownerPool, probePool *
 		stopMaintenance()
 		return nil, err
 	}
-	if err := p.createWorkerOutboxPartitions(ctx, outboxPartitionLeadTimes(bootNow)...); err != nil {
+	// Boot waits without the short maintenance lock_timeout so a replica
+	// restarting under load does not fail Connect if a partition must be
+	// created (when lead partitions already exist, pg_inherits pre-check skips DDL).
+	if err := p.createWorkerOutboxPartitions(ctx, 0, outboxPartitionLeadTimes(bootNow)...); err != nil {
 		stopMaintenance()
 		return nil, err
 	}
@@ -405,6 +413,8 @@ func unmarshalRow(b []byte, m proto.Message, kind string, id ...string) error {
 	return nil
 }
 
+// setCreateMetadata modifies the input metadata to be correct for a create
+// operation.
 func setCreateMetadata(metadata *ateapi.ResourceMetadata) {
 	metadata.Uid = uuid.NewString()
 	metadata.Version = 1
@@ -439,15 +449,16 @@ func validateSnapshotURIs(resource string, snapshots ...*ateapi.Snapshot) error 
 	return nil
 }
 
-func setUpdateMetadata(newMeta, oldMeta *ateapi.ResourceMetadata) {
-	newMeta.Uid = oldMeta.Uid
-	newMeta.Version = oldMeta.Version + 1
-	newMeta.CreateTime = oldMeta.CreateTime
-	newMeta.UpdateTime = timestamppb.Now()
-	newMeta.DeleteTime = oldMeta.DeleteTime
+// setUpdateMetadata modifies the input metadata for an update operation and
+// returns it. There are no mutable metadata fields yet. If some are added in
+// the future, (e.g. labels), this would take 2 params and merge them.
+func setUpdateMetadata(metadata *ateapi.ResourceMetadata) *ateapi.ResourceMetadata {
+	metadata.Version++
+	metadata.UpdateTime = timestamppb.Now()
+	return metadata
 }
 
-func mapDeleteError(err error, uid string, version int64, precondition store.DeletePreconditions) error {
+func mapDeleteError(err error, uid string, version int64, precondition store.Precondition) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.ErrNotFound
 	}

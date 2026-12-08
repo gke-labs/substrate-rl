@@ -17,14 +17,19 @@ package scheduling
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
+	"go.ate.dev/substrate/cmd/ateapi/internal/store"
+	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
 	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/resources"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 )
 
 func TestSchedule(t *testing.T) {
@@ -36,6 +41,11 @@ func TestSchedule(t *testing.T) {
 		fleet       fleet
 		constraints Constraints
 		wantPod     string // "" means ErrNoCapacity expected
+		// wantFidelity is the fidelity Schedule picks wantPod at. Defaults to
+		// SNAPSHOT_FIDELITY_MEMORY when unset.
+		wantFidelity ateapi.SnapshotFidelity
+		// wantDoesNotFit, with no wantPod, expects ErrDoesNotFit.
+		wantDoesNotFit bool
 	}{
 		{
 			// Two full workers precede w-free so pair sampling cannot reach w-free
@@ -150,11 +160,68 @@ func TestSchedule(t *testing.T) {
 			wantPod:     "w-big",
 		},
 		{
-			name: "no worker with enough capacity yields ErrNoCapacity",
+			name: "an actor larger than every worker yields ErrDoesNotFit",
 			fleet: fleet{
 				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
 			},
+			constraints:    Constraints{Limits: resources.CPUMemory(2000, 0)},
+			wantDoesNotFit: true,
+		},
+		{
+			name: "a full worker the actor would fit when empty yields ErrNoCapacity",
+			fleet: fleet{
+				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-full", "gvisor", "node-a", tierTwo, withMaxActors(2), withCapacity(4000, 4<<30),
+					assignedFor("demo", "other", resources.CPUMemory(3000, 0))),
+			},
 			constraints: Constraints{Limits: resources.CPUMemory(2000, 0)},
+		},
+		{
+			name: "a large worker that takes no actors yields ErrNoCapacity",
+			fleet: fleet{
+				worker("w-none", "gvisor", "node-a", tierTwo, withMaxActors(0), withCapacity(4000, 4<<30)),
+			},
+			constraints: Constraints{Limits: resources.CPUMemory(2000, 0)},
+		},
+		{
+			name: "a large worker the selectors exclude does not fit the actor",
+			fleet: fleet{
+				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-big", "gvisor", "node-a", tierOne, withCapacity(4000, 4<<30)),
+			},
+			constraints: Constraints{
+				TemplateSelector: labels.SelectorFromSet(tierTwo),
+				Limits:           resources.CPUMemory(2000, 0),
+			},
+			wantDoesNotFit: true,
+		},
+		{
+			name: "an unavailable worker the actor would fit yields ErrNoCapacity",
+			fleet: fleet{
+				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-big", "gvisor", "node-a", tierTwo, withCapacity(4000, 4<<30),
+					withState(ateapi.WorkerState_WORKER_STATE_UNAVAILABLE)),
+			},
+			constraints: Constraints{Limits: resources.CPUMemory(2000, 0)},
+		},
+		{
+			name: "a draining worker does not fit the actor",
+			fleet: fleet{
+				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-big", "gvisor", "node-a", tierTwo, withCapacity(4000, 4<<30),
+					withState(ateapi.WorkerState_WORKER_STATE_DRAINING)),
+			},
+			constraints:    Constraints{Limits: resources.CPUMemory(2000, 0)},
+			wantDoesNotFit: true,
+		},
+		{
+			name: "an unregistered worker does not fit the actor",
+			fleet: fleet{
+				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-new", "", "node-a", tierTwo, withState(ateapi.WorkerState_WORKER_STATE_UNAVAILABLE)),
+			},
+			constraints:    Constraints{Limits: resources.CPUMemory(2000, 0)},
+			wantDoesNotFit: true,
 		},
 		{
 			// A Worker reports everything it has, so one that has reported no
@@ -163,7 +230,8 @@ func TestSchedule(t *testing.T) {
 			fleet: fleet{
 				worker("w-unknown", "gvisor", "node-a", tierTwo),
 			},
-			constraints: Constraints{Limits: resources.CPUMemory(2000, 2<<30)},
+			constraints:    Constraints{Limits: resources.CPUMemory(2000, 2<<30)},
+			wantDoesNotFit: true,
 		},
 		{
 			// An Actor that declares nothing still fits: it asks for no
@@ -338,6 +406,19 @@ func TestSchedule(t *testing.T) {
 			wantPod:     "w-upgraded",
 		},
 		{
+			name: "a restore books the overhead of the runtime it restores under",
+			fleet: fleet{
+				worker("w-upgraded", "gvisor", "node-a", tierTwo, withCapacity(4000, 4<<30),
+					withRuntimes(sandboxRuntime("gvisor", "amd64", "new"), sandboxRuntime("gvisor", "amd64", "old")),
+					withOverhead(&ateapi.RuntimeOverhead{MemoryBytes: 4 << 20}, &ateapi.RuntimeOverhead{MemoryBytes: 16 << 20})),
+			},
+			constraints: Constraints{
+				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
+				Limits:          resources.CPUMemory(500, 1<<30),
+			},
+			wantPod: "w-upgraded",
+		},
+		{
 			name: "snapshot runtime with no matching worker yields ErrNoCapacity when MinFidelity is MEMORY",
 			fleet: fleet{
 				worker("w-arm", "gvisor", "node-a", tierTwo, withRuntimes(sandboxRuntime("gvisor", "arm64"))),
@@ -369,7 +450,8 @@ func TestSchedule(t *testing.T) {
 				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
 				MinFidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
 			},
-			wantPod: "w-rootfs-free",
+			wantPod:      "w-rootfs-free",
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
 		},
 		{
 			name: "later ROOTFS worker does not displace earlier MEMORY candidate",
@@ -386,6 +468,47 @@ func TestSchedule(t *testing.T) {
 			},
 			wantPod: "w-memory",
 		},
+		{
+			name: "a small worker with an incompatible runtime yields ErrNoCapacity for a MEMORY restore",
+			fleet: fleet{
+				worker("w-small-other", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30),
+					withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
+			},
+			constraints: Constraints{
+				SandboxClass:    "gvisor",
+				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
+				Limits:          resources.CPUMemory(2000, 0),
+			},
+		},
+		{
+			name: "a large worker with an incompatible runtime does not fit a MEMORY restore",
+			fleet: fleet{
+				worker("w-small-match", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30),
+					withRuntimes(sandboxRuntime("gvisor", "amd64", "old"))),
+				worker("w-big-other", "gvisor", "node-b", tierTwo, withCapacity(4000, 4<<30),
+					withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
+			},
+			constraints: Constraints{
+				SandboxClass:    "gvisor",
+				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
+				Limits:          resources.CPUMemory(2000, 0),
+			},
+			wantDoesNotFit: true,
+		},
+		{
+			name: "a small worker with an incompatible runtime yields ErrDoesNotFit when ROOTFS is allowed",
+			fleet: fleet{
+				worker("w-small-other", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30),
+					withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
+			},
+			constraints: Constraints{
+				SandboxClass:    "gvisor",
+				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
+				MinFidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+				Limits:          resources.CPUMemory(2000, 0),
+			},
+			wantDoesNotFit: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -397,14 +520,29 @@ func TestSchedule(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Schedule() error = %v, want worker %q", err, tc.wantPod)
 				}
-				if got.GetWorkerPod() != tc.wantPod {
-					t.Fatalf("Schedule() = %q, want %q", got.GetWorkerPod(), tc.wantPod)
+				if got.Worker.GetWorkerPod() != tc.wantPod {
+					t.Fatalf("Schedule() = %q, want %q", got.Worker.GetWorkerPod(), tc.wantPod)
+				}
+				wantFidelity := tc.wantFidelity
+				if wantFidelity == ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
+					wantFidelity = ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
+				}
+				if got.Fidelity != wantFidelity {
+					t.Errorf("Schedule() fidelity = %v, want %v", got.Fidelity, wantFidelity)
+				}
+				// admit compares the fresh row's Booking with this one, so they
+				// must agree on an unchanged worker.
+				if want, _ := Booking(got.Worker, tc.constraints); !proto.Equal(got.Booking, want) {
+					t.Errorf("Schedule() booking = %v, want %v", got.Booking, want)
 				}
 				return
 			}
 
 			if !errors.Is(err, ErrNoCapacity) {
 				t.Fatalf("Schedule() error = %v, want ErrNoCapacity", err)
+			}
+			if got := errors.Is(err, ErrDoesNotFit); got != tc.wantDoesNotFit {
+				t.Fatalf("Schedule() error = %v, ErrDoesNotFit = %t, want %t", err, got, tc.wantDoesNotFit)
 			}
 		})
 	}
@@ -732,8 +870,8 @@ func TestSchedulePowerOfTwoChoicesTieBreaking(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Schedule() for index %d error = %v", wantIdx, err)
 		}
-		if got.GetWorkerPod() != wantPod {
-			t.Fatalf("Schedule() for index %d = %q, want %q", wantIdx, got.GetWorkerPod(), wantPod)
+		if got.Worker.GetWorkerPod() != wantPod {
+			t.Fatalf("Schedule() for index %d = %q, want %q", wantIdx, got.Worker.GetWorkerPod(), wantPod)
 		}
 	}
 }
@@ -762,8 +900,8 @@ func TestSchedulePowerOfTwoChoicesShiftedSecondSample(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Schedule() error = %v", err)
 	}
-	if got.GetWorkerPod() != "w-2" {
-		t.Fatalf("Schedule() = %q, want %q", got.GetWorkerPod(), "w-2")
+	if got.Worker.GetWorkerPod() != "w-2" {
+		t.Fatalf("Schedule() = %q, want %q", got.Worker.GetWorkerPod(), "w-2")
 	}
 }
 
@@ -804,6 +942,11 @@ func TestBooking(t *testing.T) {
 			constraints: Constraints{Limits: limits, SnapshotRuntime: hardware.NewRequirement(old), MinFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS},
 			want:        gib/2 + 16<<20,
 		},
+		{
+			name:        "a relaxed restore nothing matches books the default runtime's",
+			constraints: Constraints{Limits: limits, SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("microvm", "amd64", "gone")), MinFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS},
+			want:        gib/2 + 4<<20 + 4<<20,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := Booking(w, tc.constraints)
@@ -815,6 +958,103 @@ func TestBooking(t *testing.T) {
 	plain := worker("plain", "gvisor", "node-a", nil)
 	if got, ok := Booking(plain, Constraints{Limits: limits}); !ok || !proto.Equal(got, limits) {
 		t.Errorf("Booking() without overhead = %v, %v, want the limits %v", got, ok, limits)
+	}
+
+	requests := &ateapi.Resources{CpuMillicores: 100, MemoryBytes: gib / 4}
+	if got, ok := Booking(plain, Constraints{Limits: limits, Requests: requests}); !ok || !proto.Equal(got, requests) {
+		t.Errorf("Booking() with requests = %v, %v, want %v", got, ok, requests)
+	}
+	if got, ok := Booking(plain, Constraints{Limits: limits, Requests: &ateapi.Resources{CpuMillicores: 100}}); !ok || got.GetCpuMillicores() != 100 || got.GetMemoryBytes() != gib/2 {
+		t.Errorf("Booking() with cpu-only request = %v, %v, want 100m and %d bytes", got, ok, gib/2)
+	}
+	if got, ok := Booking(plain, Constraints{Limits: limits, Requests: &ateapi.Resources{MemoryBytes: gib / 4}}); !ok || got.GetCpuMillicores() != 500 || got.GetMemoryBytes() != gib/4 {
+		t.Errorf("Booking() with memory-only request = %v, %v, want 500m and %d bytes", got, ok, gib/4)
+	}
+	// Runtime overhead per GiB still scales with guest RAM (Limits.MemoryBytes),
+	// added on top of the requested memory.
+	wantWithOverhead := int64(gib/4 + 4<<20 + 4<<20)
+	if got, ok := Booking(w, Constraints{Limits: limits, Requests: requests}); !ok || got.GetCpuMillicores() != 100 || got.GetMemoryBytes() != wantWithOverhead {
+		t.Errorf("Booking() with requests and overhead = %v, %v, want 100m and %d bytes", got, ok, wantWithOverhead)
+	}
+}
+
+func TestScheduleBooksRequestsBelowLimits(t *testing.T) {
+	const gib = 1 << 30
+	w := worker("w", "gvisor", "node-a", nil,
+		withMaxActors(4),
+		withCapacity(1000, gib),
+		assignedFor("team-a", "a1", &ateapi.Resources{CpuMillicores: 750, MemoryBytes: 3 * gib / 4}))
+	s := New(fleet{w})
+
+	limits := &ateapi.Resources{CpuMillicores: 1000, MemoryBytes: gib}
+	if _, err := s.Schedule(context.Background(), Constraints{Limits: limits}); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("Schedule(limits only) = %v, want ErrNoCapacity", err)
+	}
+	got, err := s.Schedule(context.Background(), Constraints{
+		Limits:   limits,
+		Requests: &ateapi.Resources{CpuMillicores: 250, MemoryBytes: gib / 4},
+	})
+	if err != nil || got.Worker.GetWorkerPod() != "w" {
+		t.Fatalf("Schedule(with requests) = %v, %v, want worker w", got, err)
+	}
+}
+
+func TestScheduleGatesOnLimitCapacity(t *testing.T) {
+	const gib = 1 << 30
+	overhead := withOverhead(&ateapi.RuntimeOverhead{MemoryBytes: 4 << 20, MemoryBytesPerGib: 8 << 20})
+
+	smallMem := worker("small-mem", "gvisor", "node-a", nil, withMaxActors(4), withCapacity(2000, gib))
+	smallCPU := worker("small-cpu", "gvisor", "node-b", nil, withMaxActors(4), withCapacity(1000, 4*gib))
+	// Fits limits alone (2 GiB), but not limits + overhead (2 GiB + 20 MiB).
+	smallOverhead := worker("small-ovh", "microvm", "node-c", nil, withMaxActors(4), withCapacity(2000, 2*gib), overhead)
+	// Fits limits (2000m, 2 GiB) + overhead, partially booked so only requests fit remaining.
+	large := worker("large", "gvisor", "node-d", nil,
+		withMaxActors(4),
+		withCapacity(2000, 2*gib),
+		assignedFor("team-a", "a1", &ateapi.Resources{CpuMillicores: 1500, MemoryBytes: 3 * gib / 2}))
+
+	constraints := Constraints{
+		Limits:   &ateapi.Resources{CpuMillicores: 2000, MemoryBytes: 2 * gib},
+		Requests: &ateapi.Resources{CpuMillicores: 500, MemoryBytes: gib / 2},
+	}
+
+	// Workers whose total capacity cannot fit limits are rejected with ErrDoesNotFit
+	// even though requests fit in their remaining capacity.
+	for _, w := range []*ateapi.Worker{smallMem, smallCPU, smallOverhead} {
+		t.Run(w.GetWorkerPod(), func(t *testing.T) {
+			s := New(fleet{w})
+			if s.HasRoom(w, constraints) {
+				t.Errorf("HasRoom(%s) = true, want false when limits exceed worker total capacity", w.GetWorkerPod())
+			}
+			if _, err := s.Schedule(context.Background(), constraints); !errors.Is(err, ErrDoesNotFit) {
+				t.Errorf("Schedule(%s) error = %v, want ErrDoesNotFit", w.GetWorkerPod(), err)
+			}
+		})
+	}
+
+	// Among small and large workers, Schedule skips the small ones and places on
+	// the large worker while booking requests against its remaining capacity.
+	s := New(fleet{smallMem, smallCPU, large}, WithIntn(firstIntn))
+	got, err := s.Schedule(context.Background(), constraints)
+	if err != nil {
+		t.Fatalf("Schedule() unexpected error: %v", err)
+	}
+	if got.Worker.GetWorkerPod() != "large" {
+		t.Fatalf("Schedule() = %q, want %q", got.Worker.GetWorkerPod(), "large")
+	}
+	if !proto.Equal(got.Booking, constraints.Requests) {
+		t.Errorf("Schedule() booking = %v, want requests %v", got.Booking, constraints.Requests)
+	}
+
+	// A worker whose total capacity covers limits, but whose remaining capacity
+	// cannot cover requests, returns ErrNoCapacity (not ErrDoesNotFit).
+	busyLarge := worker("busy-large", "gvisor", "node-e", nil,
+		withMaxActors(4),
+		withCapacity(2000, 2*gib),
+		assignedFor("team-a", "a1", &ateapi.Resources{CpuMillicores: 1800, MemoryBytes: 7 * gib / 4}))
+	_, err = New(fleet{busyLarge}).Schedule(context.Background(), constraints)
+	if !errors.Is(err, ErrNoCapacity) || errors.Is(err, ErrDoesNotFit) {
+		t.Errorf("Schedule(busyLarge) error = %v, want ErrNoCapacity (not ErrDoesNotFit)", err)
 	}
 }
 
@@ -851,154 +1091,345 @@ func TestHasRoomBooksRuntimeOverhead(t *testing.T) {
 	}
 }
 
-type indexedFleet struct {
-	workers     []*ateapi.Worker
-	byNode      map[string][]*ateapi.Worker
-	workersCall int
-	lookupErr   error
-}
-
-func newIndexedFleet(f fleet) *indexedFleet {
-	byNode := make(map[string][]*ateapi.Worker, len(f))
-	for _, w := range f {
-		if node := w.GetNodeName(); node != "" {
-			byNode[node] = append(byNode[node], w)
-		}
-	}
-	return &indexedFleet{workers: f, byNode: byNode}
-}
-
-func (f *indexedFleet) Workers() ([]*ateapi.Worker, error) {
-	f.workersCall++
-	if f.lookupErr != nil {
-		return nil, f.lookupErr
-	}
-	out := make([]*ateapi.Worker, len(f.workers))
-	copy(out, f.workers)
-	return out, nil
-}
-
-func (f *indexedFleet) WorkersByNode(node string) ([]*ateapi.Worker, error) {
-	if f.lookupErr != nil {
-		return nil, f.lookupErr
-	}
-	return f.byNode[node], nil
-}
-
-func TestScheduleRequiredNodesUsesNodeLookup(t *testing.T) {
-	t.Run("picks eligible worker on RequiredNodes without scanning full fleet", func(t *testing.T) {
-		f := fleet{
-			worker("w-other", "gvisor", "node-a", nil, withMaxActors(4)),
-			worker("w-busy", "gvisor", "node-b", nil, withMaxActors(4), assigned("demo", "a"), assigned("demo", "b")),
-			worker("w-idle", "gvisor", "node-b", nil, withMaxActors(4)),
-		}
-		idx := newIndexedFleet(f)
-		got, err := New(idx, WithIntn(firstIntn)).Schedule(context.Background(), Constraints{
-			SandboxClass:  "gvisor",
-			RequiredNodes: []string{"node-b"},
-		})
-		if err != nil {
-			t.Fatalf("Schedule() error = %v", err)
-		}
-		if got.GetWorkerPod() != "w-idle" {
-			t.Errorf("Schedule() = %q, want less-loaded worker w-idle on node-b", got.GetWorkerPod())
-		}
-		if idx.workersCall != 0 {
-			t.Errorf("Workers() called %d times, want 0 when RequiredNodes uses WorkersByNode", idx.workersCall)
-		}
-	})
-
-	t.Run("returns ErrNoCapacity without scanning full fleet when RequiredNodes are full", func(t *testing.T) {
-		f := fleet{
-			worker("w-remote-free", "gvisor", "node-a", nil, withMaxActors(4)),
-			worker("w-pinned-full", "gvisor", "node-b", nil, withMaxActors(1), assigned("demo", "a")),
-		}
-		idx := newIndexedFleet(f)
-		_, err := New(idx, WithIntn(firstIntn)).Schedule(context.Background(), Constraints{
-			SandboxClass:  "gvisor",
-			RequiredNodes: []string{"node-b"},
-		})
-		if !errors.Is(err, ErrNoCapacity) {
-			t.Fatalf("Schedule() error = %v, want ErrNoCapacity", err)
-		}
-		if idx.workersCall != 0 {
-			t.Errorf("Workers() called %d times, want 0 when RequiredNodes uses WorkersByNode", idx.workersCall)
-		}
-	})
-
-	t.Run("deduplicates repeated RequiredNodes entries", func(t *testing.T) {
-		f := fleet{
-			worker("w-only", "gvisor", "node-b", nil, withMaxActors(4)),
-		}
-		idx := newIndexedFleet(f)
-		intnCalls := 0
-		got, err := New(idx, WithIntn(func(int) int {
-			intnCalls++
-			return 0
-		})).Schedule(context.Background(), Constraints{
-			SandboxClass:  "gvisor",
-			RequiredNodes: []string{"node-b", "node-b"},
-		})
-		if err != nil {
-			t.Fatalf("Schedule() error = %v", err)
-		}
-		if got.GetWorkerPod() != "w-only" {
-			t.Errorf("Schedule() = %q, want w-only", got.GetWorkerPod())
-		}
-		if intnCalls != 0 {
-			t.Errorf("intn called %d times for a single unique candidate, want 0", intnCalls)
-		}
-	})
-
-	t.Run("propagates error when WorkersByNode fails", func(t *testing.T) {
-		idx := newIndexedFleet(fleet{
-			worker("w-b", "gvisor", "node-b", nil),
-		})
-		wantErr := errors.New("worker cache not ready")
-		idx.lookupErr = wantErr
-		_, err := New(idx).Schedule(context.Background(), Constraints{
-			SandboxClass:  "gvisor",
-			RequiredNodes: []string{"node-b"},
-		})
-		if !errors.Is(err, wantErr) {
-			t.Fatalf("Schedule() error = %v, want error wrapping %v", err, wantErr)
-		}
-		if errors.Is(err, ErrNoCapacity) {
-			t.Fatalf("Schedule() error = %v, must not be ErrNoCapacity when cache is not ready", err)
-		}
-	})
-}
-
-type countingSource struct {
+type staticCacheStore struct {
 	workers []*ateapi.Worker
-	calls   int
 }
 
-func (c *countingSource) Workers() ([]*ateapi.Worker, error) {
-	c.calls++
-	return c.workers, nil
+func (s *staticCacheStore) WatchWorkers(context.Context) (*store.WorkerWatch, error) {
+	ch := make(chan store.WorkerEvent)
+	return store.NewWorkerWatch(ch, func() {}), nil
 }
 
-func TestScheduleSingleWorkersCallOnFallback(t *testing.T) {
-	src := &countingSource{
-		workers: []*ateapi.Worker{
-			worker("w-memory-full", "gvisor", "node-a", nil, withRuntimes(sandboxRuntime("gvisor", "amd64", "old")), assigned("demo", "other")),
-			worker("w-rootfs-free", "gvisor", "node-b", nil, withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
+func (s *staticCacheStore) ListWorkers(context.Context, store.ListOptions) (store.ListResponse[*ateapi.Worker], error) {
+	return store.ListResponse[*ateapi.Worker]{Items: s.workers}, nil
+}
+
+func newIndexedCache(t testing.TB, workers []*ateapi.Worker) *workercache.Cache {
+	t.Helper()
+	named := make([]*ateapi.Worker, len(workers))
+	for i, w := range workers {
+		cloned := proto.Clone(w).(*ateapi.Worker)
+		if cloned.GetMetadata().GetName() == "" {
+			if cloned.Metadata == nil {
+				cloned.Metadata = &ateapi.ResourceMetadata{}
+			}
+			cloned.Metadata.Name = fmt.Sprintf("uid-%d-%s", i, cloned.GetWorkerPod())
+		}
+		named[i] = cloned
+	}
+	c := workercache.New(&staticCacheStore{workers: named}, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("workercache.Start: %v", err)
+	}
+	return c
+}
+
+type spyIndexedSource struct {
+	cache           *workercache.Cache
+	fullCalls       int
+	matchingCalls   int
+	lastNodes       []string
+	lastExactLabels [][2]string
+}
+
+func (s *spyIndexedSource) Workers() ([]*ateapi.Worker, error) {
+	s.fullCalls++
+	return s.cache.Workers()
+}
+
+func (s *spyIndexedSource) ForEachMatching(nodes []string, lbls [][2]string, fn func(*ateapi.Worker) bool) error {
+	s.matchingCalls++
+	s.lastNodes = append([]string(nil), nodes...)
+	s.lastExactLabels = append([][2]string(nil), lbls...)
+	return s.cache.ForEachMatching(nodes, lbls, fn)
+}
+
+func TestSchedule_UsesSecondaryIndexAndMatchesFullScan(t *testing.T) {
+	f := fleet{
+		worker("w-a1", "gvisor", "node-a", map[string]string{"pool": "p0", "domain": "d0"}, withCapacity(1000, 1<<30)),
+		worker("w-a2", "gvisor", "node-a", map[string]string{"pool": "p0", "domain": "d1"}, withCapacity(4000, 4<<30), withState(ateapi.WorkerState_WORKER_STATE_UNAVAILABLE)),
+		worker("w-b1", "gvisor", "node-b", map[string]string{"pool": "p0", "domain": "d0"}, withCapacity(4000, 4<<30)),
+		worker("w-b2", "gvisor", "node-b", map[string]string{"pool": "p1", "domain": "d1"}, withCapacity(4000, 4<<30)),
+		worker("w-c1", "gvisor", "node-c", map[string]string{"pool": "p0", "domain": "d1"}, withCapacity(1000, 1<<30), withState(ateapi.WorkerState_WORKER_STATE_DRAINING)),
+	}
+	mustParse := func(s string) labels.Selector {
+		t.Helper()
+		sel, err := labels.Parse(s)
+		if err != nil {
+			t.Fatalf("labels.Parse(%q): %v", s, err)
+		}
+		return sel
+	}
+
+	tests := []struct {
+		name              string
+		constraints       Constraints
+		wantPod           string
+		wantErr           error
+		wantMatchingCalls int
+		wantFullCalls     int
+	}{
+		{
+			name:              "pinned node uses index",
+			constraints:       Constraints{RequiredNodes: []string{"node-a"}},
+			wantPod:           "w-a1",
+			wantMatchingCalls: 1,
+		},
+		{
+			name: "double-equals and single-value In selectors use index",
+			constraints: Constraints{
+				TemplateSelector: mustParse("pool==p0"),
+				ActorSelector:    mustParse("domain in (d0),pool!=p1"),
+				RequiredNodes:    []string{"node-b"},
+			},
+			wantPod:           "w-b1",
+			wantMatchingCalls: 1,
+		},
+		{
+			name: "multi-value In uses full-fleet ForEachMatching without slice copy when no equality selector",
+			constraints: Constraints{
+				TemplateSelector: mustParse("pool in (p1,p2)"),
+			},
+			wantPod:           "w-b2",
+			wantMatchingCalls: 1,
+		},
+		{
+			name: "conflicting equality selectors return ErrNoCapacity via index",
+			constraints: Constraints{
+				TemplateSelector: mustParse("pool=p0"),
+				ActorSelector:    mustParse("pool=p1"),
+			},
+			wantErr:           ErrNoCapacity,
+			wantMatchingCalls: 1,
+		},
+		{
+			name: "labels.Nothing returns ErrNoCapacity",
+			constraints: Constraints{
+				TemplateSelector: labels.Nothing(),
+			},
+			wantErr:           ErrNoCapacity,
+			wantMatchingCalls: 1,
+		},
+		{
+			name: "indexed ErrDoesNotFit matches full scan",
+			constraints: Constraints{
+				RequiredNodes:    []string{"node-a"},
+				TemplateSelector: mustParse("domain=d0"),
+				Limits:           resources.CPUMemory(2000, 0),
+			},
+			wantErr:           ErrDoesNotFit,
+			wantMatchingCalls: 1,
+		},
+		{
+			name: "indexed ErrNoCapacity when UNAVAILABLE worker fits empty",
+			constraints: Constraints{
+				RequiredNodes:    []string{"node-a"},
+				TemplateSelector: mustParse("domain=d1"),
+				Limits:           resources.CPUMemory(2000, 0),
+			},
+			wantErr:           ErrNoCapacity,
+			wantMatchingCalls: 1,
+		},
+		{
+			name: "indexed missing label yields ErrNoCapacity",
+			constraints: Constraints{
+				TemplateSelector: mustParse("pool=missing"),
+			},
+			wantErr:           ErrNoCapacity,
+			wantMatchingCalls: 1,
 		},
 	}
-	s := New(src)
-	got, err := s.Schedule(context.Background(), Constraints{
-		SandboxClass:    "gvisor",
-		SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
-		MinFidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := &spyIndexedSource{cache: newIndexedCache(t, f)}
+			sIndexed := New(spy, WithIntn(firstIntn))
+			sFull := New(f, WithIntn(firstIntn))
+
+			gotIndexed, errIndexed := sIndexed.Schedule(context.Background(), tc.constraints)
+			gotFull, errFull := sFull.Schedule(context.Background(), tc.constraints)
+
+			if tc.wantErr != nil {
+				if !errors.Is(errIndexed, tc.wantErr) {
+					t.Fatalf("indexed Schedule() err = %v, want %v", errIndexed, tc.wantErr)
+				}
+				if errors.Is(tc.wantErr, ErrDoesNotFit) != errors.Is(errIndexed, ErrDoesNotFit) {
+					t.Fatalf("indexed ErrDoesNotFit mismatch: err = %v, want %v", errIndexed, tc.wantErr)
+				}
+				if errors.Is(errFull, ErrDoesNotFit) != errors.Is(errIndexed, ErrDoesNotFit) || (errFull == nil) != (errIndexed == nil) {
+					t.Fatalf("indexed err = %v disagrees with full scan err = %v", errIndexed, errFull)
+				}
+			} else {
+				if errIndexed != nil {
+					t.Fatalf("indexed Schedule() unexpected err = %v", errIndexed)
+				}
+				if gotIndexed.Worker.GetWorkerPod() != tc.wantPod {
+					t.Fatalf("indexed Schedule() = %q, want %q", gotIndexed.Worker.GetWorkerPod(), tc.wantPod)
+				}
+				if errFull != nil || gotFull.Worker.GetWorkerPod() != tc.wantPod {
+					t.Fatalf("full scan Schedule() = (%v, %v), want %q", gotFull.Worker.GetWorkerPod(), errFull, tc.wantPod)
+				}
+			}
+
+			if spy.matchingCalls != tc.wantMatchingCalls || spy.fullCalls != tc.wantFullCalls {
+				t.Errorf("cache calls = (matching:%d, full:%d), want (matching:%d, full:%d)",
+					spy.matchingCalls, spy.fullCalls, tc.wantMatchingCalls, tc.wantFullCalls)
+			}
+		})
+	}
+}
+
+func TestSchedule_IndexedNotReadyPropagatesError(t *testing.T) {
+	mustParse := func(s string) labels.Selector {
+		t.Helper()
+		sel, err := labels.Parse(s)
+		if err != nil {
+			t.Fatalf("labels.Parse(%q): %v", s, err)
+		}
+		return sel
+	}
+
+	// Unstarted workercache.Cache is not ready; every Schedule call must
+	// propagate the readiness error instead of returning ErrNoCapacity.
+	unready := workercache.New(&staticCacheStore{}, time.Hour)
+	s := New(unready, WithIntn(firstIntn))
+
+	tests := map[string]Constraints{
+		"conflicting selectors": {
+			TemplateSelector: mustParse("pool=p0"),
+			ActorSelector:    mustParse("pool=p1"),
+		},
+		"labels.Nothing": {
+			TemplateSelector: labels.Nothing(),
+		},
+		"normal selector": {
+			TemplateSelector: mustParse("pool=p0"),
+		},
+	}
+
+	for name, constraints := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := s.Schedule(context.Background(), constraints)
+			if err == nil {
+				t.Fatal("Schedule() err = nil, want readiness error")
+			}
+			if errors.Is(err, ErrNoCapacity) {
+				t.Fatalf("Schedule() err = %v, want readiness error instead of ErrNoCapacity", err)
+			}
+		})
+	}
+}
+
+func TestExtractExactLabels_LazyAndValuesUnsorted(t *testing.T) {
+	// Empty / nil selectors must not allocate at all.
+	if got := extractExactLabels(nil, nil); got != nil {
+		t.Fatalf("extractExactLabels(nil, nil) = %v, want nil", got)
+	}
+	if got := extractExactLabels(labels.Everything(), labels.SelectorFromSet(nil)); got != nil {
+		t.Fatalf("extractExactLabels(Everything, empty) = %v, want nil", got)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if got := extractExactLabels(nil, labels.Everything()); got != nil {
+			t.Fatalf("unexpected %v", got)
+		}
 	})
+	if allocs != 0 {
+		t.Errorf("extractExactLabels(nil, Everything) allocs = %.1f, want 0", allocs)
+	}
+
+	// Non-equality requirements leave exactLabels nil.
+	nonEq, err := labels.Parse("pool!=p0,tier,domain in (d0,d1)")
 	if err != nil {
-		t.Fatalf("Schedule() error = %v", err)
+		t.Fatalf("labels.Parse: %v", err)
 	}
-	if got.GetWorkerPod() != "w-rootfs-free" {
-		t.Fatalf("Schedule() = %q, want %q", got.GetWorkerPod(), "w-rootfs-free")
+	if got := extractExactLabels(nonEq, nil); got != nil {
+		t.Fatalf("extractExactLabels(non-equality) = %v, want nil", got)
 	}
-	if src.calls != 1 {
-		t.Fatalf("Workers() calls = %d, want 1", src.calls)
+
+	// Duplicate identical values in an In requirement still extract as exact.
+	dupReq, err := labels.NewRequirement("pool", selection.In, []string{"p0", "p0"})
+	if err != nil {
+		t.Fatalf("NewRequirement: %v", err)
+	}
+	dupSel := labels.NewSelector().Add(*dupReq)
+	got := extractExactLabels(dupSel, labels.SelectorFromSet(labels.Set{"pool": "p0", "domain": "d0"}))
+	if len(got) != 2 {
+		t.Fatalf("extractExactLabels(dupIn + actor) = %v, want 2 entries", got)
+	}
+
+	// Conflicting values for the same key are both retained for ForEachMatching.
+	conflict := extractExactLabels(
+		labels.SelectorFromSet(labels.Set{"pool": "p0"}),
+		labels.SelectorFromSet(labels.Set{"pool": "p1"}),
+	)
+	if len(conflict) != 2 {
+		t.Fatalf("extractExactLabels(conflict) = %v, want 2 entries", conflict)
+	}
+}
+
+type watchableCacheStore struct {
+	workers []*ateapi.Worker
+	ch      chan store.WorkerEvent
+}
+
+func (s *watchableCacheStore) WatchWorkers(context.Context) (*store.WorkerWatch, error) {
+	return store.NewWorkerWatch(s.ch, func() {}), nil
+}
+
+func (s *watchableCacheStore) ListWorkers(context.Context, store.ListOptions) (store.ListResponse[*ateapi.Worker], error) {
+	return store.ListResponse[*ateapi.Worker]{Items: s.workers}, nil
+}
+
+func TestSchedule_IndexedSeesLiveStatusUpdates(t *testing.T) {
+	w1 := worker("w-1", "gvisor", "node-a", map[string]string{"pool": "p0"}, withMaxActors(1))
+	w1.Metadata = &ateapi.ResourceMetadata{Name: "uid-w-1", Version: 1}
+	w2 := worker("w-2", "gvisor", "node-a", map[string]string{"pool": "p0"}, withMaxActors(1), assigned("demo", "a1"))
+	w2.Metadata = &ateapi.ResourceMetadata{Name: "uid-w-2", Version: 1}
+
+	st := &watchableCacheStore{
+		workers: []*ateapi.Worker{w1, w2},
+		ch:      make(chan store.WorkerEvent, 4),
+	}
+	c := workercache.New(st, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("workercache.Start: %v", err)
+	}
+
+	s := New(c, WithIntn(firstIntn))
+	constraints := Constraints{
+		RequiredNodes:    []string{"node-a"},
+		TemplateSelector: labels.SelectorFromSet(labels.Set{"pool": "p0"}),
+	}
+
+	got, err := s.Schedule(ctx, constraints)
+	if err != nil {
+		t.Fatalf("initial Schedule: %v", err)
+	}
+	if got.Worker.GetWorkerPod() != "w-1" {
+		t.Fatalf("initial Schedule = %q, want w-1", got.Worker.GetWorkerPod())
+	}
+
+	// Flip capacities via status-only updates (same node and labels).
+	w1Full := worker("w-1", "gvisor", "node-a", map[string]string{"pool": "p0"}, withMaxActors(1), assigned("demo", "a2"))
+	w1Full.Metadata = &ateapi.ResourceMetadata{Name: "uid-w-1", Version: 2}
+	w2Free := worker("w-2", "gvisor", "node-a", map[string]string{"pool": "p0"}, withMaxActors(1))
+	w2Free.Metadata = &ateapi.ResourceMetadata{Name: "uid-w-2", Version: 2}
+	st.ch <- store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: w1Full}
+	st.ch <- store.WorkerEvent{Type: store.WorkerEventUpdated, Worker: w2Free}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got, err = s.Schedule(ctx, constraints)
+		if err == nil && got.Worker.GetWorkerPod() == "w-2" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Schedule after status-only update = (%v, %v), want w-2", got.Worker.GetWorkerPod(), err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

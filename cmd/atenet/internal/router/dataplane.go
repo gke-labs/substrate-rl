@@ -25,6 +25,7 @@ import (
 
 	"go.ate.dev/substrate/cmd/atenet/internal/router/ingress"
 	"go.ate.dev/substrate/internal/credbundle"
+	"go.ate.dev/substrate/internal/preview"
 )
 
 type dataplaneHealthCheck struct {
@@ -32,9 +33,12 @@ type dataplaneHealthCheck struct {
 	expectedBody string
 }
 
-// Both dataplanes resolve the worker address from ext_proc's dynamic
-// metadata (see ingress.OriginalDstMetadataKey). Actor identity is carried in
-// explicit headers, so ingress.New needs no per-dataplane routing mode.
+// ingress.New's Go ext_proc handler resolves the worker address and writes
+// it to ext_proc's dynamic metadata (see ingress.OriginalDstMetadataKey).
+// Only the Envoy dataplane calls it; agentgateway resolves the worker
+// address itself, in-process, via its own substrateIngress policy. Actor
+// identity is carried in explicit headers either way, so ingress.New needs
+// no per-dataplane routing mode.
 
 func (r atenetRouter) healthCheck() dataplaneHealthCheck {
 	switch r {
@@ -99,9 +103,6 @@ func (s *RouterServer) newEnvoyXdsServer(ctx context.Context, parkCfg ingress.Pa
 		// will hold it; add a margin so the router surfaces its own 503 first.
 		xdsSrv.SetExtProcMessageTimeout(parkCfg.Budget + ingress.ExtProcTimeoutMargin)
 	}
-	if s.cfg.WarmRouteCacheTTL > 0 {
-		xdsSrv.SetWarmRouteCacheEnabled(true)
-	}
 
 	xdsSrv.SetTlsConfig(s.cfg.HttpsPort, s.cfg.EnvoyCertPath)
 	// Envoy is what reads the bundle, but it would only surface a bad one as
@@ -120,6 +121,18 @@ func (s *RouterServer) newEnvoyXdsServer(ctx context.Context, parkCfg ingress.Pa
 	}
 	xdsSrv.SetUpstreamTls(s.cfg.UpstreamCredentialBundlePath, s.cfg.UpstreamTrustBundlePath)
 	xdsSrv.SetUpstreamConnect(s.cfg.UpstreamConnect)
+	ingressCache := s.cfg.Gates.IsEnabled(preview.GateIngressCache)
+	if ingressCache {
+		if err := s.cfg.IngressCache.validate(); err != nil {
+			return nil, err
+		}
+	}
+	xdsSrv.SetIngressCache(ingressCache, s.cfg.IngressCache)
+	slog.InfoContext(ctx, "Ingress cache", slog.Bool("enabled", ingressCache),
+		slog.Duration("ttl", s.cfg.IngressCache.TTL),
+		slog.Int("max_cached_actors", s.cfg.IngressCache.MaxCachedActors),
+		slog.Int("max_body_bytes", s.cfg.IngressCache.MaxBodyBytes),
+		slog.Duration("body_buffer_timeout", s.cfg.IngressCache.BodyBufferTimeout))
 
 	// The snapshot is a pure function of the configuration applied above, so it
 	// is built exactly once; an Envoy that connects later is served from the

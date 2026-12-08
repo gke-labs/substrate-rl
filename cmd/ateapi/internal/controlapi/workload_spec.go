@@ -15,26 +15,38 @@
 package controlapi
 
 import (
+	"errors"
 	"fmt"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
+	"google.golang.org/protobuf/proto"
 )
 
-// toAteletResources copies declared limits into atelet's form. Returns nil
-// when no limits are declared, so the OCI spec stays untouched for templates
-// that do not use them.
+// toAteletResources copies declared limits and requests into atelet's form.
+// Returns nil when neither carries a positive value, so the OCI spec stays
+// untouched for containers that declare no limits.
 func toAteletResources(r *ateapi.ResourceRequirements) *ateletpb.ResourceRequirements {
 	l := r.GetLimits()
-	if l.GetMemoryBytes() == 0 && l.GetCpuMillicores() == 0 {
+	req := r.GetRequests()
+	hasLimits := l.GetMemoryBytes() != 0 || l.GetCpuMillicores() != 0
+	hasRequests := req.GetMemoryBytes() != 0 || req.GetCpuMillicores() != 0
+	if !hasLimits && !hasRequests {
 		return nil
 	}
-	return &ateletpb.ResourceRequirements{Limits: &ateletpb.Resources{CpuMillicores: l.GetCpuMillicores(), MemoryBytes: l.GetMemoryBytes()}}
+	out := &ateletpb.ResourceRequirements{}
+	if hasLimits {
+		out.Limits = &ateletpb.Resources{CpuMillicores: l.GetCpuMillicores(), MemoryBytes: l.GetMemoryBytes()}
+	}
+	if hasRequests {
+		out.Requests = &ateletpb.Resources{CpuMillicores: req.GetCpuMillicores(), MemoryBytes: req.GetMemoryBytes()}
+	}
+	return out
 }
 
 // workloadSpecFromActorTemplate builds a WorkloadSpec from the template;
 // container env is copied verbatim.
-func workloadSpecFromActorTemplate(actorTemplate *ateapi.ActorTemplate, actor *ateapi.Actor, volumePublishContexts map[string]map[string]string) (*ateletpb.WorkloadSpec, error) {
+func workloadSpecFromActorTemplate(actorTemplate *ateapi.ActorTemplate, volumes []actorVolume, volumePublishContexts map[string]map[string]string) (*ateletpb.WorkloadSpec, error) {
 	workloadSpec := &ateletpb.WorkloadSpec{}
 
 	// Convert volumes to atelet's representation.  ActorTemplate validation has
@@ -97,7 +109,7 @@ func workloadSpecFromActorTemplate(actorTemplate *ateapi.ActorTemplate, actor *a
 	// nested mount support in general.
 	// This function is called from several places, so we do NOT check the
 	// ExternalVolumes gate here.  Callers must check it, if appropriate.
-	if err := appendExternalVolumes(workloadSpec, actorTemplate, actor, volumePublishContexts); err != nil {
+	if err := appendExternalVolumes(workloadSpec, actorTemplate, volumes, volumePublishContexts); err != nil {
 		return nil, err
 	}
 
@@ -130,11 +142,14 @@ func workloadSpecFromActorTemplate(actorTemplate *ateapi.ActorTemplate, actor *a
 	return workloadSpec, nil
 }
 
+// errVolumeNotProvisioned reports a mounted external volume with no CSI volume.
+var errVolumeNotProvisioned = errors.New("volume is not provisioned for the actor")
+
 // appendExternalVolumes maps template external volumes to resolved actor volumes
 // and appends them to workloadSpec if they are referenced in container
 // volumeMounts. volumePublishContexts carries the attachment metadata of the current
 // resume by volume name; it is nil on paths that do not mount.
-func appendExternalVolumes(workloadSpec *ateletpb.WorkloadSpec, template *ateapi.ActorTemplate, actor *ateapi.Actor, volumePublishContexts map[string]map[string]string) error {
+func appendExternalVolumes(workloadSpec *ateletpb.WorkloadSpec, template *ateapi.ActorTemplate, volumes []actorVolume, volumePublishContexts map[string]map[string]string) error {
 	if template == nil {
 		return nil
 	}
@@ -143,31 +158,24 @@ func appendExternalVolumes(workloadSpec *ateletpb.WorkloadSpec, template *ateapi
 			if !isVolumeMounted(vol.GetName(), template) {
 				continue
 			}
-			if actor == nil {
-				return fmt.Errorf("actor is required when an external volume is present")
-			}
-
-			var storageVolID string
-			var volType string
-			var volCtx map[string]string
-			for _, dbVol := range actor.GetStatus().GetExternalVolumes().GetVolumes() {
-				if dbVol.GetName() == vol.GetName() {
-					storageVolID = dbVol.GetStorageVolumeId()
-					volType = dbVol.GetVolumeType()
-					volCtx = dbVol.GetVolumeContext()
+			var csi *ateapi.CsiVolumeStatus
+			for _, actorVol := range volumes {
+				if actorVol.name == vol.GetName() {
+					csi = actorVol.csi
 					break
 				}
 			}
-			if storageVolID == "" {
-				return fmt.Errorf("volume %s not found for actor %s", vol.GetName(), actor.GetMetadata().GetName())
+			if csi == nil {
+				return fmt.Errorf("%w: %s", errVolumeNotProvisioned, vol.GetName())
 			}
 			workloadSpec.Volumes = append(workloadSpec.Volumes, &ateletpb.Volume{
 				Name: vol.GetName(),
 				External: &ateletpb.ExternalVolumeSource{
-					StorageVolumeId: storageVolID,
-					VolumeType:      volType,
-					VolumeContext:   volCtx,
+					StorageVolumeId: csi.GetVolumeId(),
+					DriverName:      csi.GetDriverName(),
+					VolumeContext:   csi.GetVolumeContext(),
 					PublishContext:  volumePublishContexts[vol.GetName()],
+					MountOptions:    csi.GetMountOptions(),
 				},
 			})
 		}
@@ -223,14 +231,22 @@ func toAteletWakeupProbe(in *ateapi.WakeupProbe) *ateletpb.WakeupProbe {
 // ateletpb wire type. Returns nil when the source is nil or carries nothing,
 // so containers that set no security settings stay unchanged on the wire.
 func toAteletSecurityContext(in *ateapi.SecurityContext) *ateletpb.SecurityContext {
-	caps := in.GetCapabilities()
-	if caps == nil || (len(caps.GetAdd()) == 0 && len(caps.GetDrop()) == 0) {
+	if in == nil {
 		return nil
 	}
-	return &ateletpb.SecurityContext{
-		Capabilities: &ateletpb.Capabilities{
+	out := &ateletpb.SecurityContext{
+		RunAsUser:          in.RunAsUser,
+		RunAsGroup:         in.RunAsGroup,
+		SupplementalGroups: in.GetSupplementalGroups(),
+	}
+	if caps := in.GetCapabilities(); len(caps.GetAdd()) > 0 || len(caps.GetDrop()) > 0 {
+		out.Capabilities = &ateletpb.Capabilities{
 			Add:  caps.GetAdd(),
 			Drop: caps.GetDrop(),
-		},
+		}
 	}
+	if proto.Size(out) == 0 {
+		return nil
+	}
+	return out
 }

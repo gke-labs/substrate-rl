@@ -33,18 +33,16 @@ const (
 	roleObjectAdmin = "inRole:roles/storage.objectAdmin"
 	// maxRules is the most rules GCS accepts in one boundary.
 	maxRules = 10
-	// maxLiteral is the longest string literal in a condition that GCS
-	// accepts, in bytes. GCS refuses a token whose boundary holds a longer one
-	// with a 401 that does not say why. The limit is measured, not documented.
-	maxLiteral = 512
 )
 
 // Rule is one Credential Access Boundary rule: permissions on a bucket, limited
-// to the objects a CEL condition matches.
+// to the objects a CEL condition matches. ObjectPrefix is the name prefix in
+// the condition, unescaped.
 type Rule struct {
-	Resource    string
-	Permissions []string
-	Condition   string
+	Resource     string
+	Permissions  []string
+	Condition    string
+	ObjectPrefix string
 }
 
 // FromGrants builds the rules. Each grant's prefix must be a gs:// prefix. The
@@ -71,14 +69,12 @@ func FromGrants(grants []actorscope.Grant) ([]Rule, error) {
 		default:
 			return nil, fmt.Errorf("grant on %s has unknown access %v", g.Prefix, g.Access)
 		}
-		literal := "projects/_/buckets/" + bucket + "/objects/" + path
-		if len(literal) > maxLiteral {
-			return nil, fmt.Errorf("the condition for %s is %d bytes, more than the %d GCS accepts", g.Prefix, len(literal), maxLiteral)
-		}
+		literal := resources.GCSResourceName(bucket, path)
 		rules = append(rules, Rule{
-			Resource:    "//storage.googleapis.com/projects/_/buckets/" + bucket,
-			Permissions: []string{role},
-			Condition:   fmt.Sprintf("resource.name.startsWith('%s')", celEscape(literal)),
+			Resource:     "//storage.googleapis.com/projects/_/buckets/" + bucket,
+			Permissions:  []string{role},
+			Condition:    fmt.Sprintf("resource.name.startsWith('%s')", celEscape(literal)),
+			ObjectPrefix: literal,
 		})
 	}
 	return rules, nil
@@ -94,8 +90,8 @@ func splitGCS(prefix resources.StoragePrefix) (bucket, path string, err error) {
 }
 
 // celEscaper quotes the two characters that would end or alter a CEL
-// single-quoted string literal. A storage location may contain a quote, since
-// Substrate accepts one, so it is escaped rather than refused.
+// single-quoted string literal. A location stored before the segment rules
+// may contain a quote, so it is escaped rather than refused.
 var celEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
 
 func celEscape(s string) string { return celEscaper.Replace(s) }

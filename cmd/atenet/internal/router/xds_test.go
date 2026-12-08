@@ -28,12 +28,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 	"sigs.k8s.io/yaml"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
@@ -42,6 +44,7 @@ import (
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	streamaccesslogv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
 	setfilterstatecommonv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/common/set_filter_state/v3"
+	httpdynamicmodulesv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/dynamic_modules/v3"
 	extprocv3filter "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	setfilterstatev3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/set_filter_state/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
@@ -54,7 +57,6 @@ import (
 
 	"go.ate.dev/substrate/cmd/atenet/internal/router/extproc"
 	"go.ate.dev/substrate/cmd/atenet/internal/router/ingress"
-	"go.ate.dev/substrate/internal/atenet"
 	atunnelingress "go.ate.dev/substrate/internal/atunnel/ingress"
 )
 
@@ -1186,11 +1188,13 @@ func TestXdsServer_RouteTimeout(t *testing.T) {
 		if len(hosts) != 1 || len(hosts[0].GetRoutes()) != 1 {
 			t.Fatalf("buildRoutes() = %d virtual hosts, want exactly 1 with 1 route", len(hosts))
 		}
-		action := hosts[0].GetRoutes()[0].GetRoute()
-		if got := action.GetCluster(); got != OriginalDstClusterName {
-			t.Fatalf("workload route targets cluster %q, want %q", got, OriginalDstClusterName)
+		for i, r := range hosts[0].GetRoutes() {
+			action := r.GetRoute()
+			if got := action.GetCluster(); got != OriginalDstClusterName {
+				t.Fatalf("workload route[%d] targets cluster %q, want %q", i, got, OriginalDstClusterName)
+			}
 		}
-		return action
+		return hosts[0].GetRoutes()[0].GetRoute()
 	}
 	routeTimeout := func(t *testing.T, x *XdsServer) time.Duration {
 		t.Helper()
@@ -1304,17 +1308,47 @@ func TestXdsServer_BuildOriginalDstCluster_UsesMetadataKey(t *testing.T) {
 	}
 }
 
-// TestXdsServer_ActorClusterProtocolOptions pins where downstream-protocol
-// mirroring is allowed: only on the mTLS atunnel leg, where atunnel guards
+// TestXdsServer_ActorClusterProtocolOptions pins protocol selection and
+// ORIGINAL_DST idle/cleanup settings on actor_original_dst. Downstream-protocol
+// mirroring is allowed only on the mTLS atunnel leg, where atunnel guards
 // HTTP/1.1-only actors by downgrading non-gRPC HTTP/2 (see
-// atunnelingress.protocolMirrorTransport). The legacy plaintext cluster dials the
-// actor directly with no such guard, so it must carry no protocol options at
-// all — Envoy's implicit HTTP/1.1.
+// atunnelingress.protocolMirrorTransport). The legacy plaintext cluster dials
+// the actor directly with no such guard, so it pins explicit HTTP/1.1 while
+// still setting IdleTimeout and CleanupInterval.
 func TestXdsServer_ActorClusterProtocolOptions(t *testing.T) {
+	unmarshalHTTPProtocolOptions := func(t *testing.T, label string, c *clusterv3.Cluster) *httpv3.HttpProtocolOptions {
+		t.Helper()
+		if got := c.GetCleanupInterval().AsDuration(); got != workerClusterCleanupInterval {
+			t.Errorf("%s cleanup interval = %v, want %v", label, got, workerClusterCleanupInterval)
+		}
+		raw, ok := c.GetTypedExtensionProtocolOptions()[httpProtocolOptionsName]
+		if !ok {
+			t.Fatalf("%s is missing %q protocol options", label, httpProtocolOptionsName)
+		}
+		protoOpts := &httpv3.HttpProtocolOptions{}
+		if err := raw.UnmarshalTo(protoOpts); err != nil {
+			t.Fatalf("%s: unmarshal HttpProtocolOptions: %v", label, err)
+		}
+		if err := protoOpts.Validate(); err != nil {
+			t.Errorf("%s: HttpProtocolOptions.Validate() = %v, want nil", label, err)
+		}
+		if got := protoOpts.GetCommonHttpProtocolOptions().GetIdleTimeout().AsDuration(); got != workerClusterIdleTimeout {
+			t.Errorf("%s idle timeout = %v, want %v", label, got, workerClusterIdleTimeout)
+		}
+		return protoOpts
+	}
+
 	x := NewXdsServer(18000)
 
-	if opts := x.buildOriginalDstCluster().GetTypedExtensionProtocolOptions(); len(opts) != 0 {
-		t.Errorf("legacy plaintext actor cluster has protocol options %v, want none (implicit HTTP/1.1)", opts)
+	plaintextOpts := unmarshalHTTPProtocolOptions(t, "legacy plaintext actor cluster", x.buildOriginalDstCluster())
+	if plaintextOpts.GetUseDownstreamProtocolConfig() != nil {
+		t.Error("legacy plaintext actor cluster must not mirror downstream protocol")
+	}
+	if plaintextOpts.GetExplicitHttpConfig().GetHttpProtocolOptions() == nil {
+		t.Errorf("legacy plaintext actor cluster protocol options = %v, want explicit HTTP/1.1", plaintextOpts)
+	}
+	if plaintextOpts.GetExplicitHttpConfig().GetHttp2ProtocolOptions() != nil {
+		t.Error("legacy plaintext actor cluster must not enable HTTP/2")
 	}
 
 	x.SetUpstreamTls("/run/bundle.pem", "/run/trust.pem")
@@ -1336,14 +1370,7 @@ func TestXdsServer_ActorClusterProtocolOptions(t *testing.T) {
 	if alpn := upstreamTls.GetCommonTlsContext().GetAlpnProtocols(); len(alpn) != 0 {
 		t.Errorf("upstream TLS context ALPN = %v, want none (per-pool ALPN comes from use_downstream_protocol_config)", alpn)
 	}
-	raw, ok := cluster.GetTypedExtensionProtocolOptions()[httpProtocolOptionsName]
-	if !ok {
-		t.Fatalf("mTLS actor cluster is missing %q protocol options", httpProtocolOptionsName)
-	}
-	protoOpts := &httpv3.HttpProtocolOptions{}
-	if err := raw.UnmarshalTo(protoOpts); err != nil {
-		t.Fatalf("Failed to unmarshal HttpProtocolOptions: %v", err)
-	}
+	protoOpts := unmarshalHTTPProtocolOptions(t, "mTLS actor cluster", cluster)
 	downstream := protoOpts.GetUseDownstreamProtocolConfig()
 	if downstream == nil {
 		t.Fatalf("mTLS actor cluster protocol options = %v, want use_downstream_protocol_config", protoOpts)
@@ -1353,74 +1380,248 @@ func TestXdsServer_ActorClusterProtocolOptions(t *testing.T) {
 	}
 }
 
-// TestXdsServer_BuildRoutesWritesTargetPortHeader ensures the route overwrites
-// the target-port and actor-UID headers with values from trusted dynamic metadata.
+// TestXdsServer_BuildRoutesWritesTargetPortHeader ensures every workload route,
+// cached or not, overwrites the target-port header with the value from
+// ext_proc's trusted metadata.
 func TestXdsServer_BuildRoutesWritesTargetPortHeader(t *testing.T) {
-	x := NewXdsServer(18000)
-	route := x.buildRoutes().GetVirtualHosts()[0].GetRoutes()[0]
+	for _, ingressCache := range []bool{false, true} {
+		t.Run("ingressCache="+strconv.FormatBool(ingressCache), func(t *testing.T) {
+			x := NewXdsServer(18000)
+			x.SetIngressCache(ingressCache, defaultIngressCacheConfig)
+			routes := x.buildRoutes().GetVirtualHosts()[0].GetRoutes()
+			want := 1
+			if ingressCache {
+				want = 2
+			}
+			if len(routes) != want {
+				t.Fatalf("buildRoutes() = %d routes, want %d", len(routes), want)
+			}
 
-	headers := route.GetRequestHeadersToAdd()
-	if len(headers) != 2 {
-		t.Fatalf("route adds request headers %v, want 2", headers)
-	}
-	portHeader := headers[0]
-	if got, want := portHeader.GetHeader().GetKey(), atunnelingress.TargetPortHeader; got != want {
-		t.Errorf("header[0] key = %q, want %q", got, want)
-	}
-	if got, want := portHeader.GetHeader().GetValue(), "%DYNAMIC_METADATA(envoy.filters.listener.original_dst:port)%"; got != want {
-		t.Errorf("header[0] value = %q, want %q", got, want)
-	}
-	if got, want := portHeader.GetAppendAction(), corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD; got != want {
-		t.Errorf("header[0] append action = %v, want %v", got, want)
-	}
-
-	uidHeader := headers[1]
-	if got, want := uidHeader.GetHeader().GetKey(), atenet.ActorUIDHeader; got != want {
-		t.Errorf("header[1] key = %q, want %q", got, want)
-	}
-	if got, want := uidHeader.GetHeader().GetValue(), "%DYNAMIC_METADATA(envoy.filters.listener.original_dst:actor_uid)%"; got != want {
-		t.Errorf("header[1] value = %q, want %q", got, want)
-	}
-	if got, want := uidHeader.GetAppendAction(), corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD; got != want {
-		t.Errorf("header[1] append action = %v, want %v", got, want)
-	}
-	if !uidHeader.GetKeepEmptyValue() {
-		t.Error("header[1] keep_empty_value = false, want true so a client-sent header is overwritten when the metadata is absent")
+			for i, route := range routes {
+				headers := route.GetRequestHeadersToAdd()
+				if len(headers) != 1 {
+					t.Fatalf("route[%d] adds request headers %v, want exactly one", i, headers)
+				}
+				header := headers[0]
+				if got, want := header.GetHeader().GetKey(), atunnelingress.TargetPortHeader; got != want {
+					t.Errorf("route[%d] header key = %q, want %q", i, got, want)
+				}
+				if got, want := header.GetHeader().GetValue(), "%DYNAMIC_METADATA(envoy.filters.listener.original_dst:port)%"; got != want {
+					t.Errorf("route[%d] header value = %q, want %q", i, got, want)
+				}
+				if got, want := header.GetAppendAction(), corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD; got != want {
+					t.Errorf("route[%d] append action = %v, want %v", i, got, want)
+				}
+			}
+		})
 	}
 }
 
-// TestXdsServer_WarmRouteCacheSendsResponseHeaders ensures ext_proc is sent
-// response headers, and where the response came from, only with the warm
-// route cache on: that is the handler's one way to learn a route went stale.
-func TestXdsServer_WarmRouteCacheSendsResponseHeaders(t *testing.T) {
-	for name, enabled := range map[string]bool{"cache off": false, "cache on": true} {
-		t.Run(name, func(t *testing.T) {
+// TestXdsServer_BuildRoutes_EndpointCachedRoute verifies that, with the ingress
+// cache enabled, the first route matches on the cache-hit dynamic metadata and
+// disables ext_proc via per-route config.
+func TestXdsServer_BuildRoutes_EndpointCachedRoute(t *testing.T) {
+	x := NewXdsServer(18000)
+	x.SetIngressCache(true, defaultIngressCacheConfig)
+	routes := x.buildRoutes().GetVirtualHosts()[0].GetRoutes()
+	if len(routes) != 2 {
+		t.Fatalf("buildRoutes() = %d routes, want 2", len(routes))
+	}
+
+	cachedRoute := routes[0]
+	if cachedRoute.GetMatch().GetPrefix() != "/" {
+		t.Errorf("cached route match prefix = %q, want '/'", cachedRoute.GetMatch().GetPrefix())
+	}
+	if headers := cachedRoute.GetMatch().GetHeaders(); len(headers) != 0 {
+		t.Errorf("cached route matches headers %v, want none: clients can forge headers", headers)
+	}
+	if !matchesCacheHit(cachedRoute) {
+		t.Errorf("cached route dynamic metadata matchers = %v, want %s.%s = %q",
+			cachedRoute.GetMatch().GetDynamicMetadata(), cacheHitMetadataNamespace, cacheHitMetadataKey, cacheHitMetadataValue)
+	}
+
+	perFilterConfig := cachedRoute.GetTypedPerFilterConfig()
+	anyConfig, exists := perFilterConfig[httpExtProcFilterName]
+	if !exists {
+		t.Fatalf("cached route missing typed per-filter config for %q", httpExtProcFilterName)
+	}
+	extProcPerRoute := &extprocv3filter.ExtProcPerRoute{}
+	if err := anyConfig.UnmarshalTo(extProcPerRoute); err != nil {
+		t.Fatalf("failed to unmarshal ExtProcPerRoute: %v", err)
+	}
+	if !extProcPerRoute.GetDisabled() {
+		t.Errorf("cached route ExtProcPerRoute disabled = false, want true")
+	}
+	checkReplayBuffer(t, cachedRoute, 0)
+
+	fallbackRoute := routes[1]
+	if fallbackRoute.GetMatch().GetPrefix() != "/" {
+		t.Errorf("fallback route match prefix = %q, want '/'", fallbackRoute.GetMatch().GetPrefix())
+	}
+	if len(fallbackRoute.GetMatch().GetHeaders()) != 0 {
+		t.Errorf("fallback route headers matchers = %v, want none", fallbackRoute.GetMatch().GetHeaders())
+	}
+	if _, exists := fallbackRoute.GetTypedPerFilterConfig()[httpExtProcFilterName]; exists {
+		t.Errorf("fallback route should not have per-filter config for %q", httpExtProcFilterName)
+	}
+	checkReplayBuffer(t, fallbackRoute, 0)
+	for _, r := range routes {
+		if got := r.GetRequestHeadersToRemove(); !slices.Contains(got, ingressCacheReplayHeader) {
+			t.Errorf("route removes %v, want %q included", got, ingressCacheReplayHeader)
+		}
+	}
+
+	// Only the cached route keeps the request body for a replay.
+	bodyCfg := defaultIngressCacheConfig
+	bodyCfg.MaxBodyBytes = 4096
+	x.SetIngressCache(true, bodyCfg)
+	routes = x.buildRoutes().GetVirtualHosts()[0].GetRoutes()
+	checkReplayBuffer(t, routes[0], 4096)
+	checkReplayBuffer(t, routes[1], 0)
+}
+
+// checkReplayBuffer checks that r keeps request bodies of up to limit bytes for
+// a replay without following redirects, or doesn't keep them if limit is 0.
+func checkReplayBuffer(t *testing.T, r *routev3.Route, limit uint64) {
+	t.Helper()
+	gotLimit, policy := r.GetRequestBodyBufferLimit(), r.GetRoute().GetInternalRedirectPolicy()
+	if limit == 0 {
+		if gotLimit != nil || policy != nil {
+			t.Errorf("route to %q: request_body_buffer_limit = %v, internal_redirect_policy = %v, want neither", r.GetRoute().GetCluster(), gotLimit, policy)
+		}
+		return
+	}
+	if gotLimit.GetValue() != limit || policy.GetMaxInternalRedirects() == nil || policy.GetMaxInternalRedirects().GetValue() != 0 {
+		t.Errorf("route to %q: request_body_buffer_limit = %v, internal_redirect_policy = %v, want %d and max_internal_redirects 0", r.GetRoute().GetCluster(), gotLimit, policy, limit)
+	}
+}
+
+// TestXdsServer_BuildHcm_IngressCacheFilter verifies that, with the ingress
+// cache enabled, the dynamic module filter is configured and inserted ahead of
+// ext_proc in HCM.
+func TestXdsServer_BuildHcm_IngressCacheFilter(t *testing.T) {
+	x := NewXdsServer(18000)
+	x.SetIngressCache(true, IngressCacheConfig{TTL: 30 * time.Second, MaxCachedActors: 500, MaxBodyBytes: 8192, BodyBufferTimeout: 15 * time.Millisecond})
+	hcmAny := x.buildHcm("test_prefix", false)
+	hcm := &hcmv3.HttpConnectionManager{}
+	if err := hcmAny.UnmarshalTo(hcm); err != nil {
+		t.Fatalf("failed to unmarshal HCM: %v", err)
+	}
+
+	filters := hcm.GetHttpFilters()
+	var dynamicModuleIdx, extProcIdx int = -1, -1
+	var dynamicModuleFilter *hcmv3.HttpFilter
+
+	for i, f := range filters {
+		switch f.GetName() {
+		case httpDynamicModulesFilterName:
+			dynamicModuleIdx = i
+			dynamicModuleFilter = f
+		case httpExtProcFilterName:
+			extProcIdx = i
+		}
+	}
+
+	if dynamicModuleIdx == -1 {
+		t.Fatalf("HCM missing %q filter", httpDynamicModulesFilterName)
+	}
+	if extProcIdx == -1 {
+		t.Fatalf("HCM missing %q filter", httpExtProcFilterName)
+	}
+	if dynamicModuleIdx >= extProcIdx {
+		t.Errorf("dynamic modules filter (idx %d) must precede ext_proc filter (idx %d)", dynamicModuleIdx, extProcIdx)
+	}
+
+	dmConfig := &httpdynamicmodulesv3.DynamicModuleFilter{}
+	if err := dynamicModuleFilter.GetTypedConfig().UnmarshalTo(dmConfig); err != nil {
+		t.Fatalf("failed to unmarshal dynamic module filter config: %v", err)
+	}
+	if dmConfig.GetDynamicModuleConfig().GetName() != ingressCacheDynamicModuleName {
+		t.Errorf("dynamic module name = %q, want %q", dmConfig.GetDynamicModuleConfig().GetName(), ingressCacheDynamicModuleName)
+	}
+	if dmConfig.GetFilterName() != ingressCacheDynamicModuleName {
+		t.Errorf("filter name = %q, want %q", dmConfig.GetFilterName(), ingressCacheDynamicModuleName)
+	}
+	filterConfig := &wrapperspb.StringValue{}
+	if err := dmConfig.GetFilterConfig().UnmarshalTo(filterConfig); err != nil {
+		t.Fatalf("failed to unmarshal filter config: %v", err)
+	}
+	if got, want := filterConfig.GetValue(), `{"cache_ttl_seconds":30,"max_cached_actors":500,"max_cached_body_bytes":8192,"body_buffer_timeout_ms":15}`; got != want {
+		t.Errorf("filter config = %s, want %s", got, want)
+	}
+}
+
+func TestIngressCacheConfigValidate(t *testing.T) {
+	tests := []struct {
+		name    string
+		cfg     IngressCacheConfig
+		wantErr string // substring; empty means valid
+	}{
+		{name: "defaults", cfg: defaultIngressCacheConfig},
+		{name: "max body bytes at the limit", cfg: IngressCacheConfig{TTL: time.Second, MaxCachedActors: 1, MaxBodyBytes: MaxIngressCacheBodyBytes, BodyBufferTimeout: time.Millisecond}},
+		{name: "zero body buffer timeout without body caching", cfg: IngressCacheConfig{TTL: time.Second, MaxCachedActors: 1}},
+		{name: "zero TTL", cfg: IngressCacheConfig{TTL: 0, MaxCachedActors: 1}, wantErr: "--ingress-cache-ttl"},
+		{name: "fractional TTL", cfg: IngressCacheConfig{TTL: 1500 * time.Millisecond, MaxCachedActors: 1}, wantErr: "--ingress-cache-ttl"},
+		{name: "zero max cached actors", cfg: IngressCacheConfig{TTL: time.Second, MaxCachedActors: 0}, wantErr: "--ingress-cache-max-cached-actors"},
+		{name: "negative max body bytes", cfg: IngressCacheConfig{TTL: time.Second, MaxCachedActors: 1, MaxBodyBytes: -1}, wantErr: "--ingress-cache-max-body-bytes"},
+		{name: "max body bytes over the limit", cfg: IngressCacheConfig{TTL: time.Second, MaxCachedActors: 1, MaxBodyBytes: MaxIngressCacheBodyBytes + 1}, wantErr: "--ingress-cache-max-body-bytes"},
+		{name: "negative body buffer timeout", cfg: IngressCacheConfig{TTL: time.Second, MaxCachedActors: 1, BodyBufferTimeout: -time.Millisecond}, wantErr: "--ingress-cache-body-buffer-timeout"},
+		{name: "fractional body buffer timeout", cfg: IngressCacheConfig{TTL: time.Second, MaxCachedActors: 1, BodyBufferTimeout: 1500 * time.Microsecond}, wantErr: "--ingress-cache-body-buffer-timeout"},
+		{name: "zero body buffer timeout with body caching", cfg: IngressCacheConfig{TTL: time.Second, MaxCachedActors: 1, MaxBodyBytes: 4096}, wantErr: "--ingress-cache-body-buffer-timeout"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.cfg.validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("validate() = %v, want an error containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+var defaultIngressCacheConfig = IngressCacheConfig{TTL: DefaultIngressCacheTTL, MaxCachedActors: DefaultIngressCacheMaxCachedActors, MaxBodyBytes: DefaultIngressCacheMaxBodyBytes, BodyBufferTimeout: DefaultIngressCacheBodyBufferTimeout}
+
+// matchesCacheHit reports whether r matches exactly the cache-hit dynamic metadata.
+func matchesCacheHit(r *routev3.Route) bool {
+	m := r.GetMatch().GetDynamicMetadata()
+	return len(m) == 1 &&
+		m[0].GetFilter() == cacheHitMetadataNamespace &&
+		len(m[0].GetPath()) == 1 && m[0].GetPath()[0].GetKey() == cacheHitMetadataKey &&
+		m[0].GetValue().GetStringMatch().GetExact() == cacheHitMetadataValue
+}
+
+// TestXdsServer_IngressCacheDisabledByDefault verifies that without the
+// IngressCache preview gate the router installs neither the ingress-cache
+// filter nor any route that skips ext_proc, on either upstream transport.
+func TestXdsServer_IngressCacheDisabledByDefault(t *testing.T) {
+	for _, upstreamConnect := range []bool{false, true} {
+		t.Run("upstreamConnect="+strconv.FormatBool(upstreamConnect), func(t *testing.T) {
 			x := NewXdsServer(18000)
-			x.SetWarmRouteCacheEnabled(enabled)
+			x.SetUpstreamConnect(upstreamConnect)
 
 			hcm := &hcmv3.HttpConnectionManager{}
-			if err := x.buildHcm("ingress_http", false).UnmarshalTo(hcm); err != nil {
-				t.Fatalf("unmarshal HCM: %v", err)
+			if err := x.buildHcm("test_prefix", false).UnmarshalTo(hcm); err != nil {
+				t.Fatalf("failed to unmarshal HCM: %v", err)
 			}
-			extProc := &extprocv3filter.ExternalProcessor{}
 			for _, f := range hcm.GetHttpFilters() {
-				if f.GetName() != httpExtProcFilterName {
-					continue
-				}
-				if err := f.GetTypedConfig().UnmarshalTo(extProc); err != nil {
-					t.Fatalf("unmarshal ext_proc filter: %v", err)
+				if f.GetName() == httpDynamicModulesFilterName {
+					t.Errorf("HCM has %q filter with the ingress cache disabled", httpDynamicModulesFilterName)
 				}
 			}
 
-			wantMode, wantAttrs := extprocv3filter.ProcessingMode_SKIP, []string(nil)
-			if enabled {
-				wantMode, wantAttrs = extprocv3filter.ProcessingMode_SEND, []string{ingress.ResponseCodeDetailsAttribute}
-			}
-			if got := extProc.GetProcessingMode().GetResponseHeaderMode(); got != wantMode {
-				t.Errorf("response header mode = %v, want %v", got, wantMode)
-			}
-			if got := extProc.GetResponseAttributes(); !slices.Equal(got, wantAttrs) {
-				t.Errorf("response attributes = %v, want %v", got, wantAttrs)
+			for i, r := range x.buildRoutes().GetVirtualHosts()[0].GetRoutes() {
+				if got := r.GetMatch().GetDynamicMetadata(); len(got) != 0 {
+					t.Errorf("route[%d] matches dynamic metadata %v with the ingress cache disabled", i, got)
+				}
+				if _, ok := r.GetTypedPerFilterConfig()[httpExtProcFilterName]; ok {
+					t.Errorf("route[%d] overrides %q with the ingress cache disabled", i, httpExtProcFilterName)
+				}
 			}
 		})
 	}

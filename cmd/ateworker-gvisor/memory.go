@@ -46,27 +46,46 @@ func (s *AteWorkerService) unbookedMemory(podLimit int64) int64 {
 	return unbooked
 }
 
+func (s *AteWorkerService) actorLeafMemory(leaf string) (int64, error) {
+	if s.readActorLeafMemory != nil {
+		return s.readActorLeafMemory(leaf)
+	}
+	return cgroup.ActorLeafMemory(leaf)
+}
+
 // checkpointCacheLimit returns the memory.high for the actor's checkpoint
-// cgroup, 0 for none, and what it borrowed for it.
+// cgroup, 0 for none, what it borrowed for it, and a func to call once the
+// checkpoint write finishes so its in-flight reservation is released.
 //
 // The checkpoint writes about as much as the sandbox holds through the page
 // cache, charged to the checkpoint cgroup. At the worker pod's memory limit
 // that can OOM-kill the whole pod, so the cache may only grow into what the
-// actor booked and the sandbox left untouched, plus what it can borrow. When
-// the pod can lend all of it there is no limit: memory.high also shrinks the
-// cgroup's dirty page limit, which throttles the write to the disk.
-func (s *AteWorkerService) checkpointCacheLimit(hosted *hostedActor, actorUID string) (high, borrowed int64) {
-	used, err := cgroup.ActorLeafMemory(ocispec.GVisorCgroupLeaf(actorUID, ocispec.SandboxID))
+// actor booked and the sandbox left untouched, plus what it can borrow, capped
+// by actual free pod memory so bursting peers under overcommit cannot push
+// memory.high past the pod limit. When the pod can lend all of it there is no
+// limit: memory.high also shrinks the cgroup's dirty page limit, which
+// throttles the write to the disk.
+func (s *AteWorkerService) checkpointCacheLimit(hosted *hostedActor, actorUID string) (high, borrowed int64, done func()) {
+	used, err := s.actorLeafMemory(ocispec.GVisorCgroupLeaf(actorUID, ocispec.SandboxID))
 	if err != nil {
-		return checkpointWriteHeadroom, 0
-	}
-	borrowed = s.borrow.Take(used)
-	if borrowed >= used {
-		return 0, borrowed
+		return checkpointWriteHeadroom, 0, func() {}
 	}
 	var booked int64
 	if hosted != nil {
 		booked = hosted.memoryBytes
 	}
-	return max(checkpointWriteHeadroom, booked-used) + borrowed, borrowed
+	high, borrowed, _, done = s.borrow.CacheBudget(used, booked, checkpointWriteHeadroom)
+	return high, borrowed, done
+}
+
+// checkpointFlush returns the flush func for a checkpoint's writeback, given
+// what checkpointCacheLimit returned. When the pod lent the whole write,
+// write-out waits until memory is tight. When it lent part or none, write-out
+// starts right away: the rest of the write isn't in the ledger, and terminate
+// has released the actor's booking.
+func (s *AteWorkerService) checkpointFlush(cacheHigh, borrowed int64) func() (bool, <-chan struct{}) {
+	if cacheHigh != 0 || borrowed <= 0 {
+		return nil
+	}
+	return s.borrow.Tight
 }
