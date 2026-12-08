@@ -33,8 +33,78 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  run-tests:
+  # FORK-ONLY(substrate-rl): decides how much e2e a run gets. Upstream tests its
+  # own code on each of its PRs; this fork needs e2e for its own delta and for
+  # upstream syncs, and has one self-hosted runner that runs one job at a time.
+  #
+  #   - PR that changes only docs, the site, or CI config: no e2e.
+  #   - Other PRs, merge queue, push to main: the default lane (envoy, preview off).
+  #   - Weekly schedule, sync/upstream-* PRs, release-* branches: every lane
+  #     (both dataplanes, preview off and on).
+  e2e-scope:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+      dataplanes: ${{ steps.scope.outputs.dataplanes }}
+      previews: ${{ steps.scope.outputs.previews }}
+    steps:
+    - name: Checkout
+      if: github.event_name == 'pull_request'
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      with:
+        # The PR merge commit and its parents: enough to list the PR's files.
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Decide the e2e scope
+      id: scope
+      env:
+        EVENT: ${{ github.event_name }}
+        HEAD_REF: ${{ github.head_ref }}
+        BASE_REF: ${{ github.base_ref }}
+        MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
+      run: |
+        run=true
+        full=false
+        case "${EVENT}" in
+          schedule) full=true ;;
+          merge_group)
+            if [[ "${MERGE_GROUP_BASE_REF}" == refs/heads/release-* ]]; then
+              full=true
+            fi ;;
+          pull_request)
+            if [[ "${HEAD_REF}" == sync/upstream-* || "${BASE_REF}" == release-* ]]; then
+              full=true
+            else
+              # HEAD is the merge commit; its first parent is the base branch.
+              # A change to this workflow counts as code, so it gets tested.
+              code="$(git diff --name-only HEAD^1 HEAD \
+                | grep -v -E '^(docs/|site/|\.agents/|\.github/|LICENSE$)|\.md$' || true)"
+              wf="$(git diff --name-only HEAD^1 HEAD \
+                | grep -x -F '.github/workflows/pr-workflow.yaml' || true)"
+              if [[ -z "${code}" && -z "${wf}" ]]; then
+                run=false
+              fi
+            fi ;;
+        esac
+        if [[ "${full}" == true ]]; then
+          dataplanes='["envoy", "agentgateway"]'
+          previews='["off", "on"]'
+        else
+          dataplanes='["envoy"]'
+          previews='["off"]'
+        fi
+        {
+          echo "run=${run}"
+          echo "dataplanes=${dataplanes}"
+          echo "previews=${previews}"
+        } | tee -a "${GITHUB_OUTPUT}"
+  run-tests:
+    # FORK-ONLY(substrate-rl): this repo is private, so ubuntu-latest is a
+    # 2 vCPU machine with 14 GB of free disk. On it this job runs out of disk,
+    # golangci-lint times out, and the job reaches its 45 minute limit. The
+    # self-hosted runner has 8 vCPU and 120 GB.
+    runs-on: [self-hosted, linux, x64, substrate-rl-ci]
     # A bound well clear of the observed runtime. Without one the platform
     # default applies, and a wedged step burns a free-tier slot for six hours.
     timeout-minutes: 45
@@ -150,7 +220,12 @@ jobs:
     name: >-
       ${{ (matrix.dataplane == 'envoy' && matrix.preview == 'off') && 'e2e-test'
         || format('e2e-test ({0}{1})', matrix.dataplane, matrix.preview == 'on' && ', preview' || '') }}
-    runs-on: ubuntu-latest
+    needs: e2e-scope
+    if: needs.e2e-scope.outputs.run == 'true'
+    # FORK-ONLY(substrate-rl): the kind cluster and the demo pools request
+    # about 3 vCPU. ubuntu-latest for a private repo has 2, and the scheduler
+    # rejects a worker pod with "Insufficient cpu". See run-tests above.
+    runs-on: [self-hosted, linux, x64, substrate-rl-ci]
     # Cluster bring-up, image builds and two sequential lanes; generous, but far
     # short of the six-hour platform default a hung lane would otherwise consume.
     timeout-minutes: 120
@@ -158,21 +233,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # AgentGateway runs pre-submit only for release-* branches. Everywhere
-        # else it runs post-merge (push to main) and on the weekly schedule.
-        dataplane: >-
-          ${{ fromJSON(
-            (
-              (github.event_name != 'pull_request' && github.event_name != 'merge_group')
-              || startsWith(github.base_ref, 'release-')
-              || startsWith(github.event.merge_group.base_ref, 'refs/heads/release-')
-            )
-            && '["envoy", "agentgateway"]'
-            || '["envoy"]'
-          ) }}
+        # FORK-ONLY(substrate-rl): the e2e-scope job picks the lanes. AgentGateway
+        # and the preview lane run on the weekly schedule, on sync/upstream-* PRs
+        # and for release-* branches; other runs get envoy with preview off.
+        dataplane: ${{ fromJSON(needs.e2e-scope.outputs.dataplanes) }}
         # "off" is the default install, and proves the suites pass without
         # preview features; "on" enables every one of them.
-        preview: ['off', 'on']
+        preview: ${{ fromJSON(needs.e2e-scope.outputs.previews) }}
     env:
       E2E_ATENET_DATAPLANE: ${{ matrix.dataplane }}
       # Apply the e2e test component (short atelet snapshot delays) during the
@@ -338,6 +405,22 @@ jobs:
       if: failure()
       run: |
         kubectl --context kind-kind get workerpool,pods -A -o wide || true
+        # FORK-ONLY(substrate-rl): why a pod is not scheduled. The pod logs
+        # below are empty for a Pending pod, so show the runner size, the node's
+        # capacity and allocations, each Pending pod, and the warning events.
+        echo "=== runner: cpu, memory, disk ==="
+        nproc; free -m; df -h /
+        echo "=== nodes ==="
+        kubectl --context kind-kind describe nodes || true
+        kubectl --context kind-kind get pods -A --field-selector=status.phase=Pending \
+          -o 'custom-columns=:.metadata.namespace,:.metadata.name' --no-headers 2>/dev/null \
+          | while read -r ns name; do
+              echo "=== describe: $ns/$name ==="
+              kubectl --context kind-kind describe pod -n "$ns" "$name" || true
+            done
+        echo "=== warning events ==="
+        kubectl --context kind-kind get events -A --field-selector=type=Warning \
+          --sort-by=.lastTimestamp || true
         dump() {
           echo "=== logs: $1/$2 ==="
           kubectl --context kind-kind logs -n "$1" "$2" --all-containers --tail=300 2>/dev/null || true
