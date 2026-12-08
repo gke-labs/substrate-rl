@@ -1,3 +1,7 @@
+---
+docsite: false
+---
+
 # Fork Divergence Ledger
 
 This ledger tracks intentional differences between `gke-labs/substrate-rl` (`main`) and [`agent-substrate/substrate`](https://github.com/agent-substrate/substrate) (`upstream-main`).

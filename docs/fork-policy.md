@@ -1,3 +1,7 @@
+---
+docsite: false
+---
+
 # Fork Operating Policy
 
 `gke-labs/substrate-rl` is a **soft fork** of [`agent-substrate/substrate`](https://github.com/agent-substrate/substrate) focused on Reinforcement Learning (RL) workloads, performance optimizations, and experimentation.
@@ -35,6 +39,8 @@ Every PR in `substrate-rl` **must** declare one of four classifications in its P
 2. **`upstream-candidate`** — A change developed in `substrate-rl` (e.g., an RL-motivated scheduling, snapshotting, or runtime optimization) that is generally useful and planned for upstreaming once validated.
 3. **`fork-only`** — RL-specific features, experiments, benchmarks, or temporary workarounds that are not intended for `agent-substrate/substrate` right now.
 4. **`upstream-sync`** — A periodic merge of `upstream-main` into `main`, or cleanup removing fork patches that have been absorbed upstream.
+
+Dependabot PRs are exempt: the Fork Policy Check skips them, because Dependabot writes the PR description and the PR only bumps dependencies.
 
 ---
 
