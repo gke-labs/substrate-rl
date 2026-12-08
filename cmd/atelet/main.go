@@ -1789,15 +1789,11 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	localDir := ateletpath.LocalSnapshotDir(actorUID, req.GetSnapshot().GetSnapshotUuid())
 	directLocal := false
 
-	var registration *registeredActor
-	// Undo the Register and return the image provider leases if the restore
-	// fails. Every return below joins the errgroup before this defer can read
-	// registration or the bundles, so the handoff is synchronized.
+	// Return the image provider leases if the restore fails. Every return
+	// below joins the errgroup before this defer runs, so the bundle prep is
+	// done by then.
 	defer func() {
 		if err != nil {
-			if registration != nil {
-				s.systemInfoVolumes.DeregisterOwned(registration)
-			}
 			s.releaseProviderLeases(ctx, actorUID)
 		}
 	}()
@@ -1824,10 +1820,6 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 			prepFailedPhase = ateattr.SnapshotPhaseSandboxAssets
 			return err
 		}
-		if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
-			prepFailedPhase = ateattr.SnapshotPhaseOCIUnpack
-			return err
-		}
 		t := time.Now()
 		containerSpecs, err = s.prepareOCIBundles(gctx, actorUID, actorRef, req.GetSpec())
 		dBundles = time.Since(t)
@@ -1837,8 +1829,9 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 		}
 		return nil
 	})
-	// stopPrep cancels the prep leg after a manifest failure and waits for it,
-	// so its phases are reported as cut short.
+	// stopPrep cancels the prep leg after a manifest failure and waits for the
+	// leg to return, so its phases are reported as cut short. The asset
+	// fetches and image pulls it started run on detached.
 	stopPrep := func() {
 		cancelPrep()
 		if gErr := g.Wait(); gErr != nil {
@@ -1915,6 +1908,18 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 		if isCollateral(err, prepErr) {
 			dAssets, dBundles = assetsAfterCollateral(prepFailedPhase, dAssets), 0
 		}
+		return nil, err
+	}
+
+	// Register after the parallel legs join so a manifest or download failure
+	// does not rewrite the projection that ResetActorDirsKeepingVolumes removed.
+	var registration *registeredActor
+	defer func() {
+		if err != nil && registration != nil {
+			s.systemInfoVolumes.DeregisterOwned(registration)
+		}
+	}()
+	if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
 		return nil, err
 	}
 
