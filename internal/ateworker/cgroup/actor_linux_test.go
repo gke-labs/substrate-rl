@@ -128,7 +128,7 @@ func TestOpenActorLeafReplacesALeftover(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// A leaf per subtest, so one left busy cannot skip the next.
 			name := "cgroup-leftover-" + tc.name
-			leaf, err := openActorLeaf(root, name, 0, 0)
+			leaf, err := openActorLeaf(root, name, 0, 0, 0)
 			if err != nil {
 				t.Skipf("cannot create a cgroup here: %v", err)
 			}
@@ -139,7 +139,7 @@ func TestOpenActorLeafReplacesALeftover(t *testing.T) {
 				_ = removeActorLeaf(root, name)
 			})
 
-			leaf, err = openActorLeaf(root, name, 0, 0)
+			leaf, err = openActorLeaf(root, name, 0, 0, 0)
 			if tc.wantErr {
 				if err == nil {
 					_ = leaf.Close()
