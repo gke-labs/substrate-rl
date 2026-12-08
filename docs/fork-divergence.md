@@ -26,6 +26,7 @@ This ledger tracks intentional differences between `gke-labs/substrate-rl` (`mai
 | ImageProviderPlugin & Riptide image streaming | `repos/image-provider-plugin/`, `repos/image-provider-plugin-riptide/`, `cmd/atelet/`, `internal/imagecache/`, `internal/preview/`, `manifests/`, `go.mod` | `upstream-candidate` | — | `#4024`–`#4031` | `@diamondburned` | Plug-in gRPC image provider (`ImageProviderPlugin` gate) and Riptide DaemonSet for fast RL image prep. |
 | Soft-fork GHCR release image publishing | `.github/workflows/release.yaml`, `cmd/ate-setup/internal/images/release.go`, `hack/release/draft-release.sh` | `fork-only` | — | N/A | `@diamondburned` | Publishes fork release images to `ghcr.io` and frees runner disk space before builds. |
 | `proto-breaking.sh` tagless fork fallback | `hack/verify/proto-breaking.sh` | `fork-only` | — | N/A | `@gke-labs` | Falls back to merge-base comparison when the fork has no mirrored `v[1-9]*` release tags. |
+| `ActorTemplate` resource requests & worker overcommit | `api/ateapi/v1/`, `internal/proto/`, `cmd/ateapi/`, `cmd/atelet/`, `cmd/ateworker-{gvisor,microvm}/`, `internal/{ateworker,resources,sizing}/`, `docs/reference/` | `upstream-pr-open` | — | `#4177` | `@vicentefb` | Optional `resources.requests` on `ActorTemplate` for scheduling/overcommit, cgroup CPU weight/shares, and `memborrow` in-flight write budgets. |
 
 ---
 
