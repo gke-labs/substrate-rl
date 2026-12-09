@@ -86,6 +86,18 @@ func TestValidateCreateActorEgressPolicyRequest(t *testing.T) {
 		name: "valid",
 		req:  validReq(),
 	}, {
+		name: "HTTPS client certificate",
+		req: func() *ateapi.CreateActorEgressPolicyRequest {
+			r := validReq()
+			r.EgressPolicy.Rules = []*ateapi.EgressRule{{Https: &ateapi.HttpsRule{
+				Hostnames: []string{"api.example.com"},
+				TlsEffects: &ateapi.HttpsUpstreamTlsEffects{
+					ClientCertificate: &ateapi.ClientCertificateSource{ActorCertificate: &ateapi.ActorClientCertificateSource{KeyType: ateapi.ActorCertificateKeyType_ACTOR_CERTIFICATE_KEY_TYPE_ECDSA_P384}},
+				},
+			}}}
+			return r
+		}(),
+	}, {
 		name: "missing actor",
 		req: func() *ateapi.CreateActorEgressPolicyRequest {
 			r := validReq()
@@ -197,10 +209,49 @@ func TestValidateCreateActorEgressPolicyRequest(t *testing.T) {
 			field.Invalid(field.NewPath("egress_policy", "metadata", "atespace"), "other", "must match actor.atespace"),
 		},
 	}}
-	gates := preview.NewForTest(t)
+	gates := preview.NewForTest(t, string(preview.GateEgressClientCertificates))
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assertValidateErr(t, ValidateCreateActorEgressPolicyRequest(context.Background(), gates, tc.req), tc.want)
+		})
+	}
+}
+
+func TestValidateClientCertificateSource(t *testing.T) {
+	req := func(source *ateapi.ClientCertificateSource) *ateapi.CreateActorEgressPolicyRequest {
+		return &ateapi.CreateActorEgressPolicyRequest{
+			Actor: &ateapi.ObjectRef{Atespace: testAtespace, Name: "actor"},
+			EgressPolicy: &ateapi.EgressPolicy{
+				Metadata: &ateapi.ResourceMetadata{Atespace: testAtespace, Name: resources.SingletonName},
+				Rules: []*ateapi.EgressRule{{Https: &ateapi.HttpsRule{
+					Hostnames:  []string{"api.example.com"},
+					TlsEffects: &ateapi.HttpsUpstreamTlsEffects{ClientCertificate: source}}}},
+			},
+		}
+	}
+	for _, tt := range []struct {
+		name    string
+		source  *ateapi.ClientCertificateSource
+		wantErr bool
+	}{
+		{name: "actor certificate", source: &ateapi.ClientCertificateSource{ActorCertificate: &ateapi.ActorClientCertificateSource{KeyType: ateapi.ActorCertificateKeyType_ACTOR_CERTIFICATE_KEY_TYPE_ECDSA_P384}}},
+		{name: "missing actor certificate key type", source: &ateapi.ClientCertificateSource{ActorCertificate: &ateapi.ActorClientCertificateSource{}}, wantErr: true},
+		{name: "unknown actor certificate key type", source: &ateapi.ClientCertificateSource{ActorCertificate: &ateapi.ActorClientCertificateSource{KeyType: 2}}, wantErr: true},
+		{name: "provider certificate", source: &ateapi.ClientCertificateSource{CredentialProviderBundle: &ateapi.ClientCertificateProviderBundle{CredentialUri: "ate-secret://k8s.io/default/ns/cert/client.pem"}}},
+		{name: "missing client certificate", wantErr: true},
+		{name: "missing source", source: &ateapi.ClientCertificateSource{}, wantErr: true},
+		{name: "both sources", source: &ateapi.ClientCertificateSource{
+			ActorCertificate:         &ateapi.ActorClientCertificateSource{KeyType: ateapi.ActorCertificateKeyType_ACTOR_CERTIFICATE_KEY_TYPE_ECDSA_P384},
+			CredentialProviderBundle: &ateapi.ClientCertificateProviderBundle{CredentialUri: "ate-secret://k8s.io/default/ns/cert/client.pem"},
+		}, wantErr: true},
+		{name: "empty credential URI", source: &ateapi.ClientCertificateSource{CredentialProviderBundle: &ateapi.ClientCertificateProviderBundle{}}, wantErr: true},
+		{name: "invalid provider URI", source: &ateapi.ClientCertificateSource{CredentialProviderBundle: &ateapi.ClientCertificateProviderBundle{CredentialUri: "https://example.com/client.pem"}}, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			errs := ValidateCreateActorEgressPolicyRequest(context.Background(), preview.NewForTest(t, string(preview.GateEgressClientCertificates)), req(tt.source))
+			if got := len(errs) != 0; got != tt.wantErr {
+				t.Fatalf("validation errors = %v, want error = %v", errs, tt.wantErr)
+			}
 		})
 	}
 }
@@ -347,6 +398,17 @@ func TestValidateUpdateActorEgressPolicyRequest(t *testing.T) {
 		}(),
 		want: field.ErrorList{
 			field.Required(field.NewPath("egress_policy", "rules").Index(0).Child("http", "hostnames"), ""),
+		},
+	}, {
+		// An update has to fix an ill-formed URI, even one the policy already stores.
+		name: "ill-formed credential URI",
+		req: func() *ateapi.UpdateActorEgressPolicyRequest {
+			r := validReq()
+			r.EgressPolicy.Rules[0].Http.Effects.ReplaceHeaders[0].CredentialUri = "ATE-SECRET://kubernetes.io/provider/ns/name"
+			return r
+		}(),
+		want: field.ErrorList{
+			field.Invalid(field.NewPath("egress_policy", "rules").Index(0).Child("http", "effects", "replace_headers").Index(0).Child("credential_uri"), nil, ""),
 		},
 	}}
 	gates := preview.NewForTest(t)
@@ -898,6 +960,23 @@ func TestValidateEgressPolicyRules(t *testing.T) {
 			field.Invalid(staticHeader.Child("credential_uri"), "https://example.com/secret", "must be ate-secret://<provider-class>/<provider-name>/<provider-specific-tail>"),
 		},
 	}, {
+		name: "credential URI with an uppercase scheme",
+		mutate: func(p *ateapi.EgressPolicy) {
+			p.Rules[0].Http.Effects.ReplaceHeaders[0].CredentialUri = "ATE-SECRET://kubernetes.io/provider/ns/name"
+		},
+		want: field.ErrorList{
+			field.Invalid(staticHeader.Child("credential_uri"), nil, ""),
+		},
+	}, {
+		name: "credential URI too long",
+		mutate: func(p *ateapi.EgressPolicy) {
+			const prefix = "ate-secret://kubernetes.io/provider/"
+			p.Rules[0].Http.Effects.ReplaceHeaders[0].CredentialUri = prefix + strings.Repeat("x", 1025-len(prefix))
+		},
+		want: field.ErrorList{
+			field.TooLong(staticHeader.Child("credential_uri"), nil, 1024).WithOrigin("maxLength"),
+		},
+	}, {
 		name: "actor JWT on an http rule",
 		mutate: func(p *ateapi.EgressPolicy) {
 			p.Rules[0].Http.Effects.ReplaceHeaders[0] = actorJWTHeader("https://api.example.com")
@@ -1296,12 +1375,19 @@ func TestCredentialURIValidation(t *testing.T) {
 	}
 	for _, uri := range []string{
 		"https://kubernetes.io/provider/ns/name",
+		"ATE-SECRET://kubernetes.io/provider/secret",
+		"Ate-Secret://kubernetes.io/provider/secret",
 		"ate-secret://kubernetes.io/provider",
 		"ate-secret://kubernetes.io//provider/secret",
 		"ate-secret://kubernetes.io/provider/secret/",
 		"ate-secret://kubernetes.io:443/provider/secret",
 		"ate-secret://kubernetes.io/provider/sec%2Fret", // percent-encoded separator
 		"ate-secret://kubernetes.io/provider/sec%2Dret", // percent-encoding of any kind
+		"ate-secret://kubernetes.io/provider/secret?",   // empty query
+		"ate-secret://kubernetes.io/provider/secret#",   // empty fragment
+		"ate-secret://kubernetes.io/provider/../secret", // dot segments
+		"ate-secret://kubernetes.io/./provider/secret",
+		"ate-secret://kubernetes.io/provider/..",
 	} {
 		if validCredentialURI(uri) {
 			t.Errorf("validCredentialURI(%q) = true", uri)
