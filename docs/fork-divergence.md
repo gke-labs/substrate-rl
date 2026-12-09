@@ -35,4 +35,4 @@ Move entries here once they have merged into `agent-substrate/substrate` and bee
 
 | Area / Feature | Fork PR | Upstream PR | Synced Date |
 | :--- | :--- | :--- | :--- |
-| Backports from upstream `main` onto `release-1.0` (`ateapi` scheduling/authz/reconciler, `atenet` warm route cache, `imagecache` statx, `objectstore-plugin` GCS HTTP/2 & local token minting, golden snapshot rebuild) | — | `#2963`, `#3150`, `#3588`, `#3777`, `#3837`, `#4234` (absorbed/superseded via upstream sync to `0aba2e29a`) | 2026-12-08 |
+| Backports from upstream `main` onto `release-1.0` (`ateapi` scheduling/authz/reconciler, `atenet` warm route cache, `imagecache` statx, `objectstore-plugin` GCS HTTP/2 & local token minting, golden snapshot rebuild) | — | `#2963`, `#3150`, `#3588`, `#3777`, `#3837`, `#4234` (absorbed/superseded via upstream sync to `fcb153d98`) | 2026-12-08 |

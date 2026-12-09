@@ -305,7 +305,16 @@ func validScopeToken(scope string) bool {
 	return true
 }
 
+func ValidateCustom_ClientCertificateProviderBundle_CredentialUri(ctx context.Context, op operation.Operation, p *field.Path, uri, oldURI *string) field.ErrorList {
+	return ValidateCustom_CredentialHeader_CredentialUri(ctx, op, p, uri, oldURI)
+}
+
 func validCredentialURI(raw string) bool {
+	// url.Parse lowercases the scheme and treats a bare ? or # as empty, so we
+	// check the raw string.
+	if !strings.HasPrefix(raw, "ate-secret://") || strings.ContainsAny(raw, "?#") {
+		return false
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "ate-secret" || u.Host == "" || u.Host != u.Hostname() || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(validation.IsDNS1123Subdomain(u.Host)) != 0 {
 		return false
@@ -323,7 +332,8 @@ func validCredentialURI(raw string) bool {
 		return false
 	}
 	for _, part := range parts {
-		if part == "" {
+		// We don't want a URI normalizer to resolve a dot segment to a different path.
+		if part == "" || part == "." || part == ".." {
 			return false
 		}
 	}

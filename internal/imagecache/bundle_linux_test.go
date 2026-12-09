@@ -512,329 +512,299 @@ func testSetupBundleRootfsRepairsWhiteoutParentUnderSetgidDir(t *testing.T) {
 	}
 }
 
-func TestMountPointsUnderStatx_NonExistentAndMultiBundle(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "does-not-exist")
-	points, err := mountPointsUnderStatx(missing)
-	if err != nil {
-		t.Fatalf("mountPointsUnderStatx(missing) error = %v", err)
-	}
-	if len(points) != 0 {
-		t.Fatalf("mountPointsUnderStatx(missing) = %v, want empty", points)
-	}
+// fakeMounts fakes mounts on a real directory tree, keyed by absolute path.
+type fakeMounts struct {
+	// mounted counts the mounts stacked at each path.
+	mounted map[string]int
+	// statErr is returned by statx for each path until its last mount is
+	// detached.
+	statErr map[string]error
+}
 
-	// Build a multi-container bundles directory matching actorDirs.GetOciBundleDir(),
-	// including containers and image volumes named after bundle subdirectories
-	// ("upper", "work", "rootfs", "volumes") so name-based pruning only
-	// triggers inside a bundle directory.
-	bundlesDir := filepath.Join(t.TempDir(), "bundles")
-	containerNames := []string{"pause", "main", "upper", "work", "rootfs", "volumes"}
-	for _, cname := range containerNames {
-		for _, sub := range []string{
-			filepath.Join(bundlesDir, cname, "rootfs", "etc"),
-			filepath.Join(bundlesDir, cname, "upper", "var", "log"),
-			filepath.Join(bundlesDir, cname, "work", "work"),
-			filepath.Join(bundlesDir, cname, "volumes", "agent", "bin"),
-			filepath.Join(bundlesDir, cname, "volumes", "upper", "bin"),
-			filepath.Join(bundlesDir, cname, "volumes", "work", "lib"),
-		} {
-			if err := os.MkdirAll(sub, 0o755); err != nil {
-				t.Fatalf("MkdirAll(%q): %v", sub, err)
+// sys returns a mountSys that runs the real statx and then applies f.
+func (f *fakeMounts) sys(t *testing.T) mountSys {
+	return mountSys{
+		statx: func(dirfd int, path string) (unix.Statx_t, error) {
+			if dirfd != unix.AT_FDCWD {
+				dir, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", dirfd))
+				if err != nil {
+					t.Fatal(err)
+				}
+				path = filepath.Join(dir, path)
 			}
-		}
-		for _, file := range []string{
-			filepath.Join(bundlesDir, cname, "config.json"),
-			filepath.Join(bundlesDir, cname, "rootfs-overlay.json"),
-			filepath.Join(bundlesDir, cname, "rootfs", "etc", "hosts"),
-			filepath.Join(bundlesDir, cname, "upper", "var", "log", "app.log"),
-			filepath.Join(bundlesDir, cname, "work", "work", "inprogress"),
-			filepath.Join(bundlesDir, cname, "volumes", "agent", "bin", "agent"),
-			filepath.Join(bundlesDir, cname, "volumes", "upper", "bin", "upper-bin"),
-			filepath.Join(bundlesDir, cname, "volumes", "work", "lib", "work-lib"),
-		} {
-			if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
-				t.Fatalf("WriteFile(%q): %v", file, err)
+			if err := f.statErr[path]; err != nil {
+				return unix.Statx_t{}, err
 			}
-		}
+			sx, err := statxAt(unix.AT_FDCWD, path)
+			if f.mounted[path] > 0 {
+				sx.Attributes |= unix.STATX_ATTR_MOUNT_ROOT
+			}
+			return sx, err
+		},
+		unmount: func(target string, flags int) error {
+			if flags != unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW {
+				t.Errorf("unmount(%q) flags = %#x, want MNT_DETACH|UMOUNT_NOFOLLOW", target, flags)
+			}
+			if f.mounted[target] == 0 {
+				return unix.EINVAL
+			}
+			if f.mounted[target]--; f.mounted[target] == 0 {
+				delete(f.statErr, target)
+			}
+			return nil
+		},
 	}
-	if err := os.Symlink("rootfs", filepath.Join(bundlesDir, "main", "rootfs-link")); err != nil {
-		t.Fatalf("Symlink: %v", err)
-	}
+}
 
-	// When running unprivileged, chmod 0000 on each bundle's upper/, work/,
-	// unmounted rootfs/, and unmounted volume dirs so any attempt by
-	// mountPointsUnderStatx to open and walk inside them fails with EACCES.
-	if os.Geteuid() != 0 {
-		var noReadDirs []string
-		for _, cname := range containerNames {
-			noReadDirs = append(noReadDirs,
-				filepath.Join(bundlesDir, cname, "upper"),
-				filepath.Join(bundlesDir, cname, "work"),
-				filepath.Join(bundlesDir, cname, "rootfs"),
-				filepath.Join(bundlesDir, cname, "volumes", "agent"),
-				filepath.Join(bundlesDir, cname, "volumes", "upper"),
-				filepath.Join(bundlesDir, cname, "volumes", "work"),
-			)
-		}
-		for _, d := range noReadDirs {
-			if err := os.Chmod(d, 0o000); err != nil {
-				t.Fatalf("Chmod(%q, 0000): %v", d, err)
+func TestUnmount_DirArgument(t *testing.T) {
+	for _, unmount := range []func(string) error{UnmountAllUnder, UnmountBundlesUnder} {
+		for _, dir := range []string{"", ".", "bundles"} {
+			if err := unmount(dir); err == nil {
+				t.Errorf("unmount(%q) = nil, want error for a relative dir", dir)
 			}
 		}
-		t.Cleanup(func() {
-			for _, d := range noReadDirs {
-				_ = os.Chmod(d, 0o755)
+		if err := unmount(filepath.Join(t.TempDir(), "missing")); err != nil {
+			t.Errorf("unmount(missing dir) = %v, want nil", err)
+		}
+	}
+}
+
+func TestUnmount_FakeMounts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		find    func(string, mountSys) ([]mountPoint, error)
+		mounted map[string]int   // relative path -> stacked mounts
+		statErr map[string]error // relative path -> statx error
+		// left are the mounts that must remain; all others must be detached.
+		left    map[string]int
+		wantErr []error
+		wantMsg string
+	}{{
+		name:    "bad entry, walk",
+		find:    mountPointsUnder,
+		mounted: map[string]int{"a/rootfs": 1, "b/rootfs": 1},
+		statErr: map[string]error{"a/volumes/bad": unix.EACCES},
+		wantErr: []error{unix.EACCES},
+	}, {
+		name:    "bad entry, bundles",
+		find:    bundleMountPoints,
+		mounted: map[string]int{"a/rootfs": 1, "b/rootfs": 1},
+		statErr: map[string]error{"a/volumes/bad": unix.EACCES},
+		wantErr: []error{unix.EACCES},
+	}, {
+		// The dead mount is detached. other/rootfs is not a mount, so its
+		// statx error is returned.
+		name:    "dead mount, walk",
+		find:    mountPointsUnder,
+		mounted: map[string]int{"main/volumes/fuse": 1},
+		statErr: map[string]error{"main/volumes/fuse": unix.ENOTCONN, "other/rootfs": unix.EIO},
+		wantErr: []error{unix.EIO},
+	}, {
+		name:    "dead mount, bundles",
+		find:    bundleMountPoints,
+		mounted: map[string]int{"main/volumes/fuse": 1},
+		statErr: map[string]error{"main/volumes/fuse": unix.ENOTCONN, "other/rootfs": unix.EIO},
+		wantErr: []error{unix.EIO},
+	}, {
+		name:    "gives up after max passes",
+		find:    bundleMountPoints,
+		mounted: map[string]int{"main/rootfs": maxUnmountPasses + 1},
+		left:    map[string]int{"main/rootfs": 1},
+		wantMsg: "mounts remain",
+	}, {
+		// Only rootfs and volumes/* of each container are checked, also for
+		// containers named like bundle subdirs. link is a symlink to main.
+		name: "bundles checks only bundle mounts",
+		find: bundleMountPoints,
+		mounted: map[string]int{
+			"main/rootfs": 1, "main/volumes/agent": 1, "upper/rootfs": 1, "volumes/volumes/data": 1,
+			"main/upper": 1, "main/other": 1, "plain/rootfs/inner": 1, "link/rootfs": 1,
+		},
+		left: map[string]int{"main/upper": 1, "main/other": 1, "plain/rootfs/inner": 1, "link/rootfs": 1},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(root, "main"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("main", filepath.Join(root, "link")); err != nil {
+				t.Fatal(err)
+			}
+			f := &fakeMounts{mounted: map[string]int{}, statErr: map[string]error{}}
+			for rel, n := range tc.mounted {
+				f.mounted[filepath.Join(root, rel)] = n
+			}
+			for rel, e := range tc.statErr {
+				f.statErr[filepath.Join(root, rel)] = e
+			}
+			for _, m := range []map[string]int{tc.mounted, tc.left} {
+				for rel := range m {
+					if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for rel := range tc.statErr {
+				if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err = unmountAllUnder(root, f.sys(t), tc.find)
+			for _, want := range tc.wantErr {
+				if !errors.Is(err, want) {
+					t.Errorf("unmountAllUnder = %v, want %v", err, want)
+				}
+			}
+			if tc.wantMsg != "" && (err == nil || !strings.Contains(err.Error(), tc.wantMsg)) {
+				t.Errorf("unmountAllUnder = %v, want %q", err, tc.wantMsg)
+			}
+			if tc.wantErr == nil && tc.wantMsg == "" && err != nil {
+				t.Errorf("unmountAllUnder = %v, want nil", err)
+			}
+			for rel, e := range tc.statErr {
+				if tc.mounted[rel] > 0 && tc.left[rel] == 0 && errors.Is(err, e) {
+					t.Errorf("unmountAllUnder = %v, want no error for detached %s", err, rel)
+				}
+			}
+			for rel := range tc.mounted {
+				if got := f.mounted[filepath.Join(root, rel)]; got != tc.left[rel] {
+					t.Errorf("%s: %d mounts left, want %d", rel, got, tc.left[rel])
+				}
 			}
 		})
-	}
-
-	points, err = mountPointsUnderStatx(bundlesDir)
-	if err != nil {
-		t.Fatalf("mountPointsUnderStatx(unmounted multi-bundle) error = %v", err)
-	}
-	if len(points) != 0 {
-		t.Fatalf("mountPointsUnderStatx(unmounted multi-bundle) = %v, want empty", points)
-	}
-
-	// Passing a regular file directly to mountPointsUnderStatx must not fail
-	// with ENOTDIR.
-	points, err = mountPointsUnderStatx(filepath.Join(bundlesDir, "main", "config.json"))
-	if err != nil {
-		t.Fatalf("mountPointsUnderStatx(regular file) error = %v", err)
-	}
-	if len(points) != 0 {
-		t.Fatalf("mountPointsUnderStatx(regular file) = %v, want empty", points)
-	}
-
-	if err := UnmountAllUnder(bundlesDir); err != nil {
-		t.Fatalf("UnmountAllUnder: %v", err)
-	}
-
-	if os.Geteuid() != 0 {
-		// Verify that containers named "upper", "work", "rootfs", and
-		// "volumes" under bundlesDir are walked rather than skipped:
-		// making a container's volumes/ directory unreadable causes
-		// mountPointsUnderStatx to fail with EACCES when descending into
-		// that container.
-		for _, cname := range []string{"upper", "work", "rootfs", "volumes"} {
-			volDir := filepath.Join(bundlesDir, cname, "volumes")
-			if err := os.Chmod(volDir, 0o000); err != nil {
-				t.Fatalf("Chmod(%q, 0000): %v", volDir, err)
-			}
-			_, walkErr := mountPointsUnderStatx(bundlesDir)
-			if err := os.Chmod(volDir, 0o755); err != nil {
-				t.Fatalf("Chmod(%q, 0755): %v", volDir, err)
-			}
-			if walkErr == nil {
-				t.Fatalf("mountPointsUnderStatx skipped container %q under bundlesDir", cname)
-			}
-		}
-
-		// Verify that image volumes named "upper" and "work" under
-		// <bundle>/volumes/ are checked with statxAt rather than skipped:
-		// a volumes/ directory with read-only mode 0400 allows Readdirnames
-		// to list ["upper", "work"] but causes statxAt on those entries to
-		// fail with EACCES.
-		onlyUpperWorkVols := filepath.Join(t.TempDir(), "bundles", "app", "volumes")
-		for _, vname := range []string{"upper", "work"} {
-			if err := os.MkdirAll(filepath.Join(onlyUpperWorkVols, vname), 0o755); err != nil {
-				t.Fatalf("MkdirAll: %v", err)
-			}
-		}
-		appBundle := filepath.Dir(onlyUpperWorkVols)
-		if err := os.WriteFile(filepath.Join(appBundle, "config.json"), []byte("{}"), 0o644); err != nil {
-			t.Fatalf("WriteFile(config.json): %v", err)
-		}
-		if err := os.Chmod(onlyUpperWorkVols, 0o400); err != nil {
-			t.Fatalf("Chmod(volumes, 0400): %v", err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(onlyUpperWorkVols, 0o755) })
-		if _, err := mountPointsUnderStatx(filepath.Dir(appBundle)); err == nil {
-			t.Fatalf("mountPointsUnderStatx skipped volume entries named upper/work under volumes/")
-		}
 	}
 }
 
 func TestSetupBundleRootfs_MultiBundleUnmount(t *testing.T) {
 	roottest.Require(t, "mount/unmount")
 
-	pauseLayer := t.TempDir()
-	writeLayer(t, pauseLayer, map[string]string{"pause.txt": "pause"}, nil)
-	mainLayer := t.TempDir()
-	writeLayer(t, mainLayer, map[string]string{"main.txt": "main"}, nil)
+	rootLayer := t.TempDir()
+	writeLayer(t, rootLayer, map[string]string{"root.txt": "root"}, nil)
 	volLayer1 := t.TempDir()
 	writeLayer(t, volLayer1, map[string]string{"vol1.txt": "vol1"}, nil)
 	volLayer2 := t.TempDir()
 	writeLayer(t, volLayer2, map[string]string{"vol.txt": "vol"}, nil)
 
+	// Containers and volumes named after bundle subdirs must still be found.
 	bundlesDir := filepath.Join(t.TempDir(), "bundles")
-	pauseBundle := filepath.Join(bundlesDir, "pause")
-	mainBundle := filepath.Join(bundlesDir, "main")
-	upperBundle := filepath.Join(bundlesDir, "upper")
-	workBundle := filepath.Join(bundlesDir, "work")
-	rootfsBundle := filepath.Join(bundlesDir, "rootfs")
-	volumesBundle := filepath.Join(bundlesDir, "volumes")
-	for _, b := range []string{pauseBundle, mainBundle, upperBundle, workBundle, rootfsBundle, volumesBundle} {
+	t.Cleanup(func() { _ = UnmountBundlesUnder(bundlesDir) })
+	var want []string
+	for _, c := range []string{"main", "upper", "rootfs", "volumes"} {
+		b := filepath.Join(bundlesDir, c)
 		if err := os.MkdirAll(b, 0o755); err != nil {
-			t.Fatalf("MkdirAll(%q): %v", b, err)
+			t.Fatal(err)
 		}
-	}
-
-	for _, b := range []string{pauseBundle, upperBundle, workBundle, rootfsBundle, volumesBundle} {
-		if err := WriteSpec(b, &OverlaySpec{StoreLayers: []string{pauseLayer}}); err != nil {
+		spec := &OverlaySpec{StoreLayers: []string{rootLayer}}
+		want = append(want, filepath.Join(b, "rootfs"))
+		if c == "main" {
+			for _, v := range []string{"agent", "upper"} {
+				spec.ImageVolumes = append(spec.ImageVolumes, ImageVolumeOverlay{Name: v, StoreLayers: []string{volLayer1, volLayer2}})
+				want = append(want, ImageVolumeMountPath(b, v))
+			}
+		}
+		if err := WriteSpec(b, spec); err != nil {
 			t.Fatalf("WriteSpec(%q): %v", b, err)
 		}
-	}
-	if err := WriteSpec(mainBundle, &OverlaySpec{
-		StoreLayers: []string{mainLayer},
-		ImageVolumes: []ImageVolumeOverlay{
-			{Name: "agent", StoreLayers: []string{volLayer1, volLayer2}},
-			{Name: "upper", StoreLayers: []string{volLayer1, volLayer2}},
-			{Name: "work", StoreLayers: []string{volLayer1, volLayer2}},
-		},
-	}); err != nil {
-		t.Fatalf("WriteSpec(main): %v", err)
-	}
-
-	t.Cleanup(func() { _ = UnmountAllUnder(bundlesDir) })
-	for _, b := range []string{pauseBundle, mainBundle, upperBundle, workBundle, rootfsBundle, volumesBundle} {
 		if err := SetupBundleRootfs(b); err != nil {
 			t.Fatalf("SetupBundleRootfs(%q): %v", b, err)
 		}
 	}
-
-	pts, err := mountPointsUnderStatx(bundlesDir)
-	if err != nil {
-		t.Fatalf("mountPointsUnderStatx(bundlesDir): %v", err)
-	}
-	slices.Sort(pts)
-	want := []string{
-		filepath.Join(mainBundle, "rootfs"),
-		filepath.Join(mainBundle, "volumes", "agent"),
-		filepath.Join(mainBundle, "volumes", "upper"),
-		filepath.Join(mainBundle, "volumes", "work"),
-		filepath.Join(pauseBundle, "rootfs"),
-		filepath.Join(rootfsBundle, "rootfs"),
-		filepath.Join(upperBundle, "rootfs"),
-		filepath.Join(volumesBundle, "rootfs"),
-		filepath.Join(workBundle, "rootfs"),
-	}
 	slices.Sort(want)
-	if !slices.Equal(pts, want) {
-		t.Fatalf("mountPointsUnderStatx(bundlesDir) = %v, want %v", pts, want)
-	}
 
-	if err := UnmountAllUnder(bundlesDir); err != nil {
-		t.Fatalf("UnmountAllUnder(bundlesDir): %v", err)
-	}
-	for _, check := range []string{
-		filepath.Join(pauseBundle, "rootfs", "pause.txt"),
-		filepath.Join(upperBundle, "rootfs", "pause.txt"),
-		filepath.Join(workBundle, "rootfs", "pause.txt"),
-		filepath.Join(rootfsBundle, "rootfs", "pause.txt"),
-		filepath.Join(volumesBundle, "rootfs", "pause.txt"),
-		filepath.Join(mainBundle, "rootfs", "main.txt"),
-		filepath.Join(mainBundle, "volumes", "agent", "vol.txt"),
-		filepath.Join(mainBundle, "volumes", "upper", "vol.txt"),
-		filepath.Join(mainBundle, "volumes", "work", "vol.txt"),
-	} {
-		if _, err := os.Stat(check); err == nil {
-			t.Errorf("%q still visible after UnmountAllUnder(bundlesDir)", check)
-		}
-	}
-}
-
-func TestMountPointsUnderStatx_RegularFileBindMount(t *testing.T) {
-	roottest.Require(t, "mount/unmount")
-	stateDir := t.TempDir()
-	src := filepath.Join(t.TempDir(), "netns")
-	target := filepath.Join(stateDir, "null-netns")
-	for _, f := range []string{src, target} {
-		if err := os.WriteFile(f, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := unix.Mount(src, target, "", unix.MS_BIND, ""); err != nil {
-		t.Fatalf("bind mount: %v", err)
-	}
-	t.Cleanup(func() { _ = unix.Unmount(target, unix.MNT_DETACH) })
-
-	pts, err := mountPointsUnderStatx(target)
+	points, err := bundleMountPoints(bundlesDir, hostMountSys())
 	if err != nil {
-		t.Fatalf("mountPointsUnderStatx(target file): %v", err)
+		t.Fatalf("bundleMountPoints(bundlesDir): %v", err)
 	}
-	if len(pts) != 1 || pts[0] != target {
-		t.Fatalf("mountPointsUnderStatx(target file) = %v, want [%q]", pts, target)
+	if got := mountPaths(points); !slices.Equal(got, want) {
+		t.Fatalf("bundleMountPoints(bundlesDir) = %q, want %q", got, want)
+	}
+	if err := UnmountBundlesUnder(bundlesDir); err != nil {
+		t.Fatalf("UnmountBundlesUnder(bundlesDir): %v", err)
+	}
+	if points, err := mountPointsUnder(bundlesDir, hostMountSys()); err != nil || len(points) != 0 {
+		t.Errorf("after UnmountBundlesUnder: mounts %q, err %v; want none", mountPaths(points), err)
 	}
 }
 
-func BenchmarkUnmountAllUnder(b *testing.B) {
-	bundlesDir := filepath.Join(b.TempDir(), "bundles")
-	for _, sub := range []string{
-		filepath.Join(bundlesDir, "pause", "rootfs", "bin"),
-		filepath.Join(bundlesDir, "pause", "upper", "tmp"),
-		filepath.Join(bundlesDir, "pause", "work", "work"),
-		filepath.Join(bundlesDir, "main", "rootfs", "etc"),
-		filepath.Join(bundlesDir, "main", "upper", "var", "log"),
-		filepath.Join(bundlesDir, "main", "work", "work"),
-		filepath.Join(bundlesDir, "main", "volumes", "vol0", "bin"),
-		filepath.Join(bundlesDir, "main", "volumes", "vol1", "lib"),
-	} {
-		if err := os.MkdirAll(sub, 0o755); err != nil {
-			b.Fatalf("MkdirAll(%q): %v", sub, err)
-		}
-	}
-	for i := range 32 {
-		p := filepath.Join(bundlesDir, "main", "upper", "var", "log", fmt.Sprintf("file-%02d.log", i))
-		if err := os.WriteFile(p, []byte("log"), 0o644); err != nil {
-			b.Fatalf("WriteFile(%q): %v", p, err)
-		}
-	}
-	for _, f := range []string{
-		filepath.Join(bundlesDir, "pause", "config.json"),
-		filepath.Join(bundlesDir, "main", "config.json"),
-		filepath.Join(bundlesDir, "main", "rootfs-overlay.json"),
-	} {
-		if err := os.WriteFile(f, []byte("{}"), 0o644); err != nil {
-			b.Fatalf("WriteFile(%q): %v", f, err)
-		}
-	}
-
-	// Construct a synthetic 5,000-line mountinfo table representative of a
-	// dense node with hundreds of active sandboxes and long overlay options.
-	var sb strings.Builder
-	lowerChain := strings.Repeat("/var/lib/ate/image-cache/layers/sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/fs:", 16)
-	for i := range 5000 {
-		fmt.Fprintf(&sb, "%d 100 0:250 / /var/lib/ate/actors/actor-%04d/bundles/main/rootfs rw,relatime shared:%d - overlay overlay rw,lowerdir=%s,upperdir=/var/lib/ate/actors/actor-%04d/bundles/main/upper,workdir=/var/lib/ate/actors/actor-%04d/bundles/main/work\n",
-			1000+i, i, 500+i, lowerChain, i, i)
-	}
-	mountinfoFile := filepath.Join(b.TempDir(), "mountinfo")
-	if err := os.WriteFile(mountinfoFile, []byte(sb.String()), 0o600); err != nil {
-		b.Fatalf("WriteFile(mountinfo): %v", err)
-	}
-
-	b.Run("statx=true", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			if _, err := mountPointsUnderStatx(bundlesDir); err != nil {
-				b.Fatalf("mountPointsUnderStatx: %v", err)
+func TestUnmount_RealMounts(t *testing.T) {
+	roottest.Require(t, "mount/unmount")
+	// mount attaches a tmpfs at dir/rel, or binds dir/src there if src is set.
+	mount := func(t *testing.T, dir, rel, src string) {
+		target := filepath.Join(dir, rel)
+		var err error
+		if src == "" {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				t.Fatal(err)
 			}
-		}
-	})
-
-	b.Run("statx=false", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			f, err := os.Open(mountinfoFile)
-			if err != nil {
-				b.Fatalf("Open(mountinfo): %v", err)
+			err = unix.Mount("tmpfs", target, "tmpfs", 0, "")
+		} else {
+			for _, f := range []string{filepath.Join(dir, src), target} {
+				if err := os.WriteFile(f, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
-			_, err = mountPointsIn(f, bundlesDir)
-			_ = f.Close()
-			if err != nil {
-				b.Fatalf("mountPointsIn: %v", err)
-			}
+			err = unix.Mount(filepath.Join(dir, src), target, "", unix.MS_BIND, "")
 		}
-	})
+		if err != nil {
+			t.Fatalf("mount at %q: %v", target, err)
+		}
+		t.Cleanup(func() { _ = unix.Unmount(target, unix.MNT_DETACH) })
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+		// found are the mounts the first walk lists, relative to dir.
+		found []string
+		// unmount runs after the walk, if set. No mount may remain after it.
+		unmount func(string) error
+	}{{
+		name: "stacked",
+		setup: func(t *testing.T, dir string) {
+			for range 3 {
+				mount(t, dir, "main/rootfs", "")
+			}
+		},
+		found:   []string{"main/rootfs"},
+		unmount: UnmountBundlesUnder,
+	}, {
+		// The mount over a hides the mount at a/b from the first walk.
+		name: "shadowed",
+		setup: func(t *testing.T, dir string) {
+			mount(t, dir, "a/b", "")
+			mount(t, dir, "a", "")
+		},
+		found:   []string{"a"},
+		unmount: UnmountAllUnder,
+	}, {
+		// runsc leaves a bind-mounted file in its state dir.
+		name:  "file bind mount",
+		setup: func(t *testing.T, dir string) { mount(t, dir, "null-netns", "netns") },
+		found: []string{"null-netns"},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tc.setup(t, dir)
+			points, err := mountPointsUnder(dir, hostMountSys())
+			var want []string
+			for _, rel := range tc.found {
+				want = append(want, filepath.Join(dir, rel))
+			}
+			if got := mountPaths(points); err != nil || !slices.Equal(got, want) {
+				t.Fatalf("mountPointsUnder = %q, %v; want %q", got, err, want)
+			}
+			if tc.unmount == nil {
+				return
+			}
+			if err := tc.unmount(dir); err != nil {
+				t.Fatalf("unmount: %v", err)
+			}
+			if points, err := mountPointsUnder(dir, hostMountSys()); err != nil || len(points) != 0 {
+				t.Errorf("after unmount: mounts %q, err %v; want none", mountPaths(points), err)
+			}
+		})
+	}
 }

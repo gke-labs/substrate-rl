@@ -94,6 +94,9 @@ const (
 // Only the components that have a relay to take or miss carry it.
 const OTLPRelayKey = attribute.Key("ate.otlp.relay")
 
+// LogPartialKey marks a non-final chunk of a container log line.
+const LogPartialKey = attribute.Key("ate.log.partial")
+
 // ActorStateKey is log-only. It is bounded, but it is only ever recorded beside
 // actor identity, which no metric may carry.
 const ActorStateKey = attribute.Key("ate.actor.state")
@@ -153,24 +156,24 @@ func ActorStateValue(state ateapi.ActorState) string {
 // pool is node state every actor shares. For the same reason it is the only
 // ate.* label on its counter.
 const (
-	ActorOperationNameKey  = attribute.Key("ate.actor.operation.name")
-	WorkerPoolNamespaceKey = attribute.Key("ate.workerpool.namespace")
-	WorkerPoolNameKey      = attribute.Key("ate.workerpool.name")
-	WorkerStateKey         = attribute.Key("ate.worker.state")
-	SandboxClassKey        = attribute.Key("ate.sandbox.class")
-	SnapshotKindKey        = attribute.Key("ate.snapshot.kind")
-	SnapshotFidelityKey    = attribute.Key("ate.snapshot.fidelity")
-	SnapshotPhaseKey       = attribute.Key("ate.snapshot.phase")
+	ActorOperationNameKey   = attribute.Key("ate.actor.operation.name")
+	WorkerPoolNamespaceKey  = attribute.Key("ate.workerpool.namespace")
+	WorkerPoolNameKey       = attribute.Key("ate.workerpool.name")
+	WorkerStateKey          = attribute.Key("ate.worker.state")
+	SandboxClassKey         = attribute.Key("ate.sandbox.class")
+	SnapshotKindKey         = attribute.Key("ate.snapshot.kind")
+	SnapshotFidelityKey     = attribute.Key("ate.snapshot.fidelity")
+	SnapshotPhaseKey        = attribute.Key("ate.snapshot.phase")
 	ImageCacheOutcomeKey    = attribute.Key("ate.imagecache.outcome")
 	ImageProviderOutcomeKey = attribute.Key("ate.imageprovider.outcome")
 	ImageProviderKey        = attribute.Key("ate.imageprovider.provider")
-	FileCacheNameKey       = attribute.Key("ate.filecache.name")
-	FileCacheGCOutcomeKey  = attribute.Key("ate.filecache.gc.outcome")
-	SchedulerOutcomeKey    = attribute.Key("ate.scheduler.outcome")
-	RouterResumeKey        = attribute.Key("ate.router.resume")
-	RouterOutcomeKey       = attribute.Key("ate.router.outcome")
-	StatsSourceKey         = attribute.Key("ate.stats.source")
-	DNSDecisionKey         = attribute.Key("ate.dns.decision")
+	FileCacheNameKey        = attribute.Key("ate.filecache.name")
+	FileCacheGCOutcomeKey   = attribute.Key("ate.filecache.gc.outcome")
+	SchedulerOutcomeKey     = attribute.Key("ate.scheduler.outcome")
+	RouterResumeKey         = attribute.Key("ate.router.resume")
+	RouterOutcomeKey        = attribute.Key("ate.router.outcome")
+	StatsSourceKey          = attribute.Key("ate.stats.source")
+	DNSDecisionKey          = attribute.Key("ate.dns.decision")
 )
 
 // Worker identity, on the ate.worker.* resource instruments only. It breaks the
@@ -224,6 +227,13 @@ const (
 	ProcessExitCodeKey          = attribute.Key("process.exit.code")
 )
 
+// LogIostreamKey identifies the container's stdout or stderr stream.
+const (
+	LogIostreamKey    = attribute.Key("log.iostream")
+	LogIostreamStdout = "stdout"
+	LogIostreamStderr = "stderr"
+)
+
 // Values for StatsKindKey. An initial or final sample brackets an activation; a
 // periodic one is the timer's.
 const (
@@ -271,6 +281,13 @@ const (
 	ImageCacheOutcomeTimeout   = "timeout"
 )
 
+// Values for DNSDecisionKey: whether the actor's egress policy let the sandbox
+// DNS relay forward a query. The relay answers a denied query with NXDOMAIN.
+const (
+	DNSDecisionAllowed = "allowed"
+	DNSDecisionDenied  = "denied"
+)
+
 // Values for ImageProviderOutcomeKey. Fallback means the image provider plugin
 // declined the image or failed and the image cache served it. Error means both
 // failed.
@@ -278,13 +295,6 @@ const (
 	ImageProviderOutcomeSuccess  = "success"
 	ImageProviderOutcomeFallback = "fallback"
 	ImageProviderOutcomeError    = "error"
-)
-
-// Values for DNSDecisionKey: whether the actor's egress policy let the sandbox
-// DNS relay forward a query. The relay answers a denied query with NXDOMAIN.
-const (
-	DNSDecisionAllowed = "allowed"
-	DNSDecisionDenied  = "denied"
 )
 
 // Values for FileCacheNameKey.
