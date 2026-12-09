@@ -70,6 +70,9 @@ type RouterServer struct {
 }
 
 func NewRouterServer(cfg routerConfig) (*RouterServer, error) {
+	if cfg.Gates == nil {
+		return nil, errors.New("routerConfig.Gates must be set")
+	}
 	var clientset kubernetes.Interface
 
 	// Only ingress needs Kubernetes: the EndpointSlice resolver for the ateapi
@@ -208,10 +211,7 @@ func (s *RouterServer) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("failed to create parking metrics: %w", err)
 		}
-		s.ingressHandler = ingress.New(s.apiClient, parkCfg, parkMetrics,
-			ingress.WithUpstreamConnect(s.cfg.UpstreamConnect),
-			ingress.WithWarmRouteCacheTTL(s.cfg.WarmRouteCacheTTL),
-		)
+		s.ingressHandler = ingress.New(s.apiClient, parkCfg, parkMetrics)
 		handlers[s.ingressHandler.Direction()] = s.ingressHandler
 	}
 	if s.cfg.Mode.ServesEgress() {

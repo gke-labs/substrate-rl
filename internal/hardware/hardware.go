@@ -27,6 +27,10 @@ const (
 	// SchemaVersionV1 is the initial compatibility schema version.
 	SchemaVersionV1 = "v1"
 
+	// AttrActorIPFamilies identifies the address families configured in a
+	// microVM guest network.
+	AttrActorIPFamilies = "actor_ip_families"
+
 	// AttrArchitecture is the CPU architecture ("amd64", "arm64", etc.).
 	AttrArchitecture = "architecture"
 
@@ -189,50 +193,25 @@ func runtimeOf(class string, compat *ateapi.VersionedSandboxCompat) *ateapi.Acto
 	return &ateapi.ActorSandboxRuntime{SandboxClass: class, Version: compat}
 }
 
-// BestRuntime returns the runtime from status that restores the most of the
-// snapshot at or above floor, and that fidelity: in the worker's entry for
-// the snapshot's class, DefaultRuntime first, then RestorableRuntimes in
-// order for SNAPSHOT_FIDELITY_MEMORY. When no runtime matches at MEMORY, a
-// worker of the snapshot's class can cold-boot the snapshot without memory on
-// DefaultRuntime at SNAPSHOT_FIDELITY_ROOTFS. Returns nil and
-// SNAPSHOT_FIDELITY_UNSPECIFIED if the worker does not run that class or no
-// runtime reaches floor. A zero Requirement imposes no runtime constraint, so
-// DefaultRuntime loses nothing and returns SNAPSHOT_FIDELITY_MEMORY, meeting
-// any floor.
-func (r Requirement) BestRuntime(status *ateapi.WorkerStatus, floor ateapi.SnapshotFidelity) (*ateapi.WorkerSandboxRuntime, ateapi.SnapshotFidelity) {
-	if r.snap == nil {
-		classes := status.GetSandboxClasses()
-		if len(classes) == 0 {
-			return nil, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED
-		}
-		return classes[0].GetDefaultRuntime(), ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
-	}
+// matchingRuntime returns the runtime from status that can restore the
+// snapshot: in the worker's entry for the snapshot's class, DefaultRuntime
+// first, then RestorableRuntimes in order. nil if the worker does not run
+// that class or nothing in its entry matches. Only for a requirement of
+// something.
+func (r Requirement) matchingRuntime(status *ateapi.WorkerStatus) *ateapi.WorkerSandboxRuntime {
 	c := classOf(status, r.snap.GetSandboxClass())
 	if c == nil {
-		return nil, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED
+		return nil
 	}
-	def := c.GetDefaultRuntime()
-	if r.matchesCompat(def.GetVersion()) {
-		return def, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
+	if def := c.GetDefaultRuntime(); r.matchesCompat(def.GetVersion()) {
+		return def
 	}
 	for _, rt := range c.GetRestorableRuntimes() {
 		if r.matchesCompat(rt.GetVersion()) {
-			return rt, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
+			return rt
 		}
 	}
-	if ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS < floor {
-		return nil, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED
-	}
-	return def, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS
-}
-
-// matchingRuntime returns the runtime from status that can restore the
-// snapshot with memory state: DefaultRuntime first, then RestorableRuntimes in
-// order. nil if the worker does not run that class or nothing in its entry
-// matches. Only for a requirement of something.
-func (r Requirement) matchingRuntime(status *ateapi.WorkerStatus) *ateapi.WorkerSandboxRuntime {
-	rt, _ := r.BestRuntime(status, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY)
-	return rt
+	return nil
 }
 
 // MatchingRuntime returns the runtime from status that can restore the
@@ -256,11 +235,18 @@ func (r Requirement) WorkerMatches(status *ateapi.WorkerStatus) bool {
 }
 
 // WorkerRuntimeFor returns the worker's runtime that RuntimeFor stamps, as the
-// worker reported it, or nil when the worker has not registered or does not
-// run the snapshot's class.
+// worker reported it, or nil before the worker has registered.
 func (r Requirement) WorkerRuntimeFor(status *ateapi.WorkerStatus) *ateapi.WorkerSandboxRuntime {
-	rt, _ := r.BestRuntime(status, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS)
-	return rt
+	if r.snap != nil {
+		if rt := r.matchingRuntime(status); rt != nil {
+			return rt
+		}
+	}
+	classes := status.GetSandboxClasses()
+	if len(classes) == 0 {
+		return nil
+	}
+	return classes[0].GetDefaultRuntime()
 }
 
 // RuntimeFor returns the runtime a worker with status runs an actor under

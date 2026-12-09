@@ -32,10 +32,14 @@ func Apply(m proto.Message) {
 		applyAccessPolicyDefaults(v)
 	case *ateapi.Actor:
 		applyActorDefaults(v)
+	case *ateapi.ActorAssignment:
+		// ActorAssignments are server managed and don't support defaults.
 	case *ateapi.ActorTemplate:
 		applyActorTemplateDefaults(v)
 	case *ateapi.Atespace:
 		applyAtespaceDefaults(v)
+	case *ateapi.CsiDriver:
+		applyCSIDriverDefaults(v)
 	case *ateapi.EgressPolicy:
 		applyEgressPolicyDefaults(v)
 	case *ateapi.Tag:
@@ -98,6 +102,8 @@ func applyAccessPolicyDefaults(*ateapi.AccessPolicy) {}
 func applyActorDefaults(*ateapi.Actor) {}
 
 func applyAtespaceDefaults(*ateapi.Atespace) {}
+
+func applyCSIDriverDefaults(*ateapi.CsiDriver) {}
 
 func applyEgressPolicyDefaults(p *ateapi.EgressPolicy) {
 	applyEgressRuleDefaults(p.GetRules())

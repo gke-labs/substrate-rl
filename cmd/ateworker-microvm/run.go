@@ -54,6 +54,9 @@ import (
 // cloud-hypervisor process directly (booted by RunWorkload or relaunched by
 // RestoreWorkload), so it tracks that process and its api-socket for teardown.
 type runningActor struct {
+	// executionUID identifies this run or restore. Immutable once published.
+	executionUID string
+
 	// baseID is the FROZEN base sandbox id propagated across this actor's restore
 	// lineage. For a cold-run actor this is the actor's own id; for a restored
 	// actor it is the id read from the snapshot's base-id file (the golden id,
@@ -246,10 +249,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 		return nil, fmt.Errorf("gave up waiting for the actor's lock: %w", ctx.Err())
 	}
 	defer s.locks.Unlock(req.GetActorUid())
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// Register for startup cancellation before checking for shutdown.
-	release, err := s.beginRPC(req.GetActorUid(), rpcRunWorkload, cancel)
+	release, err := s.beginRPC(req.GetActorUid(), rpcRunWorkload)
 	if err != nil {
 		return nil, err
 	}
@@ -260,6 +260,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	}
 
 	p := actorBootParams{
+		executionUID:     req.GetExecutionUid(),
 		actorRef:         resources.ActorRef{Atespace: req.GetAtespace(), Name: req.GetActorName()},
 		actorUID:         req.GetActorUid(),
 		actorDirs:        req.GetActorDirs(),
@@ -305,6 +306,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 // request, or from a Restore request whose snapshot fidelity covers only the
 // durable-dir volumes (the workload itself cold-starts).
 type actorBootParams struct {
+	executionUID     string
 	actorRef         resources.ActorRef
 	actorUID         string
 	actorDirs        *ateworkerpb.ActorDirs
@@ -541,7 +543,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 
 	// Network device: build the actor's tap and add a virtio-net to the created
 	// (pre-boot) VM with its FDs (SCM_RIGHTS).
-	tapFiles, err := setupActorTap(ctx, s.sandboxNetNS(actorUID), "tap0_kata", 1)
+	tapFiles, err := setupActorTap(ctx, s.sandboxNetNS(actorUID), "tap0_kata", 1, s.families)
 	if err != nil {
 		return fmt.Errorf("while building tap: %w", err)
 	}
@@ -610,7 +612,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 		slog.Duration("wakeup_probe", time.Since(tContainers)),
 		slog.Duration("since_boot", time.Since(tBooted)))
 
-	ra := &runningActor{chProc: chProc, vfsdProc: vfsdProc, apiSocket: apiSocket, memoryBytes: p.size.MemoryBytes, baseID: actorUID, guestAgent: ac, workloadIDs: workloadIDs(ctrs)}
+	ra := &runningActor{executionUID: p.executionUID, chProc: chProc, vfsdProc: vfsdProc, apiSocket: apiSocket, memoryBytes: p.size.MemoryBytes, baseID: actorUID, guestAgent: ac, workloadIDs: workloadIDs(ctrs)}
 	if err := s.tunnel.ActivateIngress(p.attribution(), s.sandboxDialer(p.actorUID)); err != nil {
 		return err
 	}
@@ -1040,32 +1042,55 @@ func tailString(s string, n int) string {
 
 // configureGuestNetwork replicates the kata shim's guest network setup over the
 // agent: configure eth0 (IP/MAC/MTU), install the connected + default routes, and
-// pin the gateway's ARP entry to its fixed MAC (so a restored guest's frozen
-// neighbor entry stays valid).
+// pin the gateway's neighbor entry to its fixed MAC (so a restored guest's
+// frozen entry stays valid).
 func (s *AteWorkerService) configureGuestNetwork(ctx context.Context, ac *kata.AgentClient, mtu uint64) error {
-	if err := ac.UpdateInterface(ctx, &agentpb.Interface{
-		Device: actornet.ActorVethName,
-		Name:   actornet.ActorVethName,
-		HwAddr: actorGuestMAC,
-		Mtu:    mtu,
-		IPAddresses: []*agentpb.IPAddress{
-			{Family: agentpb.IPFamily_v4, Address: actornet.ActorVethIP, Mask: "30"},
-		},
-	}); err != nil {
-		return err
-	}
-	if err := ac.UpdateRoutes(ctx, []*agentpb.Route{
+	addresses := []*agentpb.IPAddress{{Family: agentpb.IPFamily_v4, Address: actornet.ActorVethIP, Mask: "30"}}
+	routes := []*agentpb.Route{
 		{Dest: actornet.ActorVethSubnet, Device: actornet.ActorVethName, Scope: uint32(unix.RT_SCOPE_LINK), Family: agentpb.IPFamily_v4},
 		{Dest: "", Gateway: actornet.ActorVethGateway, Device: actornet.ActorVethName, Family: agentpb.IPFamily_v4},
-	}); err != nil {
+	}
+	neighbors := []*agentpb.ARPNeighbor{
+		{
+			ToIPAddress: &agentpb.IPAddress{Family: agentpb.IPFamily_v4, Address: actornet.ActorVethGateway},
+			Device:      actornet.ActorVethName, Lladdr: gatewayMAC, State: unix.NUD_PERMANENT,
+		},
+	}
+	if s.families.Has(actornet.IPv6) {
+		addresses = append(addresses, &agentpb.IPAddress{Family: agentpb.IPFamily_v6, Address: actornet.ActorVethIPv6, Mask: "126"})
+		routes = append(routes,
+			&agentpb.Route{Dest: actornet.ActorVethIPv6Subnet, Device: actornet.ActorVethName, Scope: uint32(unix.RT_SCOPE_LINK), Family: agentpb.IPFamily_v6},
+			&agentpb.Route{Dest: "", Gateway: actornet.ActorVethIPv6Gateway, Device: actornet.ActorVethName, Family: agentpb.IPFamily_v6},
+		)
+		neighbors = append(neighbors, &agentpb.ARPNeighbor{
+			ToIPAddress: &agentpb.IPAddress{Family: agentpb.IPFamily_v6, Address: actornet.ActorVethIPv6Gateway},
+			Device:      actornet.ActorVethName, Lladdr: gatewayMAC, State: unix.NUD_PERMANENT,
+		})
+	}
+	iface := &agentpb.Interface{
+		Device:      actornet.ActorVethName,
+		Name:        actornet.ActorVethName,
+		HwAddr:      actorGuestMAC,
+		Mtu:         mtu,
+		IPAddresses: addresses,
+	}
+	if s.families.Has(actornet.IPv6) {
+		// The point-to-point link uses permanent neighbors, so NOARP also avoids
+		// freezing a tentative IPv6 address into the golden snapshot during DAD.
+		iface.RawFlags = unix.IFF_NOARP
+		if err := ac.UpdateInterface(ctx, &agentpb.Interface{
+			Device: iface.Device, Name: iface.Name, HwAddr: iface.HwAddr, Mtu: iface.Mtu, RawFlags: iface.RawFlags,
+		}); err != nil {
+			return err
+		}
+	}
+	if err := ac.UpdateInterface(ctx, iface); err != nil {
 		return err
 	}
-	return ac.AddARPNeighbors(ctx, []*agentpb.ARPNeighbor{{
-		ToIPAddress: &agentpb.IPAddress{Family: agentpb.IPFamily_v4, Address: actornet.ActorVethGateway},
-		Device:      actornet.ActorVethName,
-		Lladdr:      gatewayMAC,
-		State:       0x80, // NUD_PERMANENT
-	}})
+	if err := ac.UpdateRoutes(ctx, routes); err != nil {
+		return err
+	}
+	return ac.AddARPNeighbors(ctx, neighbors)
 }
 
 // waitForFile polls for path to exist, up to d. Used to wait for the kata-agent

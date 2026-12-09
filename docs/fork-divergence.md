@@ -22,9 +22,10 @@ This ledger tracks intentional differences between `gke-labs/substrate-rl` (`mai
 
 | Area / Feature | Touched Core Paths | Classification | Fork PR / Issue | Upstream Issue / PR | Owner | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Fork governance, policies, skills, and GitHub workflows | `README.md`, `docs/`, `.github/`, `.agents/`, `AGENTS.md` | `fork-only` | — | N/A | `@gke-labs` | Fork-specific operating policies, agent skills, and upstreaming automation. |
-| ImageProviderPlugin & Riptide image streaming | `repos/image-provider-plugin/`, `repos/image-provider-plugin-riptide/`, `cmd/atelet/`, `internal/imagecache/`, `manifests/`, `go.mod` | `upstream-candidate` | — | TBD | `@diamondburned` | Plug-in gRPC image provider (`ImageProviderPlugin` gate) and Riptide DaemonSet for fast RL image prep. |
-| Soft-fork GHCR release image publishing | `.github/workflows/release.yaml`, `cmd/ate-setup/internal/images/release.go` | `fork-only` | — | N/A | `@diamondburned` | Publishes fork release images to `ghcr.io` and frees runner disk space before builds. |
+| Fork governance, policies, skills, and GitHub workflows | `README.md`, `docs/`, `.github/`, `.agents/`, `AGENTS.md` | `fork-only` | — | N/A | `@gke-labs` | Fork-specific operating policies, agent skills, self-hosted CI (`pr-workflow.yaml`), Dependabot grouping, and upstreaming automation. |
+| ImageProviderPlugin & Riptide image streaming | `repos/image-provider-plugin/`, `repos/image-provider-plugin-riptide/`, `cmd/atelet/`, `internal/imagecache/`, `internal/preview/`, `manifests/`, `go.mod` | `upstream-candidate` | — | `#4024`–`#4031` | `@diamondburned` | Plug-in gRPC image provider (`ImageProviderPlugin` gate) and Riptide DaemonSet for fast RL image prep. |
+| Soft-fork GHCR release image publishing | `.github/workflows/release.yaml`, `cmd/ate-setup/internal/images/release.go`, `hack/release/draft-release.sh` | `fork-only` | — | N/A | `@diamondburned` | Publishes fork release images to `ghcr.io` and frees runner disk space before builds. |
+| `proto-breaking.sh` tagless fork fallback | `hack/verify/proto-breaking.sh` | `fork-only` | — | N/A | `@gke-labs` | Falls back to merge-base comparison when the fork has no mirrored `v[1-9]*` release tags. |
 
 ---
 
@@ -34,4 +35,4 @@ Move entries here once they have merged into `agent-substrate/substrate` and bee
 
 | Area / Feature | Fork PR | Upstream PR | Synced Date |
 | :--- | :--- | :--- | :--- |
-| Backports from upstream `main` onto `release-1.0` (`ateapi` scheduling/authz/reconciler, `atenet` warm route cache, `imagecache` statx, `objectstore-plugin` GCS HTTP/2 & local token minting, golden snapshot rebuild) | — | `#2963`, `#3002`, `#3150`, `#3588`, `#3777`, `#3823`, `#3824`, `#3837`, `#3916` | Backported in `diamondburned/release-1.0` |
+| Backports from upstream `main` onto `release-1.0` (`ateapi` scheduling/authz/reconciler, `atenet` warm route cache, `imagecache` statx, `objectstore-plugin` GCS HTTP/2 & local token minting, golden snapshot rebuild) | — | `#2963`, `#3150`, `#3588`, `#3777`, `#3837`, `#4234` (absorbed/superseded via upstream sync to `0aba2e29a`) | 2026-12-08 |

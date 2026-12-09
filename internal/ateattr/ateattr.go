@@ -24,6 +24,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
+	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"go.ate.dev/substrate/internal/resources"
 
@@ -152,23 +153,37 @@ func ActorStateValue(state ateapi.ActorState) string {
 // pool is node state every actor shares. For the same reason it is the only
 // ate.* label on its counter.
 const (
-	ActorOperationNameKey   = attribute.Key("ate.actor.operation.name")
-	WorkerPoolNamespaceKey  = attribute.Key("ate.workerpool.namespace")
-	WorkerPoolNameKey       = attribute.Key("ate.workerpool.name")
-	WorkerStateKey          = attribute.Key("ate.worker.state")
-	SandboxClassKey         = attribute.Key("ate.sandbox.class")
-	SnapshotKindKey         = attribute.Key("ate.snapshot.kind")
-	SnapshotFidelityKey     = attribute.Key("ate.snapshot.fidelity")
-	SnapshotPhaseKey        = attribute.Key("ate.snapshot.phase")
+	ActorOperationNameKey  = attribute.Key("ate.actor.operation.name")
+	WorkerPoolNamespaceKey = attribute.Key("ate.workerpool.namespace")
+	WorkerPoolNameKey      = attribute.Key("ate.workerpool.name")
+	WorkerStateKey         = attribute.Key("ate.worker.state")
+	SandboxClassKey        = attribute.Key("ate.sandbox.class")
+	SnapshotKindKey        = attribute.Key("ate.snapshot.kind")
+	SnapshotFidelityKey    = attribute.Key("ate.snapshot.fidelity")
+	SnapshotPhaseKey       = attribute.Key("ate.snapshot.phase")
 	ImageCacheOutcomeKey    = attribute.Key("ate.imagecache.outcome")
 	ImageProviderOutcomeKey = attribute.Key("ate.imageprovider.outcome")
 	ImageProviderKey        = attribute.Key("ate.imageprovider.provider")
-	FileCacheNameKey        = attribute.Key("ate.filecache.name")
-	FileCacheGCOutcomeKey   = attribute.Key("ate.filecache.gc.outcome")
-	SchedulerOutcomeKey     = attribute.Key("ate.scheduler.outcome")
-	RouterResumeKey         = attribute.Key("ate.router.resume")
-	RouterOutcomeKey        = attribute.Key("ate.router.outcome")
-	StatsSourceKey          = attribute.Key("ate.stats.source")
+	FileCacheNameKey       = attribute.Key("ate.filecache.name")
+	FileCacheGCOutcomeKey  = attribute.Key("ate.filecache.gc.outcome")
+	SchedulerOutcomeKey    = attribute.Key("ate.scheduler.outcome")
+	RouterResumeKey        = attribute.Key("ate.router.resume")
+	RouterOutcomeKey       = attribute.Key("ate.router.outcome")
+	StatsSourceKey         = attribute.Key("ate.stats.source")
+	DNSDecisionKey         = attribute.Key("ate.dns.decision")
+)
+
+// Worker identity, on the ate.worker.* resource instruments only. It breaks the
+// small value set rule above on purpose, like k8s.node.name on the k8s node
+// metrics: one value per live worker, so the series count follows the fleet and
+// not the actors. A Worker is named after its pod UID, thus a new pod starts new
+// series. The k8s keys are the registry's. Here they name the worker's pod and
+// node, the values the worker's own telemetry has as resource attributes, so
+// the two join.
+const (
+	WorkerNameKey  = attribute.Key("ate.worker.name")
+	K8sPodNameKey  = attribute.Key("k8s.pod.name")
+	K8sNodeNameKey = attribute.Key("k8s.node.name")
 )
 
 // Keys of the actor usage record. Logs only: the measurements are unbounded and
@@ -193,6 +208,21 @@ const (
 // the record ateworker-gvisor writes when a hosted actor's sandbox has no process
 // left. Logs only: it is only ever recorded beside actor identity.
 const SandboxOOMKillsKey = attribute.Key("ate.sandbox.oom_kills")
+
+// Keys of the record a worker writes when a container of an actor exits. Logs
+// only: they are only ever recorded beside actor identity.
+//
+// ActorExitedContainerNameKey selects the record. actorlog removes each ate.*
+// key from a container's line, so only a worker can write this key. The name
+// has its own key because ActorContainerNameKey marks a line that the container
+// wrote.
+//
+// ProcessExitCodeKey is the OTel registry attribute, reused verbatim. A
+// container can write it in its own lines.
+const (
+	ActorExitedContainerNameKey = attribute.Key("ate.actor.exited_container.name")
+	ProcessExitCodeKey          = attribute.Key("process.exit.code")
+)
 
 // Values for StatsKindKey. An initial or final sample brackets an activation; a
 // periodic one is the timer's.
@@ -248,6 +278,13 @@ const (
 	ImageProviderOutcomeSuccess  = "success"
 	ImageProviderOutcomeFallback = "fallback"
 	ImageProviderOutcomeError    = "error"
+)
+
+// Values for DNSDecisionKey: whether the actor's egress policy let the sandbox
+// DNS relay forward a query. The relay answers a denied query with NXDOMAIN.
+const (
+	DNSDecisionAllowed = "allowed"
+	DNSDecisionDenied  = "denied"
 )
 
 // Values for FileCacheNameKey.
@@ -451,6 +488,19 @@ func WorkerPoolAttributes(namespace, name string) []attribute.KeyValue {
 		WorkerPoolNamespaceKey.String(namespace),
 		WorkerPoolNameKey.String(name),
 	}
+}
+
+// WorkerMetricAttributes returns the labels of the per-worker instruments. The
+// Kubernetes coordinates of a Worker are required and immutable, so they are
+// always set.
+func WorkerMetricAttributes(w *ateapi.Worker) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{
+		WorkerNameKey.String(w.GetMetadata().GetName()),
+		K8sPodNameKey.String(w.GetWorkerPod()),
+		K8sNodeNameKey.String(w.GetNodeName()),
+		SandboxClassAttribute(hardware.SandboxClass(w.GetStatus())),
+	}
+	return append(attrs, WorkerPoolAttributes(w.GetWorkerNamespace(), w.GetWorkerPool())...)
 }
 
 // ActorRefAttributes returns the subset knowable before the Actor record

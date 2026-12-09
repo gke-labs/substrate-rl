@@ -36,6 +36,8 @@ func TestSchedule(t *testing.T) {
 		fleet       fleet
 		constraints Constraints
 		wantPod     string // "" means ErrNoCapacity expected
+		// wantDoesNotFit, with no wantPod, expects ErrDoesNotFit.
+		wantDoesNotFit bool
 	}{
 		{
 			// Two full workers precede w-free so pair sampling cannot reach w-free
@@ -150,11 +152,68 @@ func TestSchedule(t *testing.T) {
 			wantPod:     "w-big",
 		},
 		{
-			name: "no worker with enough capacity yields ErrNoCapacity",
+			name: "an actor larger than every worker yields ErrDoesNotFit",
 			fleet: fleet{
 				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
 			},
+			constraints:    Constraints{Limits: resources.CPUMemory(2000, 0)},
+			wantDoesNotFit: true,
+		},
+		{
+			name: "a full worker the actor would fit when empty yields ErrNoCapacity",
+			fleet: fleet{
+				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-full", "gvisor", "node-a", tierTwo, withMaxActors(2), withCapacity(4000, 4<<30),
+					assignedFor("demo", "other", resources.CPUMemory(3000, 0))),
+			},
 			constraints: Constraints{Limits: resources.CPUMemory(2000, 0)},
+		},
+		{
+			name: "a large worker that takes no actors yields ErrNoCapacity",
+			fleet: fleet{
+				worker("w-none", "gvisor", "node-a", tierTwo, withMaxActors(0), withCapacity(4000, 4<<30)),
+			},
+			constraints: Constraints{Limits: resources.CPUMemory(2000, 0)},
+		},
+		{
+			name: "a large worker the selectors exclude does not fit the actor",
+			fleet: fleet{
+				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-big", "gvisor", "node-a", tierOne, withCapacity(4000, 4<<30)),
+			},
+			constraints: Constraints{
+				TemplateSelector: labels.SelectorFromSet(tierTwo),
+				Limits:           resources.CPUMemory(2000, 0),
+			},
+			wantDoesNotFit: true,
+		},
+		{
+			name: "an unavailable worker the actor would fit yields ErrNoCapacity",
+			fleet: fleet{
+				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-big", "gvisor", "node-a", tierTwo, withCapacity(4000, 4<<30),
+					withState(ateapi.WorkerState_WORKER_STATE_UNAVAILABLE)),
+			},
+			constraints: Constraints{Limits: resources.CPUMemory(2000, 0)},
+		},
+		{
+			name: "a draining worker does not fit the actor",
+			fleet: fleet{
+				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-big", "gvisor", "node-a", tierTwo, withCapacity(4000, 4<<30),
+					withState(ateapi.WorkerState_WORKER_STATE_DRAINING)),
+			},
+			constraints:    Constraints{Limits: resources.CPUMemory(2000, 0)},
+			wantDoesNotFit: true,
+		},
+		{
+			name: "an unregistered worker does not fit the actor",
+			fleet: fleet{
+				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-new", "", "node-a", tierTwo, withState(ateapi.WorkerState_WORKER_STATE_UNAVAILABLE)),
+			},
+			constraints:    Constraints{Limits: resources.CPUMemory(2000, 0)},
+			wantDoesNotFit: true,
 		},
 		{
 			// A Worker reports everything it has, so one that has reported no
@@ -163,7 +222,8 @@ func TestSchedule(t *testing.T) {
 			fleet: fleet{
 				worker("w-unknown", "gvisor", "node-a", tierTwo),
 			},
-			constraints: Constraints{Limits: resources.CPUMemory(2000, 2<<30)},
+			constraints:    Constraints{Limits: resources.CPUMemory(2000, 2<<30)},
+			wantDoesNotFit: true,
 		},
 		{
 			// An Actor that declares nothing still fits: it asks for no
@@ -320,71 +380,29 @@ func TestSchedule(t *testing.T) {
 			wantPod:     "w-busy-big",
 		},
 		{
-			name: "snapshot runtime matches worker default runtime",
+			name: "required runtime matches worker default runtime",
 			fleet: fleet{
 				worker("w-arm", "gvisor", "node-a", tierTwo, withRuntimes(sandboxRuntime("gvisor", "arm64"))),
 				worker("w-amd", "gvisor", "node-b", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64"))),
 			},
-			constraints: Constraints{SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64"))},
+			constraints: Constraints{RequiredRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64"))},
 			wantPod:     "w-amd",
 		},
 		{
-			name: "snapshot runtime matches worker restorable runtime",
+			name: "required runtime matches worker restorable runtime",
 			fleet: fleet{
 				worker("w-upgraded", "gvisor", "node-a", tierTwo,
 					withRuntimes(sandboxRuntime("gvisor", "amd64", "new"), sandboxRuntime("gvisor", "amd64", "old"))),
 			},
-			constraints: Constraints{SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old"))},
+			constraints: Constraints{RequiredRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old"))},
 			wantPod:     "w-upgraded",
 		},
 		{
-			name: "snapshot runtime with no matching worker yields ErrNoCapacity when MinFidelity is MEMORY",
+			name: "required runtime with no matching worker yields ErrNoCapacity",
 			fleet: fleet{
 				worker("w-arm", "gvisor", "node-a", tierTwo, withRuntimes(sandboxRuntime("gvisor", "arm64"))),
 			},
-			constraints: Constraints{SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64"))},
-		},
-		{
-			name: "single pass upgrades from earlier ROOTFS worker to later MEMORY worker",
-			fleet: fleet{
-				worker("w-rootfs", "gvisor", "node-a", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
-				worker("w-memory-full", "gvisor", "node-b", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64", "old")), assigned("demo", "other")),
-				worker("w-memory-free", "gvisor", "node-c", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64", "old"))),
-			},
-			constraints: Constraints{
-				SandboxClass:    "gvisor",
-				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
-				MinFidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
-			},
-			wantPod: "w-memory-free",
-		},
-		{
-			name: "single pass falls back to ROOTFS worker when all MEMORY workers are full",
-			fleet: fleet{
-				worker("w-memory-full", "gvisor", "node-a", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64", "old")), assigned("demo", "other")),
-				worker("w-rootfs-free", "gvisor", "node-b", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
-			},
-			constraints: Constraints{
-				SandboxClass:    "gvisor",
-				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
-				MinFidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
-			},
-			wantPod: "w-rootfs-free",
-		},
-		{
-			name: "later ROOTFS worker does not displace earlier MEMORY candidate",
-			fleet: fleet{
-				worker("w-memory", "gvisor", "node-a", tierTwo, withMaxActors(4), assigned("demo", "a"),
-					withRuntimes(sandboxRuntime("gvisor", "amd64", "old"))),
-				worker("w-rootfs-idle", "gvisor", "node-b", tierTwo, withMaxActors(4),
-					withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
-			},
-			constraints: Constraints{
-				SandboxClass:    "gvisor",
-				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
-				MinFidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
-			},
-			wantPod: "w-memory",
+			constraints: Constraints{RequiredRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64"))},
 		},
 	}
 
@@ -405,6 +423,9 @@ func TestSchedule(t *testing.T) {
 
 			if !errors.Is(err, ErrNoCapacity) {
 				t.Fatalf("Schedule() error = %v, want ErrNoCapacity", err)
+			}
+			if got := errors.Is(err, ErrDoesNotFit); got != tc.wantDoesNotFit {
+				t.Fatalf("Schedule() error = %v, ErrDoesNotFit = %t, want %t", err, got, tc.wantDoesNotFit)
 			}
 		})
 	}
@@ -544,33 +565,23 @@ func TestApplies(t *testing.T) {
 			want:        false,
 		},
 		{
-			name:        "matches snapshot runtime via default runtime",
+			name:        "matches required runtime via default runtime",
 			worker:      worker("w", "gvisor", "node-a", nil, withRuntimes(sandboxRuntime("gvisor", "amd64", "old"))),
-			constraints: Constraints{SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old"))},
+			constraints: Constraints{RequiredRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old"))},
 			want:        true,
 		},
 		{
-			name: "matches snapshot runtime via restorable runtimes",
+			name: "matches required runtime via restorable runtimes",
 			worker: worker("w", "gvisor", "node-a", nil,
 				withRuntimes(sandboxRuntime("gvisor", "amd64", "new"), sandboxRuntime("gvisor", "amd64", "old"))),
-			constraints: Constraints{SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old"))},
+			constraints: Constraints{RequiredRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old"))},
 			want:        true,
 		},
 		{
-			name:        "skips worker when snapshot runtime does not match and MinFidelity is MEMORY",
+			name:        "skips worker when required runtime does not match",
 			worker:      worker("w", "gvisor", "node-a", nil, withRuntimes(sandboxRuntime("gvisor", "arm64"))),
-			constraints: Constraints{SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64"))},
+			constraints: Constraints{RequiredRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64"))},
 			want:        false,
-		},
-		{
-			name:   "accepts mismatched runtime of same class when MinFidelity is ROOTFS",
-			worker: worker("w", "gvisor", "node-a", nil, withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
-			constraints: Constraints{
-				SandboxClass:    "gvisor",
-				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
-				MinFidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
-			},
-			want: true,
 		},
 	}
 
@@ -794,14 +805,14 @@ func TestBooking(t *testing.T) {
 		{name: "cold boot books the default runtime's", constraints: Constraints{Limits: limits}, want: gib/2 + 4<<20 + 4<<20},
 		{
 			name:        "a restore books the matching runtime's",
-			constraints: Constraints{Limits: limits, SnapshotRuntime: hardware.NewRequirement(old)},
+			constraints: Constraints{Limits: limits, RequiredRuntime: hardware.NewRequirement(old), SnapshotRuntime: hardware.NewRequirement(old)},
 			want:        gib/2 + 16<<20,
 		},
 		{
 			// relaxing what the worker must match doesn't change the runtime the
 			// actor restores under, so it doesn't change the price
 			name:        "a relaxed restore still books the matching runtime's",
-			constraints: Constraints{Limits: limits, SnapshotRuntime: hardware.NewRequirement(old), MinFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS},
+			constraints: Constraints{Limits: limits, SnapshotRuntime: hardware.NewRequirement(old)},
 			want:        gib/2 + 16<<20,
 		},
 	} {
@@ -848,157 +859,5 @@ func TestHasRoomBooksRuntimeOverhead(t *testing.T) {
 	}
 	if !s.HasRoom(roomy, constraints) {
 		t.Error("HasRoom() = false with room for the actor and its overhead, want true")
-	}
-}
-
-type indexedFleet struct {
-	workers     []*ateapi.Worker
-	byNode      map[string][]*ateapi.Worker
-	workersCall int
-	lookupErr   error
-}
-
-func newIndexedFleet(f fleet) *indexedFleet {
-	byNode := make(map[string][]*ateapi.Worker, len(f))
-	for _, w := range f {
-		if node := w.GetNodeName(); node != "" {
-			byNode[node] = append(byNode[node], w)
-		}
-	}
-	return &indexedFleet{workers: f, byNode: byNode}
-}
-
-func (f *indexedFleet) Workers() ([]*ateapi.Worker, error) {
-	f.workersCall++
-	if f.lookupErr != nil {
-		return nil, f.lookupErr
-	}
-	out := make([]*ateapi.Worker, len(f.workers))
-	copy(out, f.workers)
-	return out, nil
-}
-
-func (f *indexedFleet) WorkersByNode(node string) ([]*ateapi.Worker, error) {
-	if f.lookupErr != nil {
-		return nil, f.lookupErr
-	}
-	return f.byNode[node], nil
-}
-
-func TestScheduleRequiredNodesUsesNodeLookup(t *testing.T) {
-	t.Run("picks eligible worker on RequiredNodes without scanning full fleet", func(t *testing.T) {
-		f := fleet{
-			worker("w-other", "gvisor", "node-a", nil, withMaxActors(4)),
-			worker("w-busy", "gvisor", "node-b", nil, withMaxActors(4), assigned("demo", "a"), assigned("demo", "b")),
-			worker("w-idle", "gvisor", "node-b", nil, withMaxActors(4)),
-		}
-		idx := newIndexedFleet(f)
-		got, err := New(idx, WithIntn(firstIntn)).Schedule(context.Background(), Constraints{
-			SandboxClass:  "gvisor",
-			RequiredNodes: []string{"node-b"},
-		})
-		if err != nil {
-			t.Fatalf("Schedule() error = %v", err)
-		}
-		if got.GetWorkerPod() != "w-idle" {
-			t.Errorf("Schedule() = %q, want less-loaded worker w-idle on node-b", got.GetWorkerPod())
-		}
-		if idx.workersCall != 0 {
-			t.Errorf("Workers() called %d times, want 0 when RequiredNodes uses WorkersByNode", idx.workersCall)
-		}
-	})
-
-	t.Run("returns ErrNoCapacity without scanning full fleet when RequiredNodes are full", func(t *testing.T) {
-		f := fleet{
-			worker("w-remote-free", "gvisor", "node-a", nil, withMaxActors(4)),
-			worker("w-pinned-full", "gvisor", "node-b", nil, withMaxActors(1), assigned("demo", "a")),
-		}
-		idx := newIndexedFleet(f)
-		_, err := New(idx, WithIntn(firstIntn)).Schedule(context.Background(), Constraints{
-			SandboxClass:  "gvisor",
-			RequiredNodes: []string{"node-b"},
-		})
-		if !errors.Is(err, ErrNoCapacity) {
-			t.Fatalf("Schedule() error = %v, want ErrNoCapacity", err)
-		}
-		if idx.workersCall != 0 {
-			t.Errorf("Workers() called %d times, want 0 when RequiredNodes uses WorkersByNode", idx.workersCall)
-		}
-	})
-
-	t.Run("deduplicates repeated RequiredNodes entries", func(t *testing.T) {
-		f := fleet{
-			worker("w-only", "gvisor", "node-b", nil, withMaxActors(4)),
-		}
-		idx := newIndexedFleet(f)
-		intnCalls := 0
-		got, err := New(idx, WithIntn(func(int) int {
-			intnCalls++
-			return 0
-		})).Schedule(context.Background(), Constraints{
-			SandboxClass:  "gvisor",
-			RequiredNodes: []string{"node-b", "node-b"},
-		})
-		if err != nil {
-			t.Fatalf("Schedule() error = %v", err)
-		}
-		if got.GetWorkerPod() != "w-only" {
-			t.Errorf("Schedule() = %q, want w-only", got.GetWorkerPod())
-		}
-		if intnCalls != 0 {
-			t.Errorf("intn called %d times for a single unique candidate, want 0", intnCalls)
-		}
-	})
-
-	t.Run("propagates error when WorkersByNode fails", func(t *testing.T) {
-		idx := newIndexedFleet(fleet{
-			worker("w-b", "gvisor", "node-b", nil),
-		})
-		wantErr := errors.New("worker cache not ready")
-		idx.lookupErr = wantErr
-		_, err := New(idx).Schedule(context.Background(), Constraints{
-			SandboxClass:  "gvisor",
-			RequiredNodes: []string{"node-b"},
-		})
-		if !errors.Is(err, wantErr) {
-			t.Fatalf("Schedule() error = %v, want error wrapping %v", err, wantErr)
-		}
-		if errors.Is(err, ErrNoCapacity) {
-			t.Fatalf("Schedule() error = %v, must not be ErrNoCapacity when cache is not ready", err)
-		}
-	})
-}
-
-type countingSource struct {
-	workers []*ateapi.Worker
-	calls   int
-}
-
-func (c *countingSource) Workers() ([]*ateapi.Worker, error) {
-	c.calls++
-	return c.workers, nil
-}
-
-func TestScheduleSingleWorkersCallOnFallback(t *testing.T) {
-	src := &countingSource{
-		workers: []*ateapi.Worker{
-			worker("w-memory-full", "gvisor", "node-a", nil, withRuntimes(sandboxRuntime("gvisor", "amd64", "old")), assigned("demo", "other")),
-			worker("w-rootfs-free", "gvisor", "node-b", nil, withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
-		},
-	}
-	s := New(src)
-	got, err := s.Schedule(context.Background(), Constraints{
-		SandboxClass:    "gvisor",
-		SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
-		MinFidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
-	})
-	if err != nil {
-		t.Fatalf("Schedule() error = %v", err)
-	}
-	if got.GetWorkerPod() != "w-rootfs-free" {
-		t.Fatalf("Schedule() = %q, want %q", got.GetWorkerPod(), "w-rootfs-free")
-	}
-	if src.calls != 1 {
-		t.Fatalf("Workers() calls = %d, want 1", src.calls)
 	}
 }
