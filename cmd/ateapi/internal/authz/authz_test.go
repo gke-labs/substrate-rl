@@ -571,12 +571,24 @@ func TestAtespacedObjects_NoCollision(t *testing.T) {
 	}
 }
 
-type sqlQueryCounter struct {
-	count atomic.Int64
+// sqlQueryCounter counts SQL queries per caller, not per pool. A query adds
+// to the counter that its context carries (see withSQLCount). OpenFGA keeps
+// goroutines of a Check alive after the Check returns, and their late queries
+// share the pool, so a pool-wide count charges them to whatever runs next.
+type sqlQueryCounter struct{}
+
+type sqlCountKey struct{}
+
+// withSQLCount returns a context whose SQL queries add to the returned counter.
+func withSQLCount(ctx context.Context) (context.Context, *atomic.Int64) {
+	n := &atomic.Int64{}
+	return context.WithValue(ctx, sqlCountKey{}, n), n
 }
 
 func (q *sqlQueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
-	q.count.Add(1)
+	if n, ok := ctx.Value(sqlCountKey{}).(*atomic.Int64); ok {
+		n.Add(1)
+	}
 	return ctx
 }
 
@@ -617,26 +629,28 @@ func TestScopeCheckCache_HitInvalidationExpiryAndIsolation(t *testing.T) {
 	aliceCtx := principal.InjectContext(ctx, principal.PrincipalInfo{ID: "alice", Kind: principal.KindJWT})
 	bobCtx := principal.InjectContext(ctx, principal.PrincipalInfo{ID: "bob", Kind: principal.KindJWT})
 
-	// Warm scope cache on actor-0.
-	if err := auth1.Check(aliceCtx, RelationCanUpdate, ActorObject("team-cache", "actor-0")); err != nil {
+	// Warm scope cache on actor-0. This Check misses the cache, so it must
+	// reach PostgreSQL: that is the control for the zero-query assertion
+	// below, which would pass on anything if the counter did not follow the
+	// Check's context down to the SQL queries.
+	warmCtx, warmQueries := withSQLCount(aliceCtx)
+	if err := auth1.Check(warmCtx, RelationCanUpdate, ActorObject("team-cache", "actor-0")); err != nil {
 		t.Fatalf("initial Check(actor-0) failed: %v", err)
 	}
-	// Let OpenFGA's short-circuited Union branch goroutines from actor-0 unwind
-	// before zeroing the pool-wide SQL counter.
-	for settleDeadline := time.Now().Add(time.Second); tracedPool.Stat().AcquiredConns() > 0 && time.Now().Before(settleDeadline); {
-		time.Sleep(time.Millisecond)
+	if warmQueries.Load() == 0 {
+		t.Fatalf("control: cache-miss Check(actor-0) counted 0 SQL queries, so the per-context counter does not see the Check's queries")
 	}
-	time.Sleep(20 * time.Millisecond)
 
 	// Checks across 50 distinct new actor names in team-cache must be served
-	// entirely from the scope cache with zero PostgreSQL queries.
-	counter.count.Store(0)
+	// entirely from the scope cache with zero PostgreSQL queries. Goroutines
+	// of the actor-0 Check can still be querying; they count against warmCtx.
+	cachedCtx, cachedQueries := withSQLCount(aliceCtx)
 	for i := 1; i <= 50; i++ {
-		if err := auth1.Check(aliceCtx, RelationCanUpdate, ActorObject("team-cache", fmt.Sprintf("actor-%d", i))); err != nil {
+		if err := auth1.Check(cachedCtx, RelationCanUpdate, ActorObject("team-cache", fmt.Sprintf("actor-%d", i))); err != nil {
 			t.Fatalf("cached Check(actor-%d) failed: %v", i, err)
 		}
 	}
-	if got := counter.count.Load(); got != 0 {
+	if got := cachedQueries.Load(); got != 0 {
 		t.Errorf("50 cached distinct-actor Checks executed %d SQL queries, want 0", got)
 	}
 
