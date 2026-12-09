@@ -83,6 +83,7 @@ Any PR that introduces or removes a meaningful delta in core upstream files **mu
 - **Conflict resolution:**
   - Never silently drop upstream bug fixes or security patches when resolving conflicts.
   - If an upstream change supersedes a `FORK-ONLY(substrate-rl)` patch or an `upstream-candidate` commit that was merged upstream, delete the redundant fork code and update [`docs/fork-divergence.md`](fork-divergence.md).
+- **`cla/google` check:** This check fails on sync PRs and on cherry-picks of upstream commits. That failure is expected and does not block the merge. Upstream ([`agent-substrate/substrate`](https://github.com/agent-substrate/substrate)) takes contributions under the Developer Certificate of Origin (`Signed-off-by`), not the Google CLA, so upstream authors from outside Google have no CLA on file. Their commits are already published upstream under Apache 2.0; a sync imports them and adds no new contribution. Reviewers must still confirm that each commit without a CLA is an unmodified upstream commit: a change written for this fork needs the CLA (see [`docs/contributing.md`](contributing.md)).
 
 ---
 
