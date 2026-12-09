@@ -153,14 +153,15 @@ func TestImageSourceEnsure(t *testing.T) {
 		wantReleases: 1,
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
+			var gates *preview.Gates
 			if tc.gateOff {
-				preview.InitForTest(t)
+				gates = preview.NewForTest(t)
 			} else {
-				preview.InitForTest(t, string(preview.GateImageProviderPlugin))
+				gates = preview.NewForTest(t, string(preview.GateImageProviderPlugin))
 			}
 			ctx := t.Context()
 			inst, reader := newTestInstruments(t)
-			images := imageSource{cache: newImageVolumeStore(t), keychain: keychain, authModes: &providerAuthModes{}, instruments: inst}
+			images := imageSource{cache: newImageVolumeStore(t), keychain: keychain, authModes: &providerAuthModes{}, instruments: inst, gates: gates}
 			if tc.cached {
 				if _, err := images.cache.EnsureImage(ctx, ref); err != nil {
 					t.Fatal(err)
@@ -232,7 +233,7 @@ func TestImageSourceEnsure(t *testing.T) {
 // prepareOCIDirectory records the provider's leases in the overlay spec, and
 // returns them when it fails.
 func TestPrepareOCIDirectoryProviderLeases(t *testing.T) {
-	preview.InitForTest(t, string(preview.GateImageProviderPlugin))
+	gates := preview.NewForTest(t, string(preview.GateImageProviderPlugin))
 	useTempNodeDirs(t)
 	host := imageVolumeTestRegistry(t)
 	ref := pushTestImage(t, host+"/app:v1", singleFileLayer(t, "app-bin", "hello"))
@@ -245,7 +246,7 @@ func TestPrepareOCIDirectoryProviderLeases(t *testing.T) {
 	provider.PrepareImageFunc = func(context.Context, *providerclient.PrepareRequest) (*providerclient.PrepareResult, error) {
 		return streamedResult(layerDir), nil
 	}
-	images := imageSource{cache: newImageVolumeStore(t), provider: provider, authModes: &providerAuthModes{}}
+	images := imageSource{cache: newImageVolumeStore(t), provider: provider, authModes: &providerAuthModes{}, gates: gates}
 
 	// Two containers of one actor take a lease each on the same images.
 	for _, ctr := range []string{"app", "sidecar"} {
@@ -294,7 +295,7 @@ func TestPrepareOCIDirectoryProviderLeases(t *testing.T) {
 // once. It does so with the ImageProviderPlugin preview gate off, so turning
 // the gate off does not strand the plugin's leases.
 func TestReleaseProviderLeases(t *testing.T) {
-	preview.InitForTest(t)
+	gates := preview.NewForTest(t)
 	useTempNodeDirs(t)
 	const actorUID = "actor-1"
 	for name, spec := range map[string]*imagecache.OverlaySpec{
@@ -319,7 +320,7 @@ func TestReleaseProviderLeases(t *testing.T) {
 		}
 	}
 	provider := providermock.New("nydus")
-	s := &Atelet{imageProvider: provider}
+	s := &Atelet{imageProvider: provider, previewGates: gates}
 
 	s.releaseProviderLeases(t.Context(), actorUID)
 	var released []string

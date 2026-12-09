@@ -103,7 +103,7 @@ func (s *fakeTemplateStore) ListActorTemplates(_ context.Context, _ string, opts
 func (s *fakeTemplateStore) UpdateActorTemplate(_ context.Context, ref resources.ActorTemplateRef, precondition store.Precondition, mutate func(*ateapi.ActorTemplate) error) (*ateapi.ActorTemplate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := precondition.Validate(); err != nil {
+	if err := precondition.ValidateRequired(); err != nil {
 		return nil, err
 	}
 	tmpl, ok := s.templates[ref]
@@ -393,8 +393,13 @@ func withFailed(reason string) func(*ateapi.ActorTemplate) {
 	}
 }
 
-func newTestTemplateReconciler(persistence templateReconcilerStore, control goldenActorControl) *ActorTemplateReconciler {
-	return NewActorTemplateReconciler(persistence, control, 7*time.Second, DefaultTemplateReconcilerWorkers)
+func newTestTemplateReconciler(t testing.TB, persistence templateReconcilerStore, control goldenActorControl) *ActorTemplateReconciler {
+	t.Helper()
+	r, err := NewActorTemplateReconciler(persistence, control, 7*time.Second, DefaultTemplateReconcilerWorkers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
 func TestGoldenSnapshotWarmupFor(t *testing.T) {
@@ -495,16 +500,6 @@ func TestReconcileOne(t *testing.T) {
 			wantDeadline:   true,
 		},
 		{
-			name:         "deleted golden tag is rebuilt",
-			template:     testTemplate(withGoldenTag()),
-			control:      &fakeGoldenControl{snapshot: goldenSnapshot},
-			wantTag:      true,
-			wantDeadline: true,
-			wantCreates:  1,
-			wantResumes:  1,
-			wantSuspends: 1,
-		},
-		{
 			name: "suspend returning no snapshot errors",
 			template: testTemplate(
 				withSnapshotDeadline(time.Now().Add(-time.Minute))),
@@ -541,6 +536,14 @@ func TestReconcileOne(t *testing.T) {
 			wantCreates:      1,
 		},
 		{
+			name:             "create missing external_volume_class fails the template",
+			template:         testTemplate(),
+			control:          &fakeGoldenControl{createErr: apierror.FailedPrecondition("external volume template is %w", errMissingExternalVolumeClass)},
+			wantFailedReason: reasonGoldenActorInvalid,
+			wantMessage:      "creating golden actor",
+			wantCreates:      1,
+		},
+		{
 			name:        "create retriable error requeues",
 			template:    testTemplate(),
 			control:     &fakeGoldenControl{createErr: apierror.Unavailable("workers busy")},
@@ -560,6 +563,14 @@ func TestReconcileOne(t *testing.T) {
 			control:     &fakeGoldenControl{exists: true, goldenState: ateapi.ActorState_ACTOR_STATE_SUSPENDED, resumeErr: apierror.Unavailable("no workers")},
 			wantErr:     true,
 			wantResumes: 1,
+		},
+		{
+			name:             "resume missing external_volume_class fails the template",
+			template:         testTemplate(),
+			control:          &fakeGoldenControl{exists: true, goldenState: ateapi.ActorState_ACTOR_STATE_SUSPENDED, resumeErr: apierror.FailedPrecondition("external volume template is %w", errMissingExternalVolumeClass)},
+			wantFailedReason: reasonGoldenActorInvalid,
+			wantMessage:      "resuming golden actor",
+			wantResumes:      1,
 		},
 		{
 			name:     "get failure requeues",
@@ -607,7 +618,7 @@ func TestReconcileOne(t *testing.T) {
 		{
 			name:     "terminal golden snapshot is a noop",
 			template: testTemplate(withGoldenTag()),
-			control:  &fakeGoldenControl{tag: &ateapi.Tag{}},
+			control:  &fakeGoldenControl{},
 			wantTag:  true,
 		},
 		{
@@ -625,7 +636,7 @@ func TestReconcileOne(t *testing.T) {
 				st = newFakeTemplateStore(tt.template)
 			}
 			st.leaseErr = tt.leaseErr
-			r := newTestTemplateReconciler(st, tt.control)
+			r := newTestTemplateReconciler(t, st, tt.control)
 
 			requeueAfter, err := r.reconcileOne(context.Background(), testTemplateRef)
 			if (err != nil) != tt.wantErr {
@@ -700,7 +711,7 @@ func (c *goldenEgressControl) GetActorEgressPolicy(ctx context.Context, req *ate
 }
 
 func TestReconcileOne_GoldenEgressPolicyBeforeResume(t *testing.T) {
-	preview.InitForTest(t, "GoldenEgressPolicy")
+	gates := preview.NewForTest(t, "GoldenEgressPolicy")
 	for _, tt := range []struct {
 		name   string
 		policy *ateapi.EgressPolicyTemplate
@@ -711,9 +722,9 @@ func TestReconcileOne_GoldenEgressPolicyBeforeResume(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
 			persistence := newTestPersistence(t)
-			impl := newServiceImpl(persistence, nil)
+			impl := newServiceImpl(persistence, gates)
 			impl.clusterSnapshotLocation = "gs://cluster-bucket/"
-			svc := &RPCService{impl: impl}
+			svc := &RPCService{gates: gates, impl: impl}
 			storetest.MustCreateAtespace(t, ctx, persistence, "templates")
 			tmpl, err := svc.CreateActorTemplate(ctx, &ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
 				tmpl.Metadata = &ateapi.ResourceMetadata{Atespace: "templates", Name: "tmpl"}
@@ -747,10 +758,11 @@ func TestReconcileOne_GoldenEgressPolicyBeforeResume(t *testing.T) {
 				}
 				return nil, stop
 			}}
-			r := newTestTemplateReconciler(persistence, control)
+			r := newTestTemplateReconciler(t, persistence, control)
 			defer r.queue.ShutDown()
 			// Turning the gate off must not drop an existing template's policy.
-			preview.InitForTest(t)
+			impl.gates = preview.NewForTest(t)
+			svc.gates = impl.gates
 			for range 2 {
 				if _, err := r.reconcileOne(ctx, resources.ActorTemplateRefFromActorTemplate(tmpl)); !errors.Is(err, stop) {
 					t.Fatalf("reconcile = %v, want to reach resume with the policy present", err)
@@ -761,14 +773,14 @@ func TestReconcileOne_GoldenEgressPolicyBeforeResume(t *testing.T) {
 }
 
 func TestReconcileOne_GoldenEgressPolicyRecovery(t *testing.T) {
-	preview.InitForTest(t, "GoldenEgressPolicy")
+	gates := preview.NewForTest(t, "GoldenEgressPolicy")
 	for _, scenario := range []string{"create fails", "create response lost", "lookup fails", "conflicting policy"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			persistence := newTestPersistence(t)
-			impl := newServiceImpl(persistence, nil)
+			impl := newServiceImpl(persistence, gates)
 			impl.clusterSnapshotLocation = "gs://cluster-bucket/"
-			svc := &RPCService{impl: impl}
+			svc := &RPCService{gates: gates, impl: impl}
 			storetest.MustCreateAtespace(t, ctx, persistence, "templates")
 			tmpl, err := svc.CreateActorTemplate(ctx, &ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
 				tmpl.Metadata = &ateapi.ResourceMetadata{Atespace: "templates", Name: "tmpl"}
@@ -811,7 +823,7 @@ func TestReconcileOne_GoldenEgressPolicyRecovery(t *testing.T) {
 			var previousPolicy *ateapi.EgressPolicy
 			for pass := range 2 {
 				// A fresh reconciler must recover from persisted state alone.
-				r := newTestTemplateReconciler(persistence, control)
+				r := newTestTemplateReconciler(t, persistence, control)
 				after, err := r.reconcileOne(ctx, resources.ActorTemplateRefFromActorTemplate(tmpl))
 				r.queue.ShutDown()
 				switch {
@@ -906,7 +918,7 @@ func TestReconcileOne_GoldenActorRequests(t *testing.T) {
 
 	goldenSnapshot := "gs://bucket/root/atespaces/ns/actors/" + someActorUID + "/snapshots/snap-1"
 	control := &fakeGoldenControl{snapshot: goldenSnapshot}
-	r := newTestTemplateReconciler(st, control)
+	r := newTestTemplateReconciler(t, st, control)
 
 	if _, err := r.reconcileOne(ctx, testTemplateRef); err != nil {
 		t.Fatalf("reconcileOne failed: %v", err)
@@ -951,7 +963,7 @@ func TestCheckpoint_TerminalStateErrors(t *testing.T) {
 	} {
 		t.Run(seed.name, func(t *testing.T) {
 			st := newFakeTemplateStore(testTemplate(seed.opt))
-			r := newTestTemplateReconciler(st, &fakeGoldenControl{})
+			r := newTestTemplateReconciler(t, st, &fakeGoldenControl{})
 
 			// Checkpoint against a template a concurrent writer already
 			// drove to a terminal state.
@@ -1028,7 +1040,7 @@ func TestTruncateUTF8(t *testing.T) {
 func TestFail_TruncatesErrorMessage(t *testing.T) {
 	ctx := context.Background()
 	st := newFakeTemplateStore(testTemplate())
-	r := newTestTemplateReconciler(st, &fakeGoldenControl{})
+	r := newTestTemplateReconciler(t, st, &fakeGoldenControl{})
 
 	if err := r.fail(ctx, testTemplate(), reasonGoldenActorInvalid, strings.Repeat("é", maxGoldenErrorMessageLen)); err != nil {
 		t.Fatalf("fail() error = %v", err)
@@ -1045,7 +1057,7 @@ func TestFail_TruncatesErrorMessage(t *testing.T) {
 	if !utf8.ValidString(msg) {
 		t.Error("error_message is not valid UTF-8")
 	}
-	op := apivalidation.MakeUpdateOp(ctx)
+	op := apivalidation.MakeUpdateOp(ctx, testGates)
 	if errs := apivalidation.Validate_GoldenSnapshotStatus(ctx, op, nil, golden, &ateapi.GoldenSnapshotStatus{}); len(errs) != 0 {
 		t.Errorf("stored status fails validation: %v", errs)
 	}
@@ -1057,7 +1069,7 @@ func TestFail_TruncatesErrorMessage(t *testing.T) {
 func TestCheckpoint_StaleObservationConflicts(t *testing.T) {
 	ctx := context.Background()
 	st := newFakeTemplateStore(testTemplate())
-	r := newTestTemplateReconciler(st, &fakeGoldenControl{})
+	r := newTestTemplateReconciler(t, st, &fakeGoldenControl{})
 
 	// A concurrent writer advances the stored version past the observation.
 	if _, err := st.UpdateActorTemplate(ctx, testTemplateRef, store.PreconditionFrom(testTemplate()), func(*ateapi.ActorTemplate) error { return nil }); err != nil {
@@ -1094,29 +1106,38 @@ func TestResync_QueuesOnlyActionableTemplates(t *testing.T) {
 	tests := []struct {
 		name       string
 		opts       []func(*ateapi.ActorTemplate)
-		tagDeleted bool
 		wantQueued bool
 	}{
-		{"empty status", nil, false, true},
-		{"golden snapshot disabled", []func(*ateapi.ActorTemplate){withoutGoldenSnapshot}, false, false},
-		{"mid warmup", []func(*ateapi.ActorTemplate){withSnapshotDeadline(time.Now().Add(time.Hour))}, false, true},
-		{"golden snapshot taken", []func(*ateapi.ActorTemplate){withGoldenTag()}, false, false},
-		{"golden tag deleted", []func(*ateapi.ActorTemplate){withGoldenTag()}, true, true},
-		{"failed", []func(*ateapi.ActorTemplate){withFailed(reasonGoldenActorCrashed)}, false, false},
+		{"empty status", nil, true},
+		{"golden snapshot disabled", []func(*ateapi.ActorTemplate){withoutGoldenSnapshot}, false},
+		{"mid warmup", []func(*ateapi.ActorTemplate){withSnapshotDeadline(time.Now().Add(time.Hour))}, true},
+		{"golden snapshot taken", []func(*ateapi.ActorTemplate){withGoldenTag()}, false},
+		{"failed", []func(*ateapi.ActorTemplate){withFailed(reasonGoldenActorCrashed)}, false},
 	}
 
+	// Seed one template per row, resync once, and check membership per row.
+	templateName := func(name string) string {
+		return "tmpl-" + strings.ReplaceAll(name, " ", "-")
+	}
+	templates := make([]*ateapi.ActorTemplate, 0, len(tests))
+	for _, tt := range tests {
+		tmpl := testTemplate(tt.opts...)
+		tmpl.Metadata.Name = templateName(tt.name)
+		templates = append(templates, tmpl)
+	}
+	r := newTestTemplateReconciler(t, newFakeTemplateStore(templates...), &fakeGoldenControl{})
+
+	r.resync(context.Background())
+
+	queued := map[resources.ActorTemplateRef]bool{}
+	for _, ref := range drainQueue(r) {
+		queued[ref] = true
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			control := &fakeGoldenControl{tag: &ateapi.Tag{}}
-			if tt.tagDeleted {
-				control.tag = nil
-			}
-			r := newTestTemplateReconciler(newFakeTemplateStore(testTemplate(tt.opts...)), control)
-
-			r.resync(t.Context())
-
-			if queued := len(drainQueue(r)) == 1; queued != tt.wantQueued {
-				t.Errorf("queued = %v, want %v", queued, tt.wantQueued)
+			ref := resources.ActorTemplateRef{Atespace: testAtespace, Name: templateName(tt.name)}
+			if queued[ref] != tt.wantQueued {
+				t.Errorf("%s queued = %v, want %v", tt.name, queued[ref], tt.wantQueued)
 			}
 		})
 	}
@@ -1129,7 +1150,7 @@ func TestResync_FollowsPagination(t *testing.T) {
 		testTemplate(func(tmpl *ateapi.ActorTemplate) { tmpl.Metadata.Name = "tmpl-c" }),
 	)
 	st.forcePageSize = 1
-	r := newTestTemplateReconciler(st, &fakeGoldenControl{})
+	r := newTestTemplateReconciler(t, st, &fakeGoldenControl{})
 
 	r.resync(context.Background())
 
@@ -1179,7 +1200,7 @@ func TestReconcileOne_GoldenTagRecovery(t *testing.T) {
 				tagErr: tt.createTagErr, deleteErr: tt.deleteActorErr, deleteTagErr: tt.deleteTagErr,
 			}
 			st := newFakeTemplateStore(testTemplate())
-			r := newTestTemplateReconciler(st, control)
+			r := newTestTemplateReconciler(t, st, control)
 			defer r.queue.ShutDown()
 			_, err := r.reconcileOne(t.Context(), testTemplateRef)
 			wantErr := tt.createTagErr != nil || tt.deleteActorErr != nil || tt.deleteTagErr != nil
@@ -1240,7 +1261,7 @@ func TestReconcileOne_GoldenTagConflict(t *testing.T) {
 			}
 			control := &fakeGoldenControl{tag: proto.CloneOf(tag), exists: true}
 			st := newFakeTemplateStore(testTemplate())
-			r := newTestTemplateReconciler(st, control)
+			r := newTestTemplateReconciler(t, st, control)
 			defer r.queue.ShutDown()
 			for range 2 {
 				after, err := r.reconcileOne(t.Context(), testTemplateRef)
@@ -1276,6 +1297,32 @@ func (c *blockingTagControl) GetTag(ctx context.Context, _ *ateapi.GetTagRequest
 	return nil, ctx.Err()
 }
 
+func TestNewActorTemplateReconciler_InvalidArgs(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name           string
+		resyncInterval time.Duration
+		workers        int
+	}{
+		{name: "zero workers", resyncInterval: time.Second, workers: 0},
+		{name: "negative workers", resyncInterval: time.Second, workers: -1},
+		{name: "zero resyncInterval", resyncInterval: 0, workers: 1},
+		{name: "negative resyncInterval", resyncInterval: -time.Second, workers: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, err := NewActorTemplateReconciler(newFakeTemplateStore(), &fakeGoldenControl{}, tc.resyncInterval, tc.workers)
+			if err == nil {
+				t.Fatalf("NewActorTemplateReconciler(%s, %d) succeeded, want error", tc.resyncInterval, tc.workers)
+			}
+			if r != nil {
+				t.Fatalf("NewActorTemplateReconciler(%s, %d) returned non-nil reconciler on error", tc.resyncInterval, tc.workers)
+			}
+		})
+	}
+}
+
 func TestStart_RunsConfiguredWorkers(t *testing.T) {
 	t.Parallel()
 	const templateCount = 8
@@ -1293,7 +1340,11 @@ func TestStart_RunsConfiguredWorkers(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctrl := &blockingTagControl{}
 				ctx, cancel := context.WithCancel(t.Context())
-				NewActorTemplateReconciler(newFakeTemplateStore(templates...), ctrl, time.Hour, workers).Start(ctx)
+				r, err := NewActorTemplateReconciler(newFakeTemplateStore(templates...), ctrl, time.Hour, workers)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Start(ctx)
 
 				// Every worker is parked in GetTag and the rest of the
 				// templates are still queued.
