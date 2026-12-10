@@ -36,6 +36,7 @@ Only a checkpoint edits Divergences, Base, and Checkpoints. On a version branch,
 
 | PR | Description | Kind | Added Date | Upstream | Depends on | Maintainer | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| #29 | `securityContext.procMount` for rootless engines | soft | 2026-12-10 | N/A | N/A | @sunnylovestiramisu | Unmasks microVM `/proc` and `/sys`. Proposed in [issue 4033](https://github.com/agent-substrate/substrate/issues/4033) |
 
 ## Base
 
