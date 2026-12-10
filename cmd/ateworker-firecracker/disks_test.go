@@ -114,18 +114,18 @@ func TestPrepareActorDisksVMDKAndGuestMounts(t *testing.T) {
 		ManifestDigest: "sha256:bbbb",
 	}
 	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{
-		StoreLayers:    []string{"/cache/layers/l1"},
-		ExtraDirs: []string{"/workspace", "/var/run/ate/identity"},
-		VMDK:      vmdkA,
+		StoreLayers: []string{"/cache/layers/l1"},
+		ExtraDirs:   []string{"/workspace", "/var/run/ate/identity"},
+		VMDK:        vmdkA,
 		ImageVolumes: []imagecache.ImageVolumeOverlay{{
-			Name:   "models",
+			Name:        "models",
 			StoreLayers: []string{"/cache/layers/v1"},
-			VMDK:   vmdkVol,
+			VMDK:        vmdkVol,
 		}},
 	})
 	writeFakeBundleSpec(t, dirs, "sidecar", &imagecache.OverlaySpec{
 		StoreLayers: []string{"/cache/layers/l1"},
-		VMDK:   vmdkA,
+		VMDK:        vmdkA,
 	})
 
 	containers := []*ateworkerpb.Container{
@@ -406,7 +406,7 @@ func TestEnsureBundleVMDKSpecAndVerifyDiskImages(t *testing.T) {
 
 	// Overlay spec with image volume missing VMDK fails.
 	writeFakeBundleSpec(t, dirs, "novolvmdk", &imagecache.OverlaySpec{
-		StoreLayers:       []string{"/l1"},
+		StoreLayers:  []string{"/l1"},
 		VMDK:         &imagecache.VMDKSpec{Key: "k", Path: "/p"},
 		ImageVolumes: []imagecache.ImageVolumeOverlay{{Name: "v", StoreLayers: []string{"/vl1"}}},
 	})

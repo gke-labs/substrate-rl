@@ -56,13 +56,13 @@ const (
 var errGuestStopped = errors.New("micro-VM stopped before the kata-agent answered")
 
 type actorBootParams struct {
-	executionUID     string
-	actorRef         resources.ActorRef
-	actorUID         string
-	actorDirs        *ateworkerpb.ActorDirs
-	templateAtespace string
-	templateName     string
-	containers       []*ateworkerpb.Container
+	executionUID      string
+	actorRef          resources.ActorRef
+	actorUID          string
+	actorDirs         *ateworkerpb.ActorDirs
+	templateAtespace  string
+	templateName      string
+	containers        []*ateworkerpb.Container
 	assetPaths        map[string]string
 	egressGateway     *ateworkerpb.EgressGateway
 	size              sizing.SandboxSize
