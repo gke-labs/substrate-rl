@@ -343,7 +343,7 @@ func TestAssembleFirecrackerAssetsLocalBinary(t *testing.T) {
 		"vmlinux":    sha256HexString("fake-kernel-bytes"),
 		"rootfs.img": sha256HexString("fake-rootfs-bytes"),
 	}
-	archive := validKataArchive(t, "ignored-virtiofsd")
+	archive := validKataSubstrateArchive(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-amd64.tar.zst" {
 			_, _ = w.Write(archive)
@@ -393,7 +393,7 @@ func TestAssembleFirecrackerAssetsFromTarGzURLAndRawURL(t *testing.T) {
 	emptyTgz := buildFirecrackerTarGz(t, []tarTestEntry{
 		{name: "release-v1.19.0-x86_64/jailer-v1.19.0-x86_64", typeflag: tar.TypeReg, body: "jailer"},
 	})
-	kataArchive := validKataArchive(t, "ignored-virtiofsd")
+	kataArchive := validKataSubstrateArchive(t)
 	kataHits := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

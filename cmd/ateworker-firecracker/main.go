@@ -97,7 +97,7 @@ func main() {
 		}
 		return
 	}
-	pid1.RunIfPID1()
+	pid1.RunIfPID1(pid1.Options{})
 	pflag.Parse()
 	if *showVersion {
 		fmt.Println(version.String())
@@ -119,7 +119,7 @@ func do(ctx context.Context) error {
 	if err := serverboot.SetLogLevel(*logLevelFlag); err != nil {
 		return err
 	}
-	if err := preview.Init(*previewFlags...); err != nil {
+	if _, err := preview.New(*previewFlags...); err != nil {
 		return fmt.Errorf("invalid --preview: %w", err)
 	}
 	slog.InfoContext(ctx, "ateworker-firecracker booting", slog.String("version", version.Version))

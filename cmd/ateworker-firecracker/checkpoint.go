@@ -355,7 +355,7 @@ func (s *AteWorkerService) relaxActorLeafMemory(
 	if ra != nil {
 		ceiling = ra.memoryBytes
 	}
-	r, err := cgroup.LimitActorLeafGrowth(actorUID, snapshotWriteHeadroom, ceiling, borrowed)
+	r, err := cgroup.LimitActorLeafGrowth(actorUID, max(snapshotWriteHeadroom, borrowed), ceiling)
 	if err != nil {
 		slog.WarnContext(ctx, "Snapshotting without page-cache limit", slog.String("id", actorUID), slog.Any("err", err))
 	}
@@ -373,7 +373,7 @@ func (s *AteWorkerService) writeBackSnapshot(ctx context.Context, actorUID, chec
 			written = append(written, p)
 		}
 	}
-	if err := snapshotcache.StartWriteback(written, func() { s.borrow.Return(borrowed) }); err != nil {
+	if err := snapshotcache.StartWriteback(written, nil, func() { s.borrow.Return(borrowed) }); err != nil {
 		s.borrow.Return(borrowed)
 		slog.WarnContext(ctx, "Failed to start snapshot writeback", slog.String("id", actorUID), slog.Any("err", err))
 	}

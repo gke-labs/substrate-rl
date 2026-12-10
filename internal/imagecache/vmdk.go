@@ -99,7 +99,7 @@ func (s *Store) EnsureBundleVMDK(ctx context.Context, bundlePath string) (*Overl
 func (s *Store) populateOverlayVMDK(ctx context.Context, spec *OverlaySpec) (bool, error) {
 	updated := false
 	if spec.VMDK == nil {
-		vmdk, err := s.EnsureVMDK(ctx, spec.Layers, spec.ExtraDirs)
+		vmdk, err := s.EnsureVMDK(ctx, spec.StoreLayers, spec.ExtraDirs)
 		if err != nil {
 			return false, fmt.Errorf("building rootfs VMDK: %w", err)
 		}
@@ -110,7 +110,7 @@ func (s *Store) populateOverlayVMDK(ctx context.Context, spec *OverlaySpec) (boo
 		if spec.ImageVolumes[i].VMDK != nil {
 			continue
 		}
-		vmdk, err := s.EnsureVMDK(ctx, spec.ImageVolumes[i].Layers, nil)
+		vmdk, err := s.EnsureVMDK(ctx, spec.ImageVolumes[i].StoreLayers, nil)
 		if err != nil {
 			return false, fmt.Errorf("building image volume %q VMDK: %w", spec.ImageVolumes[i].Name, err)
 		}

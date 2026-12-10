@@ -447,7 +447,7 @@ func downloadAndExtractFirecrackerKataAssets(ctx context.Context, kataURL, workD
 		outName     string
 	}{
 		{archivePath: kataKernelSymlink, outName: "vmlinux"},
-		{archivePath: kataRootfsSymlink, outName: "rootfs.img"},
+		{archivePath: kataRootfsImage, outName: "rootfs.img"},
 	} {
 		resolved := resolveKataArchiveLink(links, item.archivePath)
 		if err := installKataAssetFile(workDir, outDir, item.archivePath, resolved, item.outName); err != nil {

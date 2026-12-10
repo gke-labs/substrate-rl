@@ -372,7 +372,7 @@ func TestPrepareOCIBundlesForRuntimeVMDK(t *testing.T) {
 		SandboxClass: "microvm",
 		Assets:       map[string]assetEntry{"cloud-hypervisor": {URL: "https://example/ch"}},
 	}
-	if _, err := s.prepareOCIBundlesForRuntime(t.Context(), "actor-chv", resources.ActorRef{}, spec, chvRec); err != nil {
+	if _, err := s.prepareOCIBundlesForRuntime(t.Context(), "actor-chv", spec, chvRec); err != nil {
 		t.Fatalf("prepareOCIBundlesForRuntime(CHV): %v", err)
 	}
 	chvOverlay, err := imagecache.ReadSpec(ateletpath.OCIBundlePath("actor-chv", "app"))
@@ -387,7 +387,7 @@ func TestPrepareOCIBundlesForRuntimeVMDK(t *testing.T) {
 		SandboxClass: "microvm",
 		Assets:       map[string]assetEntry{"firecracker": {URL: "https://example/fc"}},
 	}
-	if _, err := s.prepareOCIBundlesForRuntime(t.Context(), "actor-fc", resources.ActorRef{}, spec, fcRec); err != nil {
+	if _, err := s.prepareOCIBundlesForRuntime(t.Context(), "actor-fc", spec, fcRec); err != nil {
 		t.Fatalf("prepareOCIBundlesForRuntime(Firecracker): %v", err)
 	}
 	fcOverlay, err := imagecache.ReadSpec(ateletpath.OCIBundlePath("actor-fc", "app"))

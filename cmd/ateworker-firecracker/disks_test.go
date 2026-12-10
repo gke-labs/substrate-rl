@@ -114,17 +114,17 @@ func TestPrepareActorDisksVMDKAndGuestMounts(t *testing.T) {
 		ManifestDigest: "sha256:bbbb",
 	}
 	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{
-		Layers:    []string{"/cache/layers/l1"},
+		StoreLayers:    []string{"/cache/layers/l1"},
 		ExtraDirs: []string{"/workspace", "/var/run/ate/identity"},
 		VMDK:      vmdkA,
 		ImageVolumes: []imagecache.ImageVolumeOverlay{{
 			Name:   "models",
-			Layers: []string{"/cache/layers/v1"},
+			StoreLayers: []string{"/cache/layers/v1"},
 			VMDK:   vmdkVol,
 		}},
 	})
 	writeFakeBundleSpec(t, dirs, "sidecar", &imagecache.OverlaySpec{
-		Layers: []string{"/cache/layers/l1"},
+		StoreLayers: []string{"/cache/layers/l1"},
 		VMDK:   vmdkA,
 	})
 
@@ -230,7 +230,7 @@ func TestCaptureAndRestoreMemoryDisksAndDigestVerification(t *testing.T) {
 	st := newTestDiskStore(t)
 	dirs := makeTestActorDirs(t)
 	vmdk := &imagecache.VMDKSpec{Key: "k1", Path: "/vmdk/k1/image.vmdk", ManifestDigest: "sha256:1111"}
-	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{Layers: []string{"/l1"}, VMDK: vmdk})
+	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{StoreLayers: []string{"/l1"}, VMDK: vmdk})
 
 	containers := []*ateworkerpb.Container{{
 		Name:                   "app",
@@ -272,7 +272,7 @@ func TestCaptureAndRestoreMemoryDisksAndDigestVerification(t *testing.T) {
 
 	// Digest mismatch fails with FailedPrecondition.
 	vmdkChanged := &imagecache.VMDKSpec{Key: "k1", Path: "/vmdk/k1/image.vmdk", ManifestDigest: "sha256:2222"}
-	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{Layers: []string{"/l1"}, VMDK: vmdkChanged})
+	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{StoreLayers: []string{"/l1"}, VMDK: vmdkChanged})
 	_, err = st.prepareActorDisks(context.Background(), dirs, containers, &restoreSource{
 		dir:      dirs.CheckpointDir,
 		fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
@@ -345,7 +345,7 @@ func TestPrepareActorDisksLegacyTarFallback(t *testing.T) {
 	st := newTestDiskStore(t)
 	dirs := makeTestActorDirs(t)
 	vmdk := &imagecache.VMDKSpec{Key: "k1", Path: "/vmdk/k1/image.vmdk", ManifestDigest: "sha256:1111"}
-	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{Layers: []string{"/l1"}, VMDK: vmdk})
+	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{StoreLayers: []string{"/l1"}, VMDK: vmdk})
 
 	// Build legacy CHV tarballs in restoreDir.
 	upperSrc := t.TempDir()
@@ -399,16 +399,16 @@ func TestEnsureBundleVMDKSpecAndVerifyDiskImages(t *testing.T) {
 	}
 
 	// Overlay spec missing VMDK with nil imageStore fails.
-	writeFakeBundleSpec(t, dirs, "novmdk", &imagecache.OverlaySpec{Layers: []string{"/l1"}})
+	writeFakeBundleSpec(t, dirs, "novmdk", &imagecache.OverlaySpec{StoreLayers: []string{"/l1"}})
 	if _, err := st.ensureBundleVMDKSpec(context.Background(), ociBundlePath(dirs, "novmdk")); err == nil {
 		t.Error("expected error when VMDK missing and imageStore is nil")
 	}
 
 	// Overlay spec with image volume missing VMDK fails.
 	writeFakeBundleSpec(t, dirs, "novolvmdk", &imagecache.OverlaySpec{
-		Layers:       []string{"/l1"},
+		StoreLayers:       []string{"/l1"},
 		VMDK:         &imagecache.VMDKSpec{Key: "k", Path: "/p"},
-		ImageVolumes: []imagecache.ImageVolumeOverlay{{Name: "v", Layers: []string{"/vl1"}}},
+		ImageVolumes: []imagecache.ImageVolumeOverlay{{Name: "v", StoreLayers: []string{"/vl1"}}},
 	})
 	if _, err := st.ensureBundleVMDKSpec(context.Background(), ociBundlePath(dirs, "novolvmdk")); err == nil {
 		t.Error("expected error when image volume VMDK missing")

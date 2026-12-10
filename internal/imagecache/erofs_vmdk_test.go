@@ -90,7 +90,7 @@ func makeLayerInPool(t *testing.T, store *Store, entries []testTarEntry) (string
 		t.Fatal(err)
 	}
 	defer root.Close()
-	wh, err := unpackLayer(context.Background(), bytes.NewReader(buf.Bytes()), root)
+	wh, _, err := unpackLayer(context.Background(), bytes.NewReader(buf.Bytes()), root)
 	if err != nil {
 		t.Fatalf("unpackLayer: %v", err)
 	}
@@ -671,10 +671,10 @@ func TestEnsureBundleVMDKAndGCIntegration(t *testing.T) {
 	}
 	if err := WriteSpec(bundleDir, &OverlaySpec{
 		ImageDigest: imgDigest.String(),
-		Layers:      []string{layerDir},
+		StoreLayers: []string{layerDir},
 		ExtraDirs:   []string{"/run/ate"},
 		ImageVolumes: []ImageVolumeOverlay{
-			{Name: "data", ImageDigest: imgDigest.String(), Layers: []string{layerDir}},
+			{Name: "data", ImageDigest: imgDigest.String(), StoreLayers: []string{layerDir}},
 		},
 	}); err != nil {
 		t.Fatal(err)

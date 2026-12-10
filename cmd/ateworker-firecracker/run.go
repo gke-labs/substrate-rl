@@ -30,6 +30,7 @@ import (
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/fc"
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/kata"
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/third_party/kata/agentpb"
+	"go.ate.dev/substrate/internal/ateattr"
 	"go.ate.dev/substrate/internal/ateworker/actornet"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
 	"go.ate.dev/substrate/internal/ateworkervalidation"
@@ -134,7 +135,6 @@ func (s *AteWorkerService) RunWorkload(
 }
 
 type workloadBootRequest interface {
-	GetExecutionUid() string
 	GetAtespace() string
 	GetActorName() string
 	GetActorUid() string
@@ -149,13 +149,12 @@ type workloadBootRequest interface {
 
 func bootParamsFromRequest(req workloadBootRequest) actorBootParams {
 	return actorBootParams{
-		executionUID:     req.GetExecutionUid(),
-		actorRef:         resources.ActorRef{Atespace: req.GetAtespace(), Name: req.GetActorName()},
-		actorUID:         req.GetActorUid(),
-		actorDirs:        req.GetActorDirs(),
-		templateAtespace: req.GetActorTemplateAtespace(),
-		templateName:     req.GetActorTemplateName(),
-		containers:       req.GetSpec().GetContainers(),
+		actorRef:          resources.ActorRef{Atespace: req.GetAtespace(), Name: req.GetActorName()},
+		actorUID:          req.GetActorUid(),
+		actorDirs:         req.GetActorDirs(),
+		templateAtespace:  req.GetActorTemplateAtespace(),
+		templateName:      req.GetActorTemplateName(),
+		containers:        req.GetSpec().GetContainers(),
 		assetPaths:        req.GetRuntimeAssetPaths(),
 		egressGateway:     req.GetEgressGateway(),
 		size:              sizing.FromLimits(req.GetResources().GetLimits()),
@@ -295,7 +294,7 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 	vcpus, memMiB int,
 	disks *actorDisks,
 ) (_ *child.Process, _ string, _ *kata.AgentClient, retErr error) {
-	leaf, err := cgroup.OpenActorLeaf(p.actorUID, p.size.MilliCPU, s.leafMemoryHigh(p.size.MemoryBytes))
+	leaf, err := cgroup.OpenActorLeaf(p.actorUID, p.size.MilliCPU, p.size.CPUWeight(), s.leafMemoryHigh(p.size.MemoryBytes))
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -541,8 +540,8 @@ func (s *AteWorkerService) startActorLogForwarding(
 	a resources.ActorAttribution,
 	streamID, containerName string,
 ) {
-	go s.actorLogger.WrapContainerLogs(kata.NewStdioReader(context.Background(), ac, streamID, streamID, false), a, containerName)
-	go s.actorLogger.WrapContainerLogs(kata.NewStdioReader(context.Background(), ac, streamID, streamID, true), a, containerName)
+	go s.actorLogger.WrapContainerLogs(kata.NewStdioReader(context.Background(), ac, streamID, streamID, false), a, containerName, ateattr.LogIostreamStdout)
+	go s.actorLogger.WrapContainerLogs(kata.NewStdioReader(context.Background(), ac, streamID, streamID, true), a, containerName, ateattr.LogIostreamStderr)
 }
 
 func dialBootedAgent(ctx context.Context, actorUID, vsockPath string, stopped <-chan struct{}) (*kata.AgentClient, error) {

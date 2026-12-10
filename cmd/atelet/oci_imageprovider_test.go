@@ -250,7 +250,7 @@ func TestPrepareOCIDirectoryProviderLeases(t *testing.T) {
 
 	// Two containers of one actor take a lease each on the same images.
 	for _, ctr := range []string{"app", "sidecar"} {
-		if _, _, err := prepareOCIDirectory(t.Context(), images, "actor-1", ctr, ref, volumes, mounts); err != nil {
+		if _, _, err := prepareOCIDirectory(t.Context(), images, nil, "actor-1", ctr, ref, volumes, mounts, false); err != nil {
 			t.Fatalf("prepareOCIDirectory(%s): %v", ctr, err)
 		}
 		spec, err := imagecache.ReadSpec(ateletpath.OCIBundlePath("actor-1", ctr))
@@ -278,7 +278,7 @@ func TestPrepareOCIDirectoryProviderLeases(t *testing.T) {
 		}
 		return res, nil
 	}
-	if _, _, err := prepareOCIDirectory(t.Context(), images, "actor-2", "app", badRef, volumes, mounts); err == nil {
+	if _, _, err := prepareOCIDirectory(t.Context(), images, nil, "actor-2", "app", badRef, volumes, mounts, false); err == nil {
 		t.Fatal("prepareOCIDirectory with a relative WORKDIR succeeded, want an error")
 	}
 	var released []string

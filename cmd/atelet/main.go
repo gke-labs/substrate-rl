@@ -1824,7 +1824,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 			return err
 		}
 		t := time.Now()
-		containerSpecs, err = s.prepareOCIBundles(gctx, actorUID, req.GetSpec())
+		containerSpecs, err = s.prepareOCIBundlesForRuntime(gctx, actorUID, req.GetSpec(), runtimeRec)
 		dBundles = time.Since(t)
 		if err != nil {
 			prepFailedPhase = ateattr.SnapshotPhaseOCIUnpack
@@ -1884,18 +1884,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	// The snapshot kind is recorded once the manifest has been read.
 	op.kind = restoreSnapshotKind(directLocal, sandboxRec)
 
-	// Download the memory snapshot and prepare the sandbox assets + OCI bundle
-	// CONCURRENTLY. They are independent — only the final worker.RestoreWorkload
-	// needs both — so overlapping the GCS download (~0.5s warm) with the asset
-	// fetch + image unpack hides whichever leg is shorter, and on a cold node
-	// (uncached assets + image, ~2.5s unpack) that overlap is large.
-	var assetPaths map[string]string
-	var containerSpecs []*ateworkerpb.ContainerSpec
-	// One per leg: a single field written from both goroutines would race.
-	var downloadErr, prepErr error
-	var prepFailedPhase string
 	restoreCacheMode := snapshotCacheMode(durable, cacheModeForRuntime(runtimeRec))
-	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
 		t := time.Now()
 		defer func() {
@@ -1912,24 +1901,6 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 		// Cache-eligible only when the control plane declared the snapshot
 		// shared; how a hit is served depends on the runtime that consumes it.
 		return s.downloadExternalCheckpoint(gctx, actor, durable.GetSnapshotUri(), checkpointDir, sandboxRec.SnapshotFiles, restoreCacheMode)
-	})
-	g.Go(func() (err error) {
-		defer func() { prepErr = err }()
-		tAssets := time.Now()
-		assetPaths, err = s.ensureSandboxAssets(gctx, runtimeRec, ateletpath.SandboxAssetsDir(actorUID))
-		dAssets = time.Since(tAssets)
-		if err != nil {
-			prepFailedPhase = ateattr.SnapshotPhaseSandboxAssets
-			return err
-		}
-		t := time.Now()
-		containerSpecs, err = s.prepareOCIBundlesForRuntime(gctx, actorUID, req.GetSpec(), runtimeRec)
-		dBundles = time.Since(t)
-		if err != nil {
-			prepFailedPhase = ateattr.SnapshotPhaseOCIUnpack
-			return err
-		}
-		return nil
 	})
 	if err := g.Wait(); err != nil {
 		if isCollateral(err, downloadErr) {
