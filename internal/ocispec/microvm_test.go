@@ -270,6 +270,27 @@ func TestShapeMicroVM_MasksProcAndSys(t *testing.T) {
 	}
 }
 
+// UnmaskedProcMount drops every mask, including the tmpfs over each masked
+// directory: the kernel refuses a new procfs in a user namespace while
+// anything is mounted over the visible one. /sys stays read-only.
+func TestShapeMicroVM_UnmaskedProcMount(t *testing.T) {
+	spec := Build(parityOptions)
+	if err := ShapeMicroVM(spec, MicroVMOptions{ActorDirs: parityActorDirs, ContainerName: "app", UnmaskedProcMount: true}); err != nil {
+		t.Fatalf("ShapeMicroVM() = %v", err)
+	}
+	if len(spec.Linux.MaskedPaths) != 0 || len(spec.Linux.ReadonlyPaths) != 0 {
+		t.Errorf("MaskedPaths = %v, ReadonlyPaths = %v, want both empty", spec.Linux.MaskedPaths, spec.Linux.ReadonlyPaths)
+	}
+	for _, m := range spec.Mounts {
+		if slices.Contains(guestMaskedDirPaths("amd64"), m.Destination) {
+			t.Errorf("mount over masked directory %s = %+v, want none", m.Destination, m)
+		}
+		if m.Destination == "/sys" && !slices.Contains(m.Options, "ro") {
+			t.Errorf("/sys options = %v, want ro", m.Options)
+		}
+	}
+}
+
 func TestGuestMaskedDirPaths(t *testing.T) {
 	for _, tc := range []struct {
 		goarch string

@@ -1860,6 +1860,32 @@ message SecurityContext {
   // +k8s:listType=set
   // +k8s:eachVal=+k8s:minimum=0
   repeated int32 supplemental_groups = 4;
+
+  // proc_mount selects the masks on the container's /proc and /sys, as the
+  // Kubernetes field of the same name does. `PROC_MOUNT_TYPE_UNMASKED` is for
+  // user namespace tools such as rootless container engines, which mount their
+  // own procfs.
+  //
+  // +k8s:optional
+  // +k8s:minimum=0
+  // +k8s:maximum=2 # keep this in sync with the ProcMountType enum
+  ProcMountType proc_mount = 5;
+}
+
+// ProcMountType is the masking of a container's /proc and /sys.
+enum ProcMountType {
+  // Not set. The same as `PROC_MOUNT_TYPE_DEFAULT`.
+  PROC_MOUNT_TYPE_UNSPECIFIED = 0;
+  // Masks and read-only paths like containerd's defaults. On gVisor, its own
+  // procfs and sysfs leave out the masked files instead.
+  PROC_MOUNT_TYPE_DEFAULT = 1;
+  // No masked or read-only paths. /sys stays read-only. The actor's own
+  // kernel is the only kernel exposed: the guest kernel on microVM, the
+  // Sentry on gVisor, where this changes nothing. A root process can then
+  // write the microVM guest's sysctls, which affects the actor's other
+  // containers.
+  PROC_MOUNT_TYPE_UNMASKED = 2;
+  // Keep this in sync with the maximums on fields of this type.
 }
 
 // Capabilities adjusts a container's Linux capabilities relative to the

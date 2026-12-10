@@ -797,6 +797,17 @@ func TestValidateActorTemplate(t *testing.T) {
 		},
 		want: field.ErrorList{field.Required(field.NewPath("containers").Index(0).Child("security_context", "run_as_user"), "").WithOrigin("dependentRequired")},
 	}, {
+		name: "security_context proc_mount unmasked",
+		mutate: func(tmpl *ateapi.ActorTemplate) {
+			tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED}
+		},
+	}, {
+		name: "security_context proc_mount out of range",
+		mutate: func(tmpl *ateapi.ActorTemplate) {
+			tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType(3)}
+		},
+		want: field.ErrorList{field.Invalid(field.NewPath("containers").Index(0).Child("security_context", "proc_mount"), nil, "").WithOrigin("maximum")},
+	}, {
 		name: "run_as_user 0 is root",
 		mutate: func(tmpl *ateapi.ActorTemplate) {
 			tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{RunAsUser: proto.Int32(0), RunAsGroup: proto.Int32(0), SupplementalGroups: []int32{0}}

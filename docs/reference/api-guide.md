@@ -342,7 +342,7 @@ Each entry in `containers` describes one process to run in the actor's sandbox.
 | `env` | `[]EnvVar` | Optional. Literal `value` entries. |
 | `wakeupProbe` | `WakeupProbe` | Optional. HTTP wakeup probe — see [Container Wakeup Probe](#container-wakeup-probe-wakeupprobe). |
 | `volumeMounts` | `[]VolumeMount` | Optional. Mounts a `volumes` entry (e.g. `durableDir`) into this container. |
-| `securityContext` | `SecurityContext` | Optional. Security settings for the container process — see [Container User](#container-user-securitycontextrunasuser) and [Container Capabilities](#container-capabilities-securitycontextcapabilities). |
+| `securityContext` | `SecurityContext` | Optional. Security settings for the container process — see [Container User](#container-user-securitycontextrunasuser), [Container Capabilities](#container-capabilities-securitycontextcapabilities) and [Proc Mount](#proc-mount-securitycontextprocmount). |
 | `resources` | `ResourceRequirements` | Optional. Compute limits for this container (`limits.cpuMillicores` and `limits.memoryBytes`), enforced inside the actor's sandbox. `requests` is rejected on containers. See [Per-container limits](#per-container-limits). |
 
 `command` and `args` resolve against the container image's `ENTRYPOINT`/`CMD` the same way [Kubernetes Pod `command`/`args`](https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/) resolve against `ENTRYPOINT`/`CMD`. If the resolved argv is empty — the image sets neither `ENTRYPOINT` nor `CMD`, and the container sets neither `command` nor `args` — `Run`/`Restore` fails.
@@ -401,6 +401,24 @@ A container running as root has that set as its effective capabilities. A contai
 - **Image files owned by other users.** Image files keep the owner their image's layers record, as under containerd. A container running as its image's `USER` can use what the image gave that user, for example after `RUN chown -R app:app /app` and `USER app`. A container running as root, because its image sets no `USER` or `USER root`, has no `DAC_OVERRIDE` by default. On a file or directory another user owns, it gets only what the permission bits grant to others. Add `DAC_OVERRIDE` if it reads or writes such files.
 
 The sandbox — gVisor or microVM — remains the isolation boundary; capabilities constrain the workload *inside* it.
+
+### Proc Mount (`securityContext.procMount`)
+
+`procMount` mirrors the Kubernetes field of the same name.
+
+| Value | Effect |
+| :--- | :--- |
+| unset or `PROC_MOUNT_TYPE_DEFAULT` | On microVM, the container gets containerd's default masked paths (such as `/proc/kcore` and `/sys/firmware`) and read-only paths (such as `/proc/sys`). gVisor's own procfs and sysfs leave those files out and keep most of `/proc/sys` read-only. |
+| `PROC_MOUNT_TYPE_UNMASKED` | No masked or read-only paths. `/sys` stays read-only. Nothing changes on gVisor. |
+
+`PROC_MOUNT_TYPE_UNMASKED` is for tools that create a user namespace and mount their own procfs, such as rootless Docker or Podman. The kernel refuses that mount while anything is mounted over the container's `/proc`. It adds no capabilities and no devices.
+
+Kubernetes allows `Unmasked` only in a user namespace, because there the container shares the node's kernel. In Substrate the exposed kernel is the actor's own: the guest kernel on microVM, the Sentry on gVisor. On microVM a root process with `PROC_MOUNT_TYPE_UNMASKED` can still write the guest's sysctls, which affects every container in the actor. Run such containers as a non-root user where possible.
+
+```yaml
+securityContext:
+  procMount: PROC_MOUNT_TYPE_UNMASKED
+```
 
 ### Per-container limits
 

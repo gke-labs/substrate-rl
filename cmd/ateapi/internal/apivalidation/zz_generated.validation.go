@@ -9675,6 +9675,40 @@ func Validate_SecurityContext(
 		errs = append(errs, fn(fldPath.Child("supplemental_groups"), obj.SupplementalGroups, oldVal, oldObj != nil)...)
 	}
 
+	{ // field v1.SecurityContext.ProcMount
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *v1.ProcMountType,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			if e := validate.Maximum(ctx, op, fldPath, obj, oldObj, 2); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.Minimum(ctx, op, fldPath, obj, oldObj, 0); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1.SecurityContext) *v1.ProcMountType {
+				return &oldObj.ProcMount
+			})
+		errs = append(errs, fn(fldPath.Child("proc_mount"), &obj.ProcMount, oldVal, oldObj != nil)...)
+	}
+
 	return errs
 }
 

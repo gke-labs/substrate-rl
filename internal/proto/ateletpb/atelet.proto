@@ -934,6 +934,10 @@ message SecurityContext {
   // +k8s:listType=set
   // +k8s:eachVal=+k8s:minimum=0
   repeated int32 supplemental_groups = 4;
+
+  // unmasked_proc_mount drops the masked and read-only paths, for the
+  // template's proc_mount UNMASKED.
+  bool unmasked_proc_mount = 5;
 }
 
 // Capabilities adjusts a container's Linux capabilities relative to the default

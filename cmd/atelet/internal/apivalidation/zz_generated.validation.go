@@ -3592,6 +3592,7 @@ func Validate_SecurityContext(
 		errs = append(errs, fn(fldPath.Child("supplemental_groups"), obj.SupplementalGroups, oldVal, oldObj != nil)...)
 	}
 
+	// field ateletpb.SecurityContext.UnmaskedProcMount has no validation
 	return errs
 }
 

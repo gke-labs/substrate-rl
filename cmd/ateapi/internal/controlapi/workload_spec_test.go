@@ -533,6 +533,17 @@ func TestWorkloadSpecFromActorTemplatePropagatesSecurityContext(t *testing.T) {
 				Image:           "fifth",
 				SecurityContext: &ateapi.SecurityContext{RunAsUser: proto.Int32(0)},
 			},
+			{
+				Name:            "unmasked",
+				Image:           "sixth",
+				SecurityContext: &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED},
+			},
+			{
+				// DEFAULT keeps the masks, so nothing is put on the wire.
+				Name:            "default-proc-mount",
+				Image:           "seventh",
+				SecurityContext: &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_DEFAULT},
+			},
 		},
 	}, nil, nil)
 	if err != nil {
@@ -572,6 +583,15 @@ func TestWorkloadSpecFromActorTemplatePropagatesSecurityContext(t *testing.T) {
 				Name:            "root",
 				Image:           "fifth",
 				SecurityContext: &ateletpb.SecurityContext{RunAsUser: proto.Int32(0)},
+			},
+			{
+				Name:            "unmasked",
+				Image:           "sixth",
+				SecurityContext: &ateletpb.SecurityContext{UnmaskedProcMount: true},
+			},
+			{
+				Name:  "default-proc-mount",
+				Image: "seventh",
 			},
 		},
 	}

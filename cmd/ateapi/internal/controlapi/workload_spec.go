@@ -238,6 +238,7 @@ func toAteletSecurityContext(in *ateapi.SecurityContext) *ateletpb.SecurityConte
 		RunAsUser:          in.RunAsUser,
 		RunAsGroup:         in.RunAsGroup,
 		SupplementalGroups: in.GetSupplementalGroups(),
+		UnmaskedProcMount:  in.GetProcMount() == ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED,
 	}
 	if caps := in.GetCapabilities(); len(caps.GetAdd()) > 0 || len(caps.GetDrop()) > 0 {
 		out.Capabilities = &ateletpb.Capabilities{
