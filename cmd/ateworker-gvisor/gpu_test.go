@@ -1,0 +1,538 @@
+//go:build linux
+
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/opencontainers/runtime-spec/specs-go"
+
+	"go.ate.dev/substrate/internal/ocispec"
+	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+)
+
+// testCDISpec is the shape of what `nvidia-ctk cdi generate` writes for a pod
+// with one GPU: device nodes with no numbers, the same nodes repeated in the
+// per-index device and in "all", driver mounts from under the driver root,
+// and hooks. DRIVER_ROOT is replaced with the test's driver root.
+const testCDISpec = `{
+  "cdiVersion": "0.5.0",
+  "kind": "nvidia.com/gpu",
+  "devices": [
+    {"name": "0", "containerEdits": {"deviceNodes": [{"path": "/dev/nvidia0"}]}},
+    {"name": "all", "containerEdits": {"deviceNodes": [{"path": "/dev/nvidia0"}]}}
+  ],
+  "containerEdits": {
+    "env": ["NVIDIA_CTK_LIBCUDA_DIR=/usr/local/nvidia/lib64"],
+    "deviceNodes": [
+      {"path": "/dev/nvidiactl"},
+      {"path": "/dev/nvidia-uvm"}
+    ],
+    "mounts": [
+      {"hostPath": "DRIVER_ROOT/lib64/libcuda.so.580.65.06", "containerPath": "/usr/local/nvidia/lib64/libcuda.so.580.65.06",
+       "options": ["ro", "nosuid", "nodev", "bind"]},
+      {"hostPath": "DRIVER_ROOT/bin/nvidia-smi", "containerPath": "/usr/local/nvidia/bin/nvidia-smi",
+       "options": ["ro", "nosuid", "nodev", "bind"]}
+    ],
+    "hooks": [
+      {"hookName": "createContainer", "path": "/usr/bin/nvidia-cdi-hook",
+       "args": ["nvidia-cdi-hook", "create-symlinks", "--link", "libcuda.so.1::/usr/local/nvidia/lib64/libcuda.so"]},
+      {"hookName": "createContainer", "path": "/usr/bin/nvidia-cdi-hook",
+       "args": ["nvidia-cdi-hook", "update-ldcache", "--folder", "/usr/local/nvidia/lib64"]}
+    ]
+  }
+}`
+
+// testNvidiaDevices are the host numbers of the NVIDIA device nodes of the
+// test pod. No such node exists where the tests run.
+var testNvidiaDevices = map[string][2]int64{
+	"/dev/nvidia0":    {195, 0},
+	"/dev/nvidiactl":  {195, 255},
+	"/dev/nvidia-uvm": {511, 0},
+}
+
+// gpuFixture is a GPU worker's view of its pod, under a temporary directory.
+type gpuFixture struct {
+	// deviceGlob matches the pod's GPU device nodes.
+	deviceGlob string
+	// toolkitDir holds a fake nvidia-ctk that writes the fixture's CDI spec.
+	toolkitDir string
+	// driverRoot holds the driver files that the CDI spec mounts.
+	driverRoot string
+	// specDir is where the worker writes the CDI spec.
+	specDir string
+	// ctkArgs records the arguments of each nvidia-ctk run, one per line.
+	ctkArgs string
+}
+
+// newGPUFixture makes a pod with one GPU whose nvidia-ctk writes cdiSpec, with
+// DRIVER_ROOT replaced.
+func newGPUFixture(t *testing.T, cdiSpec string) *gpuFixture {
+	t.Helper()
+	dir := t.TempDir()
+	f := &gpuFixture{
+		deviceGlob: filepath.Join(dir, "dev", "nvidia[0-9]*"),
+		toolkitDir: filepath.Join(dir, "toolkit"),
+		driverRoot: filepath.Join(dir, "driver"),
+		specDir:    filepath.Join(dir, "cdi"),
+		ctkArgs:    filepath.Join(dir, "ctk-args"),
+	}
+	write := func(path, content string, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The device plugin can assign any index, not only 0.
+	write(filepath.Join(dir, "dev", "nvidia2"), "", 0o644)
+	write(filepath.Join(f.driverRoot, "lib64", "libcuda.so.580.65.06"), "not an ELF file", 0o644)
+	write(filepath.Join(f.driverRoot, "bin", "nvidia-smi"), "", 0o755)
+	source := filepath.Join(dir, "spec.json")
+	write(source, strings.ReplaceAll(cdiSpec, "DRIVER_ROOT", f.driverRoot), 0o644)
+	write(filepath.Join(f.toolkitDir, "nvidia-ctk"), fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %q
+out=""
+for a in "$@"; do
+	case "$a" in --output=*) out="${a#--output=}" ;; esac
+done
+cat %q > "$out"
+`, f.ctkArgs, source), 0o755)
+	return f
+}
+
+// gpuSupport returns the GPU support of a worker in the fixture's pod that
+// runs with the given preview gates. Nil when the worker passes no GPU.
+func (f *gpuFixture) gpuSupport(t *testing.T, gates ...string) *gpuSupport {
+	t.Helper()
+	g := newGPUSupport(t.Context(), preview.NewForTest(t, gates...), f.deviceGlob)
+	if g == nil {
+		return nil
+	}
+	g.toolkitDir = f.toolkitDir
+	g.driverRoot = f.driverRoot
+	g.specDir = f.specDir
+	g.statDevice = func(path string) (int64, int64, error) {
+		n, ok := testNvidiaDevices[path]
+		if !ok {
+			return 0, 0, os.ErrNotExist
+		}
+		return n[0], n[1], nil
+	}
+	return g
+}
+
+// gpuTestRunsc returns a runsc for an actor with one application container,
+// "app", whose image sets NVIDIA_VISIBLE_DEVICES as CUDA images do. The bundle
+// of the container exists, as atelet makes it.
+func gpuTestRunsc(t *testing.T, gpu *gpuSupport) *runsc {
+	t.Helper()
+	root := t.TempDir()
+	actorDirs := &ateworkerpb.ActorDirs{RootDir: root, OciBundleDir: filepath.Join(root, "bundles")}
+	if err := os.MkdirAll(filepath.Join(ociBundlePath(actorDirs, "app"), "rootfs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return &runsc{
+		path:      "/usr/bin/runsc",
+		actorUID:  "uid-a",
+		actorDirs: actorDirs,
+		containers: []*ateworkerpb.Container{{Name: "app", ContainerSpec: &ateworkerpb.ContainerSpec{
+			Args: []string{"/app", "serve"},
+			Env:  []string{"PATH=/usr/bin", "NVIDIA_VISIBLE_DEVICES=all"},
+		}}},
+		flags: mustFlagStore(t),
+		gpu:   gpu,
+	}
+}
+
+// readBundleSpec returns the raw and the parsed OCI spec of a container.
+func readBundleSpec(t *testing.T, r *runsc, containerName string) ([]byte, *specs.Spec) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(ociBundlePath(r.actorDirs, containerName), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec specs.Spec
+	if err := json.Unmarshal(b, &spec); err != nil {
+		t.Fatal(err)
+	}
+	return b, &spec
+}
+
+// runscArgLists returns the argument list of every runsc command the worker
+// runs for an actor, by a name for the command.
+func runscArgLists(r *runsc) map[string][]string {
+	return map[string][]string{
+		"create sandbox":  r.createArgs(ocispec.SandboxID, nil),
+		"create app":      r.createArgs("app", nil),
+		"restore sandbox": r.restoreArgs(ocispec.SandboxID, "/snap"),
+		"restore app":     r.restoreArgs("app", "/snap"),
+		"start":           r.buildArgs("start", "app"),
+		"checkpoint":      r.checkpointArgs(ocispec.SandboxID, "/snap", []string{"/data"}),
+		"fscheckpoint":    r.fsCheckpointArgs("app", "/snap", []string{"/data"}),
+		"delete":          r.buildArgs("delete", "", ocispec.SandboxID, "app"),
+		"kill":            r.buildArgs("kill", "", "app", "TERM"),
+		"wait":            r.buildArgs("wait", "app"),
+		"wait restore":    r.buildArgs("wait", ocispec.SandboxID, "-restore"),
+		"wait fsrestore":  r.buildArgs("wait", "app", "-fsrestore"),
+		"state":           r.buildArgs("state", "app"),
+	}
+}
+
+// hasGPUEdits reports whether an OCI spec carries anything GPU injection adds.
+func hasGPUEdits(spec *specs.Spec) bool {
+	if spec.Hooks != nil {
+		return true
+	}
+	if spec.Linux != nil && (len(spec.Linux.Devices) > 0 ||
+		(spec.Linux.Resources != nil && len(spec.Linux.Resources.Devices) > 0)) {
+		return true
+	}
+	return slices.ContainsFunc(spec.Mounts, func(m specs.Mount) bool {
+		return strings.Contains(m.Destination, "nvidia")
+	})
+}
+
+// With the ActorGPUs gate off, a worker whose pod holds a GPU behaves as one
+// with no GPU: the same runsc arguments and the same OCI specs.
+func TestGPUGateOff(t *testing.T) {
+	f := newGPUFixture(t, testCDISpec)
+	if devices, _ := filepath.Glob(f.deviceGlob); len(devices) == 0 {
+		t.Fatal("the fixture pod has no GPU device node, so this test checks nothing")
+	}
+	gpu := f.gpuSupport(t)
+	if gpu != nil {
+		t.Errorf("newGPUSupport() = %+v with the ActorGPUs gate off, want nil", gpu)
+	}
+
+	gated, plain := gpuTestRunsc(t, gpu), gpuTestRunsc(t, nil)
+	plain.actorDirs = gated.actorDirs
+	gatedArgs := runscArgLists(gated)
+	for name, want := range runscArgLists(plain) {
+		if got := gatedArgs[name]; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s args = %v, want %v as on a worker with no GPU", name, got, want)
+		}
+		if slices.Contains(gatedArgs[name], "--nvproxy") {
+			t.Errorf("%s args = %v, want no --nvproxy with the gate off", name, gatedArgs[name])
+		}
+	}
+
+	for _, name := range []string{ocispec.SandboxID, "app"} {
+		if err := plain.writeSpec(name); err != nil {
+			t.Fatalf("writeSpec(%q) = %v", name, err)
+		}
+		want, _ := readBundleSpec(t, plain, name)
+		if err := gated.prepareBundle(t.Context(), name); err != nil {
+			t.Fatalf("prepareBundle(%q) = %v", name, err)
+		}
+		got, spec := readBundleSpec(t, gated, name)
+		if string(got) != string(want) {
+			t.Errorf("%s OCI spec with the gate off:\n%s\nwant the spec of a worker with no GPU:\n%s", name, got, want)
+		}
+		if hasGPUEdits(spec) {
+			t.Errorf("%s OCI spec has GPU devices, mounts or hooks with the gate off:\n%s", name, got)
+		}
+	}
+	if _, err := os.Stat(f.ctkArgs); err == nil {
+		t.Error("nvidia-ctk ran with the gate off")
+	}
+}
+
+// A worker with the gate on and no GPU assigned to its pod passes none.
+func TestGPUSupportNeedsDevice(t *testing.T) {
+	f := newGPUFixture(t, testCDISpec)
+	if g := newGPUSupport(t.Context(), preview.NewForTest(t, string(preview.GateActorGPUs)), filepath.Join(t.TempDir(), "nvidia[0-9]*")); g != nil {
+		t.Errorf("newGPUSupport() = %+v with no GPU device node, want nil", g)
+	}
+	// The control nodes alone are not a GPU.
+	ctlOnly := t.TempDir()
+	for _, name := range []string{"nvidiactl", "nvidia-uvm"} {
+		if err := os.WriteFile(filepath.Join(ctlOnly, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if g := newGPUSupport(t.Context(), preview.NewForTest(t, string(preview.GateActorGPUs)), filepath.Join(ctlOnly, "nvidia[0-9]*")); g != nil {
+		t.Errorf("newGPUSupport() = %+v with only control device nodes, want nil", g)
+	}
+	if g := f.gpuSupport(t, string(preview.GateActorGPUs)); g == nil {
+		t.Error("newGPUSupport() = nil with the gate on and /dev/nvidia2 present, want GPU support")
+	}
+}
+
+// With the gate on, the OCI spec of an application container has the NVIDIA
+// device nodes with the host's numbers, the driver mounts, the env and the
+// allowlisted hooks. The sandbox (pause) container has none of them.
+func TestGPUInjectedIntoAppContainerOnly(t *testing.T) {
+	f := newGPUFixture(t, testCDISpec)
+	gpu := f.gpuSupport(t, string(preview.GateActorGPUs))
+	if gpu == nil {
+		t.Fatal("newGPUSupport() = nil with the gate on and a GPU")
+	}
+	r := gpuTestRunsc(t, gpu)
+
+	for _, name := range []string{ocispec.SandboxID, "app"} {
+		if err := r.prepareBundle(t.Context(), name); err != nil {
+			t.Fatalf("prepareBundle(%q) = %v", name, err)
+		}
+	}
+
+	raw, sandbox := readBundleSpec(t, r, ocispec.SandboxID)
+	if hasGPUEdits(sandbox) {
+		t.Errorf("sandbox OCI spec has GPU devices, mounts or hooks:\n%s", raw)
+	}
+
+	raw, app := readBundleSpec(t, r, "app")
+	wantDevices := []specs.LinuxDevice{
+		{Path: "/dev/nvidiactl", Type: "c", Major: 195, Minor: 255},
+		{Path: "/dev/nvidia-uvm", Type: "c", Major: 511, Minor: 0},
+		{Path: "/dev/nvidia0", Type: "c", Major: 195, Minor: 0},
+	}
+	if !reflect.DeepEqual(app.Linux.Devices, wantDevices) {
+		t.Errorf("app devices = %+v, want %+v", app.Linux.Devices, wantDevices)
+	}
+	var allowed []string
+	for _, d := range app.Linux.Resources.Devices {
+		if !d.Allow || d.Major == nil || d.Minor == nil {
+			t.Errorf("app device cgroup rule = %+v, want an allow rule with numbers", d)
+			continue
+		}
+		allowed = append(allowed, fmt.Sprintf("%s %d:%d %s", d.Type, *d.Major, *d.Minor, d.Access))
+	}
+	if want := []string{"c 195:255 rwm", "c 511:0 rwm", "c 195:0 rwm"}; !reflect.DeepEqual(allowed, want) {
+		t.Errorf("app device cgroup rules = %v, want %v", allowed, want)
+	}
+
+	for _, want := range []specs.Mount{
+		{
+			Destination: "/usr/local/nvidia/lib64/libcuda.so.580.65.06", Type: "bind",
+			Source:  filepath.Join(f.driverRoot, "lib64", "libcuda.so.580.65.06"),
+			Options: []string{"ro", "nosuid", "nodev", "bind"},
+		},
+		{
+			Destination: "/usr/local/nvidia/bin/nvidia-smi", Type: "bind",
+			Source:  filepath.Join(f.driverRoot, "bin", "nvidia-smi"),
+			Options: []string{"ro", "nosuid", "nodev", "bind"},
+		},
+	} {
+		if !slices.ContainsFunc(app.Mounts, func(m specs.Mount) bool { return reflect.DeepEqual(m, want) }) {
+			t.Errorf("app mounts lack %+v:\n%s", want, raw)
+		}
+	}
+
+	wantEnv := []string{
+		"PATH=/usr/bin",
+		"NVIDIA_CTK_LIBCUDA_DIR=/usr/local/nvidia/lib64",
+		"LD_LIBRARY_PATH=" + filepath.Join(f.driverRoot, "lib64"),
+	}
+	if !reflect.DeepEqual(app.Process.Env, wantEnv) {
+		t.Errorf("app env = %v, want %v", app.Process.Env, wantEnv)
+	}
+
+	// update-ldcache is outside the allowlist. The hook runs from the worker's
+	// toolkit mount, not from the path in the CDI spec.
+	hook := filepath.Join(f.toolkitDir, "nvidia-cdi-hook")
+	wantHooks := &specs.Hooks{CreateContainer: []specs.Hook{{
+		Path: hook,
+		Args: []string{hook, "create-symlinks", "--link", "libcuda.so.1::/usr/local/nvidia/lib64/libcuda.so"},
+	}}}
+	if !reflect.DeepEqual(app.Hooks, wantHooks) {
+		t.Errorf("app hooks = %+v, want %+v", app.Hooks, wantHooks)
+	}
+
+	// The spec is written again on restore; the result must be the same.
+	if err := r.prepareBundle(t.Context(), "app"); err != nil {
+		t.Fatalf("second prepareBundle(app) = %v", err)
+	}
+	if again, _ := readBundleSpec(t, r, "app"); string(again) != string(raw) {
+		t.Errorf("app OCI spec changed on the second write:\n%s\nfirst:\n%s", again, raw)
+	}
+
+	// nvidia-ctk runs once per worker, against the pod's driver.
+	b, err := os.ReadFile(f.ctkArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantArgs := fmt.Sprintf("cdi generate --format=json --library-search-path=%s --output=%s\n",
+		filepath.Join(f.driverRoot, "lib64"), filepath.Join(f.specDir, cdiSpecFile))
+	if string(b) != wantArgs {
+		t.Errorf("nvidia-ctk runs:\n%swant one:\n%s", b, wantArgs)
+	}
+}
+
+// --nvproxy goes on the commands that boot a sentry or add a container to it,
+// create and restore, and on no other.
+func TestNvproxyOnCreateAndRestoreOnly(t *testing.T) {
+	f := newGPUFixture(t, testCDISpec)
+	gpu := f.gpuSupport(t, string(preview.GateActorGPUs))
+	if gpu == nil {
+		t.Fatal("newGPUSupport() = nil with the gate on and a GPU")
+	}
+	withGPU, without := gpuTestRunsc(t, gpu), gpuTestRunsc(t, nil)
+	without.actorDirs = withGPU.actorDirs
+	plainArgs := runscArgLists(without)
+
+	wantNvproxy := map[string]bool{"create sandbox": true, "create app": true, "restore sandbox": true, "restore app": true}
+	for name, args := range runscArgLists(withGPU) {
+		if n := len(args) - len(slices.DeleteFunc(slices.Clone(args), func(a string) bool { return a == "--nvproxy" })); n > 0 != wantNvproxy[name] || n > 1 {
+			t.Errorf("%s args = %v have --nvproxy %d times, want it: %v", name, args, n, wantNvproxy[name])
+		}
+		if !wantNvproxy[name] {
+			if !reflect.DeepEqual(args, plainArgs[name]) {
+				t.Errorf("%s args = %v, want %v as on a worker with no GPU", name, args, plainArgs[name])
+			}
+			continue
+		}
+		// A global flag: it precedes -root and the command.
+		if slices.Index(args, "--nvproxy") > slices.Index(args, "-root") {
+			t.Errorf("%s args = %v, want --nvproxy among the global flags", name, args)
+		}
+		rest := slices.DeleteFunc(slices.Clone(args), func(a string) bool { return a == "--nvproxy" })
+		if !reflect.DeepEqual(rest, plainArgs[name]) {
+			t.Errorf("%s args without --nvproxy = %v, want %v as on a worker with no GPU", name, rest, plainArgs[name])
+		}
+	}
+	for name, args := range plainArgs {
+		if slices.Contains(args, "--nvproxy") {
+			t.Errorf("%s args = %v on a worker with no GPU, want no --nvproxy", name, args)
+		}
+	}
+}
+
+// A CDI spec may mount host paths only from under the driver root. One that
+// names a path outside it fails the container, through the worker's own call
+// into cdiinject.
+func TestGPUInjectionRejectsHostPathOutsideDriverRoot(t *testing.T) {
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret")
+	if err := os.WriteFile(secret, []byte("s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const mounts = `"mounts": [`
+	withMount := func(hostPath string) string {
+		return strings.Replace(testCDISpec, mounts,
+			fmt.Sprintf(`%s{"hostPath": %q, "containerPath": "/usr/local/nvidia/lib64/libextra.so.1"},`, mounts, hostPath), 1)
+	}
+
+	for _, tc := range []struct {
+		name string
+		// spec builds the CDI spec for the fixture's driver root.
+		spec    func(t *testing.T, driverRoot string) string
+		wantErr string
+	}{
+		{
+			name:    "path outside the driver root",
+			spec:    func(*testing.T, string) string { return withMount(secret) },
+			wantErr: "is not under any allowed host directory",
+		},
+		{
+			name: "dot-dot out of the driver root",
+			spec: func(*testing.T, string) string {
+				return withMount("DRIVER_ROOT/../" + filepath.Base(outside) + "/secret")
+			},
+			wantErr: "must be a clean absolute path",
+		},
+		{
+			name: "symlink out of the driver root",
+			spec: func(t *testing.T, driverRoot string) string {
+				if err := os.Symlink(secret, filepath.Join(driverRoot, "lib64", "libescape.so.1")); err != nil {
+					t.Fatal(err)
+				}
+				return withMount("DRIVER_ROOT/lib64/libescape.so.1")
+			},
+			wantErr: "invalid in allowed dir",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The fake nvidia-ctk reads the spec when it runs, so the fixture's
+			// driver root can be known before the spec is written.
+			f := newGPUFixture(t, testCDISpec)
+			spec := strings.ReplaceAll(tc.spec(t, f.driverRoot), "DRIVER_ROOT", f.driverRoot)
+			if err := os.WriteFile(filepath.Join(filepath.Dir(f.toolkitDir), "spec.json"), []byte(spec), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gpu := f.gpuSupport(t, string(preview.GateActorGPUs))
+			if gpu == nil {
+				t.Fatal("newGPUSupport() = nil with the gate on and a GPU")
+			}
+			r := gpuTestRunsc(t, gpu)
+			err := r.prepareBundle(t.Context(), "app")
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("prepareBundle(app) = %v, want an error with %q", err, tc.wantErr)
+			}
+			// What is left on disk is the spec with no GPU, and runsc never runs.
+			if raw, left := readBundleSpec(t, r, "app"); hasGPUEdits(left) {
+				t.Errorf("app OCI spec has GPU edits after a rejected CDI spec:\n%s", raw)
+			}
+		})
+	}
+}
+
+// A failed nvidia-ctk run fails the container and is tried again for the next.
+func TestGPUSpecGenerationFailureIsRetried(t *testing.T) {
+	f := newGPUFixture(t, testCDISpec)
+	gpu := f.gpuSupport(t, string(preview.GateActorGPUs))
+	if gpu == nil {
+		t.Fatal("newGPUSupport() = nil with the gate on and a GPU")
+	}
+	r := gpuTestRunsc(t, gpu)
+	ctk := filepath.Join(f.toolkitDir, "nvidia-ctk")
+	working, err := os.ReadFile(ctk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ctk, []byte("#!/bin/sh\necho no driver >&2\nexit 3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.prepareBundle(t.Context(), "app"); err == nil || !strings.Contains(err.Error(), "no driver") {
+		t.Fatalf("prepareBundle(app) = %v, want the nvidia-ctk failure and its output", err)
+	}
+	if err := os.WriteFile(ctk, working, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.prepareBundle(t.Context(), "app"); err != nil {
+		t.Fatalf("prepareBundle(app) after nvidia-ctk recovered = %v", err)
+	}
+	if _, app := readBundleSpec(t, r, "app"); len(app.Linux.Devices) != 3 {
+		t.Errorf("app devices = %+v, want the three NVIDIA nodes", app.Linux.Devices)
+	}
+}
+
+// The unwrapped toolkit binary is preferred: the plain name is often a shell
+// wrapper.
+func TestToolkitBinaryPrefersReal(t *testing.T) {
+	g := &gpuSupport{toolkitDir: t.TempDir()}
+	if got, want := g.toolkitBinary("nvidia-ctk"), filepath.Join(g.toolkitDir, "nvidia-ctk"); got != want {
+		t.Errorf("toolkitBinary() = %q, want %q", got, want)
+	}
+	real := filepath.Join(g.toolkitDir, "nvidia-ctk.real")
+	if err := os.WriteFile(real, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.toolkitBinary("nvidia-ctk"); got != real {
+		t.Errorf("toolkitBinary() = %q, want %q", got, real)
+	}
+}

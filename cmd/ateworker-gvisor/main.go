@@ -287,6 +287,7 @@ func do(ctx context.Context) error {
 		return err
 	}
 	ateworkerService := NewService(tunnel, actorLogger, *maxActors, flags, bootID, families)
+	ateworkerService.gpu = newGPUSupport(ctx, previewGates, nvidiaDeviceGlob)
 	ateworkerService.throttleMemory = cgroup.PSIEnabled(defaultCgroupRoot)
 	if !ateworkerService.throttleMemory {
 		slog.WarnContext(ctx, "Kernel has no cgroup memory pressure (PSI), so sandboxes keep memory.max and an OOM kill in one can restart the worker")
@@ -458,6 +459,9 @@ type AteWorkerService struct {
 
 	// enableCoreTags indicates whether the host kernel supports core tagging.
 	enableCoreTags bool
+
+	// gpu passes the worker's NVIDIA GPUs to actors. Nil passes none.
+	gpu *gpuSupport
 }
 
 var _ ateworkerpb.WorkerServer = (*AteWorkerService)(nil)
@@ -740,6 +744,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 		containers:     req.GetSpec().GetContainers(),
 		flags:          s.flags,
 		enableCoreTags: s.enableCoreTags,
+		gpu:            s.gpu,
 	}
 	var containersToDelete []string
 	defer func() {
@@ -1213,6 +1218,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		containers:     req.GetSpec().GetContainers(),
 		flags:          s.flags,
 		enableCoreTags: s.enableCoreTags,
+		gpu:            s.gpu,
 	}
 	var containersToDelete []string
 	defer func() {
