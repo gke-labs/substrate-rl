@@ -24,6 +24,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sync"
 
 	"go.ate.dev/substrate/cmd/ateworker-gvisor/internal/cdiinject"
@@ -34,8 +36,9 @@ import (
 const (
 	// nvidiaToolkitDir is where the controller mounts the host's NVIDIA
 	// container toolkit (nvidia-ctk, nvidia-cdi-hook) into a GPU worker pod,
-	// read-only, so the binaries match the toolkit and driver of the node. It
-	// must match nvidiaToolkitContainerPath in atecontroller.
+	// read-only, when it is configured with the toolkit's host path. It must
+	// match nvidiaToolkitContainerPath in atecontroller. Without the toolkit
+	// the worker uses the driver root alone.
 	nvidiaToolkitDir = "/opt/nvidia-toolkit"
 
 	// nvidiaDriverRootEnv overrides defaultNvidiaDriverRoot. The controller
@@ -43,7 +46,7 @@ const (
 	nvidiaDriverRootEnv = "ATE_NVIDIA_DRIVER_ROOT"
 
 	// defaultNvidiaDriverRoot is where the GPU device plugin mounts the driver
-	// into the pod. It is a convention rather than a contract.
+	// into the pod (GKE's does). It is a convention rather than a contract.
 	defaultNvidiaDriverRoot = "/usr/local/nvidia"
 
 	// nvidiaDeviceGlob matches the per-GPU device nodes of the pod. The device
@@ -64,6 +67,15 @@ const (
 	cdiAllDevice = "all"
 )
 
+// nvidiaGPUDeviceName matches the name of a per-GPU device node.
+var nvidiaGPUDeviceName = regexp.MustCompile(`^nvidia[0-9]+$`)
+
+// nvidiaControlDevices are the control device nodes every GPU container
+// needs. They and the per-GPU nodes are all that gVisor's nvproxy supports: a
+// device plugin may put more in the pod (/dev/nvidia-uvm-tools,
+// /dev/nvidia-modeset, /dev/nvidia-caps), and those are not passed on.
+var nvidiaControlDevices = []string{"/dev/nvidiactl", "/dev/nvidia-uvm"}
+
 // allowedCDIHooks is the set of CDI createContainer hooks an actor container
 // runs. It is an allowlist because the toolkit is the node's: a newer one can
 // emit hooks that nobody has reviewed against the worker's unprivileged
@@ -81,29 +93,58 @@ var allowedCDIHooks = map[string]bool{
 //
 // All GPUs of the pod go to every application container of every actor on the
 // worker. That only holds up while a worker runs one GPU actor at a time.
+//
+// The edits to a container come from one of two sources, chosen on first use:
+//
+//   - Driver root, the default. The device plugin put the device nodes in the
+//     pod and mounted the driver at driverRoot. The worker passes on exactly
+//     that and runs no other program.
+//   - Toolkit, when nvidia-ctk exists in toolkitDir. The worker runs it to
+//     generate a CDI spec, for clusters whose device plugin mounts no driver
+//     root.
+//
+// Both go through cdiinject with the same confinement.
 type gpuSupport struct {
-	// toolkitDir holds nvidia-ctk and nvidia-cdi-hook.
+	// toolkitDir holds nvidia-ctk and nvidia-cdi-hook, when the pod has them.
 	toolkitDir string
 	// driverRoot is where the device plugin mounted the driver. CDI mounts may
-	// only come from under it.
+	// only come from it.
 	driverRoot string
-	// specDir is where the generated CDI spec is written.
+	// specDir is where the CDI spec that nvidia-ctk generates is written.
 	specDir string
+	// gpuDevices are the per-GPU device nodes of the pod (/dev/nvidiaN).
+	gpuDevices []string
 	// statDevice overrides the host stat of a device node. Only tests set it;
 	// nil stats the host.
 	statDevice func(path string) (major, minor int64, err error)
 
-	// mu guards spec.
+	// mu guards spec and toolkit.
 	mu sync.Mutex
-	// spec is the generated CDI spec. Nil until the first actor needs it.
+	// spec is the CDI spec of the pod's GPUs. Nil until the first actor needs
+	// it.
 	spec *cdi.Spec
+	// toolkit is set when spec came from nvidia-ctk.
+	toolkit bool
+}
+
+// podGPUDevices returns the per-GPU device nodes that deviceGlob matches, as
+// paths under /dev.
+func podGPUDevices(deviceGlob string) []string {
+	matches, _ := filepath.Glob(deviceGlob)
+	var devices []string
+	for _, m := range matches {
+		if name := filepath.Base(m); nvidiaGPUDeviceName.MatchString(name) {
+			devices = append(devices, "/dev/"+name)
+		}
+	}
+	return devices
 }
 
 // newGPUSupport returns the worker's GPU support, or nil when the worker passes
 // no GPU to actors: the ActorGPUs preview gate is off, or no NVIDIA GPU is
 // assigned to the pod. deviceGlob matches the pod's GPU device nodes.
 func newGPUSupport(ctx context.Context, gates *preview.Gates, deviceGlob string) *gpuSupport {
-	devices, _ := filepath.Glob(deviceGlob)
+	devices := podGPUDevices(deviceGlob)
 	if !gates.IsEnabled(preview.GateActorGPUs) {
 		if len(devices) > 0 {
 			slog.InfoContext(ctx, "NVIDIA GPUs are assigned to this worker, but the ActorGPUs preview gate is off; actors get none",
@@ -120,6 +161,7 @@ func newGPUSupport(ctx context.Context, gates *preview.Gates, deviceGlob string)
 		toolkitDir: nvidiaToolkitDir,
 		driverRoot: cmp.Or(os.Getenv(nvidiaDriverRootEnv), defaultNvidiaDriverRoot),
 		specDir:    cdiSpecDir,
+		gpuDevices: devices,
 	}
 }
 
@@ -172,41 +214,87 @@ func (g *gpuSupport) generateCDISpec(ctx context.Context) (*cdi.Spec, error) {
 	return cdi.Parse(data)
 }
 
-// cdiSpec returns the pod's CDI spec, generating it on first use. A failure is
-// not remembered: the next actor retries, so a transient error does not cost
-// the worker its GPUs for the life of the pod.
-func (g *gpuSupport) cdiSpec(ctx context.Context) (*cdi.Spec, error) {
+// driverRootCDISpec returns the CDI spec for a pod whose device plugin mounted
+// the driver at the driver root: the device nodes that nvproxy supports, and
+// one read-only mount of the driver root at the same path, where images built
+// for such nodes expect it. It runs no program. The driver root must hold the
+// driver libraries in lib64.
+func (g *gpuSupport) driverRootCDISpec() (*cdi.Spec, error) {
+	if fi, err := os.Stat(g.driverLibDir()); err != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("NVIDIA driver root %q has no lib64 directory: the GPU device plugin must mount the driver there, "+
+			"or %s must name where it does, or the NVIDIA container toolkit must be mounted at %s", g.driverRoot, nvidiaDriverRootEnv, g.toolkitDir)
+	}
+	var nodes []cdi.Dev
+	for _, path := range append(slices.Clone(nvidiaControlDevices), g.gpuDevices...) {
+		nodes = append(nodes, cdi.Dev{Path: path})
+	}
+	return &cdi.Spec{Devices: []cdi.Device{{
+		Name: cdiAllDevice,
+		ContainerEdits: cdi.Edits{
+			DeviceNodes: nodes,
+			Mounts: []cdi.Mount{{
+				HostPath:      g.driverRoot,
+				ContainerPath: g.driverRoot,
+				Options:       []string{"ro", "nosuid", "nodev", "bind"},
+			}},
+		},
+	}}}, nil
+}
+
+// cdiSpec returns the pod's CDI spec and whether it came from nvidia-ctk,
+// making it on first use. A failure is not remembered: the next actor
+// retries, so a transient error does not cost the worker its GPUs for the life
+// of the pod.
+func (g *gpuSupport) cdiSpec(ctx context.Context) (*cdi.Spec, bool, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.spec != nil {
-		return g.spec, nil
+		return g.spec, g.toolkit, nil
 	}
-	spec, err := g.generateCDISpec(ctx)
+	ctk := g.toolkitBinary("nvidia-ctk")
+	toolkit := fileExists(ctk)
+	var spec *cdi.Spec
+	var err error
+	if toolkit {
+		spec, err = g.generateCDISpec(ctx)
+	} else {
+		spec, err = g.driverRootCDISpec()
+	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	g.spec = spec
-	return spec, nil
+	if toolkit {
+		slog.InfoContext(ctx, "GPU injection uses the CDI spec from the NVIDIA container toolkit", slog.String("nvidia-ctk", ctk))
+	} else {
+		slog.InfoContext(ctx, "GPU injection uses the driver root; no NVIDIA container toolkit in the pod",
+			slog.String("driverRoot", g.driverRoot), slog.Any("devices", g.gpuDevices))
+	}
+	g.spec, g.toolkit = spec, toolkit
+	return spec, toolkit, nil
 }
 
 // injectIntoBundle merges the pod's GPUs into the OCI spec of the application
-// container bundle at bundleDir: device nodes, driver mounts, env and the
-// allowlisted hooks. cdiinject confines each host path of the CDI spec to the
-// driver root and fails on one outside it.
+// container bundle at bundleDir: device nodes, driver mounts, env and, with
+// the toolkit, the allowlisted hooks. cdiinject confines each device path to
+// /dev and each host path of the CDI spec to the driver root, and fails on one
+// outside.
 func (g *gpuSupport) injectIntoBundle(ctx context.Context, bundleDir string) error {
-	spec, err := g.cdiSpec(ctx)
+	spec, toolkit, err := g.cdiSpec(ctx)
 	if err != nil {
 		return err
 	}
-	return cdiinject.IntoBundle(ctx, bundleDir, spec, cdiinject.Options{
+	opts := cdiinject.Options{
 		Devices:         []string{cdiAllDevice},
-		AllowedHooks:    allowedCDIHooks,
-		HookBinary:      g.toolkitBinary("nvidia-cdi-hook"),
 		AllowedHostDirs: []string{g.driverRoot},
 		LibraryDirs:     []string{g.driverLibDir()},
 		// runsc runs nvidia-container-cli when it sees NVIDIA_VISIBLE_DEVICES.
 		// The GPU is set up through CDI here, so strip it.
 		DropEnv:    []string{"NVIDIA_VISIBLE_DEVICES"},
 		StatDevice: g.statDevice,
-	})
+	}
+	if toolkit {
+		opts.AllowedHooks = allowedCDIHooks
+		opts.HookBinary = g.toolkitBinary("nvidia-cdi-hook")
+	}
+	return cdiinject.IntoBundle(ctx, bundleDir, spec, opts)
 }
