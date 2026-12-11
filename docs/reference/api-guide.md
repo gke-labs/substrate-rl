@@ -232,8 +232,11 @@ Limits:
   pool a label that no other pool has, select that label in GPU templates, and
   do not put labels on a GPU pool that templates of other actors select.
 - A memory snapshot of an actor with an open CUDA context fails, and the
-  sandbox exits. Suspend a GPU actor only while it holds no CUDA context. An
-  actor with no open CUDA context suspends and resumes with its memory.
+  sandbox exits. Set `snapshotConfig.preferredFidelity` to `ROOTFS` (or
+  `VOLUMES`) on a template whose actors hold a CUDA context, and use a golden
+  snapshot at that fidelity or none: the files survive a suspend, and the
+  process starts again on resume. An actor with no open CUDA context suspends
+  and resumes with its memory.
 - A memory snapshot taken on a GPU worker records the number of GPUs
   (`nvidia_gpu_count`) and restores only on a worker with the same number. On
   another worker, or after the gate is turned off, the actor cold boots with
