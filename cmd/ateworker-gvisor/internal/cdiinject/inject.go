@@ -64,6 +64,12 @@ type Options struct {
 
 	// DropEnv are environment variables to remove from the container.
 	DropEnv []string
+
+	// StatDevice returns the numbers of the host device node at path, for a
+	// device whose numbers the spec omits. Nil stats the host. It is a seam
+	// for tests, which have no NVIDIA device nodes; path is confined to the
+	// device root before the call either way.
+	StatDevice func(path string) (major, minor int64, err error)
 }
 
 // IntoBundle merges a CDI spec into the OCI config.json in bundleDir: device
@@ -103,7 +109,7 @@ func IntoBundle(ctx context.Context, bundleDir string, spec *cdi.Spec, opts Opti
 		ociSpec.Linux.Resources = &specs.LinuxResources{}
 	}
 	for _, dn := range edits.DeviceNodes {
-		major, minor, err := resolveDevNumbers(dn.Path, dn.Major, dn.Minor)
+		major, minor, err := resolveDevNumbers(dn.Path, dn.Major, dn.Minor, opts.StatDevice)
 		if err != nil {
 			return err
 		}
@@ -209,8 +215,9 @@ var devRoot = "/dev"
 // devRoot and fills its major/minor from the host when the CDI spec omitted
 // them. CDI delegates that to the OCI runtime, which stats the host; the merge
 // happens here instead, so the stat happens here too. Otherwise the container
-// gets bogus 0,0 char devices that reach no driver.
-func resolveDevNumbers(path string, major, minor int64) (int64, int64, error) {
+// gets bogus 0,0 char devices that reach no driver. A non-nil stat replaces
+// the host stat for a device whose numbers the spec omitted.
+func resolveDevNumbers(path string, major, minor int64, stat func(string) (int64, int64, error)) (int64, int64, error) {
 	cleanDevRoot := filepath.Clean(devRoot)
 	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return 0, 0, fmt.Errorf("CDI device path %q must be a clean absolute path", path)
@@ -218,6 +225,13 @@ func resolveDevNumbers(path string, major, minor int64) (int64, int64, error) {
 	rel, err := filepath.Rel(cleanDevRoot, path)
 	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return 0, 0, fmt.Errorf("CDI device path %q is outside %s", path, cleanDevRoot)
+	}
+	if stat != nil && major == 0 {
+		major, minor, err := stat(path)
+		if err != nil {
+			return 0, 0, fmt.Errorf("stat device %s: %w", path, err)
+		}
+		return major, minor, nil
 	}
 	root, err := os.OpenRoot(cleanDevRoot)
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -646,5 +647,65 @@ func TestStageSonameSymlinks_HostConfinement(t *testing.T) {
 	}
 	if _, err := elfSoname(allowedDir, "libescape.so.1.0"); err == nil {
 		t.Fatal("expected elfSoname to reject symlink escaping allowedDir")
+	}
+}
+
+// StatDevice supplies the numbers of a device the spec gives none for, and
+// does not widen where a device path may point.
+func TestIntoBundle_StatDevice(t *testing.T) {
+	newBundle := func(t *testing.T) string {
+		t.Helper()
+		bundle := filepath.Join(t.TempDir(), "bundle")
+		if err := os.MkdirAll(filepath.Join(bundle, "rootfs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(&specs.Spec{Version: "1.0.0", Process: &specs.Process{Args: []string{"true"}}})
+		if err := os.WriteFile(filepath.Join(bundle, "config.json"), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return bundle
+	}
+	specFor := func(devs ...cdi.Dev) *cdi.Spec {
+		return &cdi.Spec{Devices: []cdi.Device{{Name: "all", ContainerEdits: cdi.Edits{DeviceNodes: devs}}}}
+	}
+	var statted []string
+	stat := func(path string) (int64, int64, error) {
+		statted = append(statted, path)
+		if path == "/dev/ate-test-missing" {
+			return 0, 0, os.ErrNotExist
+		}
+		return 195, 7, nil
+	}
+
+	bundle := newBundle(t)
+	// The second device carries its numbers, so it is not statted through the seam.
+	spec := specFor(cdi.Dev{Path: "/dev/ate-test-gpu7"}, cdi.Dev{Path: "/dev/ate-test-ctl", Major: 195, Minor: 255})
+	if err := IntoBundle(context.Background(), bundle, spec, Options{Devices: []string{"all"}, StatDevice: stat}); err != nil {
+		t.Fatalf("IntoBundle() = %v", err)
+	}
+	out, _ := os.ReadFile(filepath.Join(bundle, "config.json"))
+	var got specs.Spec
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []specs.LinuxDevice{
+		{Path: "/dev/ate-test-gpu7", Type: "c", Major: 195, Minor: 7},
+		{Path: "/dev/ate-test-ctl", Type: "c", Major: 195, Minor: 255},
+	}
+	if !reflect.DeepEqual(got.Linux.Devices, want) {
+		t.Errorf("devices = %+v, want %+v", got.Linux.Devices, want)
+	}
+	if !reflect.DeepEqual(statted, []string{"/dev/ate-test-gpu7"}) {
+		t.Errorf("StatDevice calls = %v, want only the device with no numbers", statted)
+	}
+
+	for _, dev := range []cdi.Dev{
+		{Path: "/etc/shadow"},
+		{Path: "/dev/../etc/shadow"},
+		{Path: "/dev/ate-test-missing"},
+	} {
+		if err := IntoBundle(context.Background(), newBundle(t), specFor(dev), Options{Devices: []string{"all"}, StatDevice: stat}); err == nil {
+			t.Errorf("IntoBundle() = nil for device %q, want an error", dev.Path)
+		}
 	}
 }
