@@ -176,6 +176,12 @@ spec:
       - key: cloud.google.com/compute-class
         operator: Exists
         effect: NoSchedule
+      # Managed Kubernetes taints GPU nodes with nvidia.com/gpu:NoSchedule so
+      # that only pods that ask for a GPU run there. A GPU WorkerPool puts its
+      # workers on those nodes, and each worker needs the atelet of its node.
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
       # The node object-store plugin moves external snapshots between this
       # node and object storage and fetches sandbox assets for atelet, over a
       # Unix socket in a pod-local emptyDir.
