@@ -1,0 +1,45 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The GPU probe fixture's ActorTemplate: a protojson-shaped
+# ateapi.ActorTemplate, created through the ate API by
+# e2e.DeploySubstrateFixture after ko resolve pins the image. The atespace
+# doubles as the pool's k8s namespace name in gpuprobe.yaml.tmpl.
+#
+# The template sets no GPU field: an actor on a GPU worker gets the GPUs of
+# that worker, and the workerSelector sends the actor there.
+
+metadata:
+  atespace: ate-e2e-gpuprobe${FIXTURE_SUFFIX}
+  name: gpuprobe
+workerSelector:
+  matchLabels:
+    workload: gpuprobe${FIXTURE_SUFFIX}
+containers:
+- name: gpuprobe
+  image: ko://go.ate.dev/substrate/internal/e2e/fixtures/gpuprobe
+  command: ["/ko-app/gpuprobe"]
+  env:
+  # CUDA images set this. The worker must remove it: runsc would otherwise
+  # run nvidia-container-cli.
+  - name: NVIDIA_VISIBLE_DEVICES
+    value: all
+  wakeupProbe:
+    httpGet:
+      path: /healthz
+      port: 80
+resources:
+  limits:
+    cpuMillicores: 1000
+    memoryBytes: 1073741824 # 1Gi
