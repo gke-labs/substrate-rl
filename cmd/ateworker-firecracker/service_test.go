@@ -19,9 +19,12 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
-	"os"
+	"net"
+	"net/http"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -32,7 +35,10 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/child"
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/third_party/kata/agentpb"
+	"go.ate.dev/substrate/internal/actorlog"
 	"go.ate.dev/substrate/internal/apierror"
+	"go.ate.dev/substrate/internal/ateworker/memborrow"
+	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/sizing"
@@ -131,23 +137,17 @@ func TestSizeGuestVM(t *testing.T) {
 	}
 }
 
-func TestBuildTapWithClosesFDs(t *testing.T) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-
+func TestBuildTapWithOrderAndAddSingleQueueTapValidation(t *testing.T) {
 	var order []string
-	err = buildTapWith(context.Background(), actorTapName, tapOps{
+	err := buildTapWith(context.Background(), actorTapName, tapOps{
 		inNS: func(ctx context.Context, fn func(context.Context) error) error {
 			order = append(order, "inNS")
 			return fn(ctx)
 		},
 		delExisting: func(name string) { order = append(order, "del:"+name) },
-		addTap: func(name string, mtu int) ([]*os.File, error) {
+		addTap: func(name string, mtu int) error {
 			order = append(order, "add:"+name)
-			return []*os.File{w}, nil
+			return nil
 		},
 		configure: func(name string) error {
 			order = append(order, "cfg:"+name)
@@ -161,19 +161,44 @@ func TestBuildTapWithClosesFDs(t *testing.T) {
 	if !slices.Equal(order, want) {
 		t.Errorf("order = %v, want %v", order, want)
 	}
-	// Verify w was closed by buildTapWith.
-	if _, err := w.Write([]byte("x")); err == nil {
-		t.Errorf("expected tap FD to be closed after buildTapWith")
+	if err := addSingleQueueTap(strings.Repeat("a", 16), actorTapMTU); err == nil {
+		t.Errorf("addSingleQueueTap accepted name >= IFNAMSIZ")
 	}
 }
 
 func TestMemoryWatchConfigAndBooking(t *testing.T) {
-	if !fcMemoryWatchConfig.IncludeFilePages {
-		t.Fatal("fcMemoryWatchConfig must set IncludeFilePages=true for MAP_PRIVATE snapshot restores")
+	if !fcMemoryWatchConfig.IncludeMappedFilePages {
+		t.Fatal("fcMemoryWatchConfig must set IncludeMappedFilePages=true for MAP_PRIVATE snapshot restores")
 	}
 	if got := actorBooking(1<<30, 1<<30); got != (1<<30)+4<<20+8<<20 {
-		t.Errorf("actorBooking(1GiB) = %d", got)
+		t.Errorf("actorBooking(1GiB, 1GiB) = %d", got)
 	}
+	// Overcommit case: request < limit books requested RAM plus fixed overhead and per-GiB overhead of limit.
+	if got, want := actorBooking(256<<20, 1<<30), int64(256<<20+4<<20+8<<20); got != want {
+		t.Errorf("actorBooking(256MiB, 1GiB) = %d, want %d", got, want)
+	}
+
+	// bootParamsFromRequest must preserve both requests (for booking & CPUWeight) and limits (for VM RAM & quota).
+	req := &ateworkerpb.RunWorkloadRequest{
+		ActorUid:  "00000000-0000-4000-8000-000000000001",
+		Atespace:  "ns",
+		ActorName: "a1",
+		Resources: &ateworkerpb.ResourceRequirements{
+			Requests: &ateworkerpb.Resources{CpuMillicores: 500, MemoryBytes: 256 << 20},
+			Limits:   &ateworkerpb.Resources{CpuMillicores: 2000, MemoryBytes: 1 << 30},
+		},
+	}
+	p := bootParamsFromRequest(req)
+	if p.bookedMemoryBytes != 256<<20 {
+		t.Errorf("bookedMemoryBytes = %d, want %d", p.bookedMemoryBytes, int64(256<<20))
+	}
+	if p.size.MemoryBytes != 1<<30 {
+		t.Errorf("size.MemoryBytes = %d, want %d", p.size.MemoryBytes, int64(1<<30))
+	}
+	if p.size.RequestMilliCPU != 500 || p.size.CPUWeight() <= 0 {
+		t.Errorf("size RequestMilliCPU=%d CPUWeight=%d, want RequestMilliCPU=500 and positive CPUWeight", p.size.RequestMilliCPU, p.size.CPUWeight())
+	}
+
 	svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
 	svc.throttleMemory = true
 	if got := svc.leafMemoryHigh(512 << 20); got != actorBooking(512<<20, 512<<20) {
@@ -182,6 +207,126 @@ func TestMemoryWatchConfigAndBooking(t *testing.T) {
 	svc.throttleMemory = false
 	if got := svc.leafMemoryHigh(512 << 20); got != 0 {
 		t.Errorf("leafMemoryHigh with throttleMemory=false = %d, want 0", got)
+	}
+
+	// unbookedMemory and CacheBudget must account for request < limit accurately.
+	attr := resources.ActorAttribution{UID: req.ActorUid}
+	if _, _, err := svc.admitActor(attr, false, p.bookedMemoryBytes, p.size.MemoryBytes); err != nil {
+		t.Fatal(err)
+	}
+	const podLimit = int64(2 << 30)
+	wantUnbooked := podLimit - memoryReservedBytes - actorBooking(256<<20, 1<<30)
+	if got := svc.unbookedMemory(podLimit); got != wantUnbooked {
+		t.Errorf("unbookedMemory = %d, want %d", got, wantUnbooked)
+	}
+	svc.borrow = &memborrow.Ledger{
+		Unbooked: svc.unbookedMemory,
+		PodMemory: func() (int64, int64, error) {
+			return podLimit, 1500 << 20, nil
+		},
+	}
+	budget, _, gotPodLimit, done := svc.borrow.CacheBudget(600<<20, p.bookedMemoryBytes, snapshotWriteHeadroom)
+	defer done()
+	if gotPodLimit != podLimit {
+		t.Errorf("CacheBudget podLimit = %d, want %d", gotPodLimit, podLimit)
+	}
+	if budget <= 0 || budget > podLimit-(1500<<20) {
+		t.Errorf("CacheBudget budget = %d, expected bounded positive growth within remaining pod memory", budget)
+	}
+}
+
+func TestValidatePreviewGatesRejectsActorIPv6(t *testing.T) {
+	if err := validatePreviewGates(preview.NewForTest(t)); err != nil {
+		t.Errorf("default gates rejected: %v", err)
+	}
+	if err := validatePreviewGates(preview.NewForTest(t, string(preview.GateActorIPv6))); err == nil {
+		t.Errorf("GateActorIPv6 accepted, want error")
+	}
+}
+
+func TestCheckpointPreconditionsBeforeTeardownAndColdFlushed(t *testing.T) {
+	svc := NewService("pod-1", "firecracker", false, 10, nil, actorlog.NewActorLogger(io.Discard, false), "b1", nil)
+	const actorUID = "00000000-0000-4000-8000-000000000009"
+	attr := resources.ActorAttribution{UID: actorUID, Ref: resources.ActorRef{Atespace: "ns", Name: "a1"}}
+
+	stopCalls := 0
+	ra := &runningActor{
+		apiSocket:   filepath.Join(t.TempDir(), "missing-fc.sock"),
+		stopSysInfo: func() { stopCalls++ },
+	}
+	svc.actorsMu.Lock()
+	svc.actors[actorUID] = &hostedActor{
+		attribution: attr,
+		usage:       workerstats.NewActivation(time.Now(), false),
+		vm:          ra,
+	}
+	svc.actorsMu.Unlock()
+
+	var dPrep, dPause time.Duration
+	// 1. VOLUMES precondition failure must not call stopSystemInfo.
+	_, _, _, err := svc.preparePausedGuest(context.Background(), &ateworkerpb.CheckpointWorkloadRequest{
+		ActorUid: actorUID,
+		Fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
+		Spec:     &ateworkerpb.WorkloadSpec{Containers: []*ateworkerpb.Container{{Name: "app"}}},
+	}, attr, &dPrep, &dPause, time.Now())
+	if apierror.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("VOLUMES without volumes err = %v, want FailedPrecondition", err)
+	}
+	if stopCalls != 0 {
+		t.Errorf("stopSystemInfo called %d times on precondition failure, want 0", stopCalls)
+	}
+
+	// 2. WaitReady failure must not call stopSystemInfo.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	_, _, _, err = svc.preparePausedGuest(shortCtx, &ateworkerpb.CheckpointWorkloadRequest{
+		ActorUid: actorUID,
+		Fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		Spec:     &ateworkerpb.WorkloadSpec{Containers: []*ateworkerpb.Container{{Name: "app"}}},
+	}, attr, &dPrep, &dPause, time.Now())
+	if err == nil {
+		t.Fatal("expected WaitReady error for missing api socket")
+	}
+	if stopCalls != 0 {
+		t.Errorf("stopSystemInfo called %d times on WaitReady failure, want 0", stopCalls)
+	}
+
+	// 3. When coldFlushed is already true, cold checkpoint retry must skip flushGuestBeforeColdCheckpoint
+	// (succeeding even with guestAgent == nil) and pause cleanly against the Firecracker API socket.
+	sockPath := filepath.Join(t.TempDir(), "fc-api.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	paused := false
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch && r.URL.Path == "/vm" {
+			paused = true
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	ra.apiSocket = sockPath
+	ra.coldFlushed = true
+	ra.guestAgent = nil
+	_, _, _, err = svc.preparePausedGuest(context.Background(), &ateworkerpb.CheckpointWorkloadRequest{
+		ActorUid: actorUID,
+		Fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+		Spec:     &ateworkerpb.WorkloadSpec{Containers: []*ateworkerpb.Container{{Name: "app"}}},
+	}, attr, &dPrep, &dPause, time.Now())
+	if err != nil {
+		t.Fatalf("preparePausedGuest retry with coldFlushed=true failed: %v", err)
+	}
+	if !paused {
+		t.Error("expected Pause to be sent on coldFlushed retry")
+	}
+	if stopCalls != 1 {
+		t.Errorf("stopSystemInfo called %d times, want 1", stopCalls)
 	}
 }
 

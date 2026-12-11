@@ -43,12 +43,12 @@ var gatewayHWAddr = actornet.MustParseMAC(gatewayMAC)
 type tapOps struct {
 	inNS        func(context.Context, func(context.Context) error) error
 	delExisting func(name string)
-	addTap      func(name string, mtu int) ([]*os.File, error)
+	addTap      func(name string, mtu int) error
 	configure   func(name string) error
 }
 
 // setupActorTap creates a persistent single-queue tap owned by the current UID/GID
-// and closes the worker's FDs so Firecracker opens it by name without CAP_NET_ADMIN.
+// and closes the worker's FD synchronously so Firecracker opens it by name without CAP_NET_ADMIN.
 func setupActorTap(ctx context.Context, actorNetNS netns.Handle) error {
 	return buildTapWith(ctx, actorTapName, tapOps{
 		inNS: func(ctx context.Context, fn func(context.Context) error) error {
@@ -61,19 +61,11 @@ func setupActorTap(ctx context.Context, actorNetNS netns.Handle) error {
 }
 
 func buildTapWith(ctx context.Context, name string, ops tapOps) error {
-	var fds []*os.File
-	defer func() {
-		for _, f := range fds {
-			_ = f.Close()
-		}
-	}()
 	return ops.inNS(ctx, func(context.Context) error {
 		ops.delExisting(name)
-		created, err := ops.addTap(name, actorTapMTU)
-		if err != nil {
+		if err := ops.addTap(name, actorTapMTU); err != nil {
 			return fmt.Errorf("creating tap %q: %w", name, err)
 		}
-		fds = created
 		return ops.configure(name)
 	})
 }
@@ -94,15 +86,15 @@ type tunIfReq struct {
 // under syscall.ForkLock.RLock (preventing concurrent subprocess clone3() calls from
 // inheriting the open /dev/net/tun fd and causing EBUSY in Firecracker's TUNSETIFF)
 // and closes the raw fd synchronously without registering it in Go's epoll poller.
-func addSingleQueueTap(name string, mtu int) ([]*os.File, error) {
+func addSingleQueueTap(name string, mtu int) error {
 	if len(name) >= unix.IFNAMSIZ {
-		return nil, fmt.Errorf("tap name %q exceeds IFNAMSIZ-1", name)
+		return fmt.Errorf("tap name %q exceeds IFNAMSIZ-1", name)
 	}
 	syscall.ForkLock.RLock()
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		syscall.ForkLock.RUnlock()
-		return nil, fmt.Errorf("open /dev/net/tun: %w", err)
+		return fmt.Errorf("open /dev/net/tun: %w", err)
 	}
 	var req tunIfReq
 	copy(req.Name[:], name)
@@ -111,39 +103,39 @@ func addSingleQueueTap(name string, mtu int) ([]*os.File, error) {
 	if errno != 0 {
 		_ = unix.Close(fd)
 		syscall.ForkLock.RUnlock()
-		return nil, fmt.Errorf("TUNSETIFF %q: %w", name, errno)
+		return fmt.Errorf("TUNSETIFF %q: %w", name, errno)
 	}
 	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETOWNER), uintptr(os.Geteuid()))
 	if errno != 0 {
 		_ = unix.Close(fd)
 		syscall.ForkLock.RUnlock()
-		return nil, fmt.Errorf("TUNSETOWNER %q: %w", name, errno)
+		return fmt.Errorf("TUNSETOWNER %q: %w", name, errno)
 	}
 	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETGROUP), uintptr(os.Getegid()))
 	if errno != 0 {
 		_ = unix.Close(fd)
 		syscall.ForkLock.RUnlock()
-		return nil, fmt.Errorf("TUNSETGROUP %q: %w", name, errno)
+		return fmt.Errorf("TUNSETGROUP %q: %w", name, errno)
 	}
 	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETPERSIST), 1)
 	if errno != 0 {
 		_ = unix.Close(fd)
 		syscall.ForkLock.RUnlock()
-		return nil, fmt.Errorf("TUNSETPERSIST %q: %w", name, errno)
+		return fmt.Errorf("TUNSETPERSIST %q: %w", name, errno)
 	}
 	closeErr := unix.Close(fd)
 	syscall.ForkLock.RUnlock()
 	if closeErr != nil {
-		return nil, fmt.Errorf("close /dev/net/tun: %w", closeErr)
+		return fmt.Errorf("close /dev/net/tun: %w", closeErr)
 	}
 	if mtu > 0 {
 		if link, err := netlink.LinkByName(name); err == nil && link.Attrs().MTU != mtu {
 			if err := netlink.LinkSetMTU(link, mtu); err != nil {
-				return nil, fmt.Errorf("LinkSetMTU %q: %w", name, err)
+				return fmt.Errorf("LinkSetMTU %q: %w", name, err)
 			}
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 func configureGatewayTap(name string) error {

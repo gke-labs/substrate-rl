@@ -99,6 +99,9 @@ func (s *Store) EnsureBundleVMDK(ctx context.Context, bundlePath string) (*Overl
 func (s *Store) populateOverlayVMDK(ctx context.Context, spec *OverlaySpec) (bool, error) {
 	updated := false
 	if spec.VMDK == nil {
+		if len(spec.StoreLayers) == 0 && len(spec.LowerDirs) > 0 {
+			return false, fmt.Errorf("building rootfs VMDK: overlay spec has LowerDirs without StoreLayers")
+		}
 		vmdk, err := s.EnsureVMDK(ctx, spec.StoreLayers, spec.ExtraDirs)
 		if err != nil {
 			return false, fmt.Errorf("building rootfs VMDK: %w", err)
@@ -109,6 +112,9 @@ func (s *Store) populateOverlayVMDK(ctx context.Context, spec *OverlaySpec) (boo
 	for i := range spec.ImageVolumes {
 		if spec.ImageVolumes[i].VMDK != nil {
 			continue
+		}
+		if len(spec.ImageVolumes[i].StoreLayers) == 0 && len(spec.ImageVolumes[i].LowerDirs) > 0 {
+			return false, fmt.Errorf("building image volume %q VMDK: overlay spec has LowerDirs without StoreLayers", spec.ImageVolumes[i].Name)
 		}
 		vmdk, err := s.EnsureVMDK(ctx, spec.ImageVolumes[i].StoreLayers, nil)
 		if err != nil {
@@ -395,16 +401,29 @@ func computeVMDKManifestDigest(fsMetaDigest string, layerDigests []string) strin
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
+const vmdkCacheKeyFormatVersion = "v2"
+
+func writeLenPrefixedString(w io.Writer, s string) {
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+	_, _ = w.Write(lenBuf[:])
+	_, _ = io.WriteString(w, s)
+}
+
+func writeLenPrefixedSlice(w io.Writer, items []string) {
+	var countBuf [8]byte
+	binary.LittleEndian.PutUint64(countBuf[:], uint64(len(items)))
+	_, _ = w.Write(countBuf[:])
+	for _, item := range items {
+		writeLenPrefixedString(w, item)
+	}
+}
+
 func vmdkCacheKey(layerHexes, normExtraDirs []string) string {
 	h := sha256.New()
-	fmt.Fprintln(h, "v1")
-	for _, lh := range layerHexes {
-		fmt.Fprintln(h, lh)
-	}
-	fmt.Fprintln(h, "--")
-	for _, d := range normExtraDirs {
-		fmt.Fprintln(h, d)
-	}
+	writeLenPrefixedString(h, vmdkCacheKeyFormatVersion)
+	writeLenPrefixedSlice(h, layerHexes)
+	writeLenPrefixedSlice(h, normExtraDirs)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -997,6 +1016,8 @@ func (s *Store) sweepVMDKs(ctx context.Context, roots RootSet, refcount map[stri
 }
 
 func (s *Store) retireVMDKIfUnused(vmdkDir, name string, refcount map[string]int, cutoff time.Time, dryRun bool, stats *EvictStats) (string, error) {
+	s.hitMu.Lock()
+	defer s.hitMu.Unlock()
 	dir := filepath.Join(vmdkDir, name)
 	fi, err := os.Stat(dir)
 	if err != nil {
@@ -1093,6 +1114,26 @@ func (s *Store) vmdkCacheSize() int64 {
 		total += vmdkMetaDiskSize(filepath.Join(s.vmdkRootDir(), e.Name()))
 	}
 	return total
+}
+
+func sweepLayerEROFSTempFiles(layerDir string) error {
+	entries, err := os.ReadDir(layerDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("listing layer dir %q: %w", layerDir, err)
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), ".tmp-"+layerEROFSFileName) {
+			continue
+		}
+		p := filepath.Join(layerDir, e.Name())
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("sweeping orphaned layer erofs temp file %q: %w", p, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) sweepVMDKTempDirs() error {

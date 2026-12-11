@@ -16,7 +16,6 @@ git clone https://github.com/gke-labs/substrate-rl.git ~/substrate-rl
 cd ~/substrate-rl
 ```
 
-
 ### 2. Build Firecracker (`main`)
 
 ```sh

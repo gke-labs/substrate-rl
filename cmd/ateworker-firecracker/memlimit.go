@@ -29,13 +29,17 @@ import (
 const (
 	snapshotWriteHeadroom = 16 << 20
 	snapshotWriteSlots    = 8
-	memoryReservedBytes   = 32<<20 + snapshotWriteSlots*snapshotWriteHeadroom
+	// Baseline Go worker memory reserve plus concurrent snapshot write headroom;
+	// per-actor Go/netns/VMM overhead scales via actorOverhead (4 MiB/actor).
+	workerBaseReserveBytes = 64 << 20
+	memoryReservedBytes    = workerBaseReserveBytes + snapshotWriteSlots*snapshotWriteHeadroom
 )
 
 var (
 	actorOverhead = &ateletpb.RuntimeOverhead{MemoryBytes: 4 << 20, MemoryBytesPerGib: 8 << 20}
-	// Firecracker restores guest RAM via MAP_PRIVATE file mappings, which Linux charges to cgroup file pages.
-	fcMemoryWatchConfig = cgroup.MemoryWatchConfig{IncludeFilePages: true}
+	// Firecracker restores guest RAM via MAP_PRIVATE file mappings, which Linux charges to file_mapped.
+	// Using file_mapped rather than full file excludes unmapped buffered page cache from virtio-blk Sync I/O.
+	fcMemoryWatchConfig = cgroup.MemoryWatchConfig{IncludeMappedFilePages: true}
 )
 
 func actorBooking(memoryBytes, limitMemoryBytes int64) int64 {

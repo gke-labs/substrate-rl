@@ -73,6 +73,7 @@ type runningActor struct {
 	restoreSourceDir      string
 	preserveRestoreSource bool
 	snapshotted           bool
+	coldFlushed           bool
 	guestAgent            *kata.AgentClient
 	workloadIDs           []string
 	stopSysInfo           func()

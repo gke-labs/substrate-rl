@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/fc"
@@ -270,20 +269,29 @@ func TestCaptureAndRestoreMemoryDisksAndDigestVerification(t *testing.T) {
 		t.Errorf("preserve=true removed checkpoint upper: %v", err)
 	}
 
-	// Digest mismatch fails with FailedPrecondition.
+	// Digest mismatch fails with FailedPrecondition before staging etc.erofs.
 	vmdkChanged := &imagecache.VMDKSpec{Key: "k1", Path: "/vmdk/k1/image.vmdk", ManifestDigest: "sha256:2222"}
 	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{StoreLayers: []string{"/l1"}, VMDK: vmdkChanged})
 	_, err = st.prepareActorDisks(context.Background(), dirs, containers, &restoreSource{
 		dir:      dirs.CheckpointDir,
 		fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
-		preserve: true,
+		preserve: false,
 	})
 	if apierror.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("expected FailedPrecondition on digest mismatch, got %v", err)
 	}
+	if _, statErr := os.Stat(filepath.Join(rootfsUpperDir(dirs), etcImageFile)); !os.IsNotExist(statErr) {
+		t.Errorf("etc.erofs should not be staged when verifyDiskImages fails, stat err = %v", statErr)
+	}
+	// Source snapshot files in CheckpointDir must remain intact for retries even with preserve=false.
+	for _, f := range []string{"durable-dir-work.ext4", upperSnapshotFile, etcSnapshotFile} {
+		if _, statErr := os.Stat(filepath.Join(dirs.CheckpointDir, f)); statErr != nil {
+			t.Errorf("source snapshot file %s was removed from restoreDir: %v", f, statErr)
+		}
+	}
 }
 
-func TestStageSnapshotDiskPreservesHardLinkedSource(t *testing.T) {
+func TestStageSnapshotDiskPreservesSourceAcrossRetries(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src.ext4")
 	link := filepath.Join(dir, "cached-link.ext4")
@@ -296,7 +304,7 @@ func TestStageSnapshotDiskPreservesHardLinkedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := stageSnapshotDisk(context.Background(), src, dst, false); err != nil {
+	if err := stageSnapshotDisk(context.Background(), src, dst); err != nil {
 		t.Fatalf("stageSnapshotDisk hardlinked: %v", err)
 	}
 	if err := os.WriteFile(dst, []byte("mutated-data!"), 0o600); err != nil {
@@ -307,34 +315,43 @@ func TestStageSnapshotDiskPreservesHardLinkedSource(t *testing.T) {
 		t.Fatalf("hard-linked cache entry was mutated: got %q, err=%v", gotLink, err)
 	}
 
-	// Single-link with preserve=true also copies instead of renaming.
+	// Single-link source must ALSO be copied (not renamed) so failed restore retries keep their data.
 	single := filepath.Join(dir, "single.ext4")
-	dstPreserved := filepath.Join(dir, "dst-preserved.ext4")
-	if err := os.WriteFile(single, []byte("keep-me"), 0o600); err != nil {
+	dstCopy := filepath.Join(dir, "dst-copy.ext4")
+	if err := os.WriteFile(single, []byte("durable-data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := stageSnapshotDisk(context.Background(), single, dstPreserved, true); err != nil {
-		t.Fatalf("stageSnapshotDisk preserve: %v", err)
+	if err := stageSnapshotDisk(context.Background(), single, dstCopy); err != nil {
+		t.Fatalf("stageSnapshotDisk single-link: %v", err)
 	}
-	if _, err := os.Stat(single); err != nil {
-		t.Fatalf("preserve=true unlinked src: %v", err)
+	// Simulate cleanupFailedActivation deleting the staged copy; retry must still read single.
+	if err := os.Remove(dstCopy); err != nil {
+		t.Fatal(err)
 	}
+	dstRetry := filepath.Join(dir, "dst-retry.ext4")
+	if err := stageSnapshotDisk(context.Background(), single, dstRetry); err != nil {
+		t.Fatalf("stageSnapshotDisk retry: %v", err)
+	}
+	gotRetry, err := os.ReadFile(dstRetry)
+	if err != nil || string(gotRetry) != "durable-data" {
+		t.Fatalf("retry copy = %q (err=%v), want durable-data", gotRetry, err)
+	}
+}
 
-	// Single-link with preserve=false renames in place (same inode).
-	dstMoved := filepath.Join(dir, "dst-moved.ext4")
-	stBefore, err := os.Stat(single)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := stageSnapshotDisk(context.Background(), single, dstMoved, false); err != nil {
-		t.Fatalf("stageSnapshotDisk move: %v", err)
-	}
-	stAfter, err := os.Stat(dstMoved)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stBefore.Sys().(*syscall.Stat_t).Ino != stAfter.Sys().(*syscall.Stat_t).Ino {
-		t.Errorf("expected in-place rename to keep inode")
+func TestPrepareDurableDisksRejectsUnsafeVolumeName(t *testing.T) {
+	st := newTestDiskStore(t)
+	dirs := makeTestActorDirs(t)
+	vmdk := &imagecache.VMDKSpec{Key: "k1", Path: "/vmdk/k1/image.vmdk", ManifestDigest: "sha256:1111"}
+	writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{StoreLayers: []string{"/l1"}, VMDK: vmdk})
+
+	for _, badVol := range []string{"../escape", "a/b", "", "."} {
+		containers := []*ateworkerpb.Container{{
+			Name:                   "app",
+			DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{{Name: badVol, MountPath: "/data"}},
+		}}
+		if _, err := st.prepareActorDisks(context.Background(), dirs, containers, nil); err == nil {
+			t.Errorf("prepareActorDisks accepted unsafe durable volume name %q", badVol)
+		}
 	}
 }
 

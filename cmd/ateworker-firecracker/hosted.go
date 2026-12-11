@@ -104,11 +104,16 @@ func (s *AteWorkerService) hostActor(
 
 func (s *AteWorkerService) cleanupSandboxState(ctx context.Context, actorUID string) {
 	killCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	if err := cgroup.KillActorLeaf(killCtx, actorUID); err != nil {
-		slog.WarnContext(ctx, "Failed to kill the actor's leftover processes", slog.Any("err", err))
+	killErr := cgroup.KillActorLeaf(killCtx, actorUID)
+	if killErr != nil {
+		slog.WarnContext(ctx, "Failed to kill the actor's leftover processes", slog.Any("err", killErr))
 	}
 	cancel()
-	kata.CleanupSandboxState(ctx, actorUID)
+	kata.CleanupSandboxDirs(ctx, actorUID)
+	// Only fall back to scanning /proc when O(1) cgroup.kill is unavailable or failed.
+	if killErr != nil || !s.cgroupKillAvailable {
+		kata.KillOrphanedSandboxProcesses(ctx, actorUID)
+	}
 }
 
 func (s *AteWorkerService) unhostActor(ctx context.Context, actorUID string) error {

@@ -276,7 +276,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		apiSocket:             apiSocket,
 		disks:                 disks,
 		layout:                layout,
-		memoryBytes:           p.size.MemoryBytes,
+		memoryBytes:           p.bookedMemoryBytes,
 		restoreSourceDir:      restoreDir,
 		preserveRestoreSource: preserveRestoreDir,
 		guestAgent:            guestAC,

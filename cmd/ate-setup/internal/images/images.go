@@ -72,7 +72,6 @@ var released = []string{
 	"cmd/atecontroller",
 	"cmd/atelet",
 	"cmd/atenet",
-	"cmd/ateworker-firecracker",
 	"cmd/ateworker-gvisor",
 	"cmd/ateworker-microvm",
 	"cmd/credential-provider/kubernetes-secrets",

@@ -58,10 +58,23 @@ func TestFormatSparseExt4PassesE2fsck(t *testing.T) {
 }
 
 func TestFormatSparseExt4Errors(t *testing.T) {
-	for _, bad := range []int64{0, 1 << 20, int64(0x100000000) * ext4BlockSize} {
+	for _, bad := range []int64{
+		0,
+		1 << 20,
+		int64(0xFFFFFFFF) * ext4BlockSize,
+		int64(0x100000000) * ext4BlockSize,
+	} {
 		if _, err := computeExt4Layout(bad); err == nil {
 			t.Errorf("computeExt4Layout(%d) unexpectedly succeeded", bad)
 		}
+	}
+	maxValid := int64(0xFFFFFFFF-(ext4BlocksPerGroup-1)) * ext4BlockSize
+	layout, err := computeExt4Layout(maxValid)
+	if err != nil {
+		t.Fatalf("computeExt4Layout(maxValid) failed: %v", err)
+	}
+	if layout.numGroups == 0 || layout.gdtBlocks == 0 {
+		t.Fatalf("computeExt4Layout(maxValid) overflowed: %+v", layout)
 	}
 	if err := formatSparseExt4(filepath.Join(t.TempDir(), "no-such-dir", "a.ext4"), 4<<20); err == nil {
 		t.Error("expected error opening file in missing directory")

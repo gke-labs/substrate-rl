@@ -84,15 +84,10 @@ func (s *AteWorkerService) CheckpointWorkload(
 			})
 	}()
 
-	if err := s.deactivateTunnel(ctx, attr); err != nil {
-		return nil, err
-	}
-
 	actorUID := req.GetActorUid()
 	actorDirs := req.GetActorDirs()
-	s.actorLogger.EmitLifecycleLog(ctx, "Actor checkpointing", attr)
 
-	hosted, ra, client, err := s.preparePausedGuest(ctx, req, &dPrep, &dPause, tStart)
+	hosted, ra, client, err := s.preparePausedGuest(ctx, req, attr, &dPrep, &dPause, tStart)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +129,7 @@ func (s *AteWorkerService) CheckpointWorkload(
 func (s *AteWorkerService) preparePausedGuest(
 	ctx context.Context,
 	req *ateworkerpb.CheckpointWorkloadRequest,
+	attr resources.ActorAttribution,
 	dPrep, dPause *time.Duration,
 	tStart time.Time,
 ) (*hostedActor, *runningActor, *fc.Client, error) {
@@ -149,22 +145,31 @@ func (s *AteWorkerService) preparePausedGuest(
 	if ra == nil {
 		return nil, nil, nil, fmt.Errorf("no micro-VM is running for actor %s", actorUID)
 	}
-	ra.stopSystemInfo()
-
 	if err := fc.WaitReady(ctx, ra.apiSocket, 10*time.Second); err != nil {
 		return nil, nil, nil, fmt.Errorf("while waiting for Firecracker API socket: %w", err)
 	}
+
+	// Only tear down networking and stop live SystemInfo sync once preconditions and
+	// API socket readiness succeed, so failed checks never break a live actor.
+	if err := s.deactivateTunnel(ctx, attr); err != nil {
+		return nil, nil, nil, err
+	}
+	s.actorLogger.EmitLifecycleLog(ctx, "Actor checkpointing", attr)
+	ra.stopSystemInfo()
+
 	if hosted != nil {
 		s.readFinal(ctx, hosted)
 	}
 	// Non-MEMORY checkpoints discard guest RAM, so stop writers and sync ext4 before pausing.
-	if !includesMemory(scope) {
+	// Skip on retries once flushed so a retry after Pause does not hang against a paused VM.
+	if !includesMemory(scope) && !ra.coldFlushed {
 		if ra.guestAgent == nil {
 			return nil, nil, nil, fmt.Errorf("no guest agent connection to flush filesystems for actor %s", actorUID)
 		}
 		if err := flushGuestBeforeColdCheckpoint(ctx, ra.guestAgent, ra.workloadIDs); err != nil {
 			return nil, nil, nil, err
 		}
+		ra.coldFlushed = true
 	}
 
 	client := fc.NewClient(ra.apiSocket)
@@ -293,7 +298,8 @@ func (s *AteWorkerService) snapshotVMState(
 	}
 	defer releaseSlot()
 
-	borrowed, releaseAll := s.acquireSnapshotMemoryAllowance(ctx, ra, actorUID)
+	borrowed, doneWrite, releaseAll := s.acquireSnapshotMemoryAllowance(ctx, ra, actorUID)
+	defer doneWrite()
 	snapErr := snapshotFirecrackerVM(ctx, client, ra, checkpointDir, s.snapshotStagingDir)
 	s.writeBackSnapshot(ctx, actorUID, checkpointDir, borrowed)
 	if snapErr != nil {
@@ -315,22 +321,31 @@ func (s *AteWorkerService) acquireSnapshotSlot(ctx context.Context) (func(), err
 	}
 }
 
-func (s *AteWorkerService) acquireSnapshotMemoryAllowance(ctx context.Context, ra *runningActor, actorUID string) (int64, func()) {
+func (s *AteWorkerService) acquireSnapshotMemoryAllowance(ctx context.Context, ra *runningActor, actorUID string) (int64, func(), func()) {
 	var releases []func()
 	if ra != nil {
 		limit := ra.memory.Pause()
 		releases = append(releases, func() { ra.memory.Resume(limit) })
 	}
 
-	var borrowed int64
+	var (
+		borrowed int64
+		budget   int64
+		podLimit int64
+	)
+	doneWrite := func() {}
 	current, err := cgroup.ActorLeafMemory(actorUID)
-	if err == nil && s.borrow != nil {
-		borrowed = s.borrow.Take(current)
+	if err == nil {
+		var booked int64
+		if ra != nil {
+			booked = ra.memoryBytes
+		}
+		budget, borrowed, podLimit, doneWrite = s.borrow.CacheBudget(current, booked, snapshotWriteHeadroom)
 	}
-	if r := s.relaxActorLeafMemory(ctx, ra, actorUID, current, borrowed, err == nil); r != nil {
+	if r := s.relaxActorLeafMemory(ctx, actorUID, budget, podLimit, err == nil); r != nil {
 		releases = append(releases, r)
 	}
-	return borrowed, func() {
+	return borrowed, doneWrite, func() {
 		for _, r := range slices.Backward(releases) {
 			r()
 		}
@@ -339,27 +354,28 @@ func (s *AteWorkerService) acquireSnapshotMemoryAllowance(ctx context.Context, r
 
 func (s *AteWorkerService) relaxActorLeafMemory(
 	ctx context.Context,
-	ra *runningActor,
 	actorUID string,
-	current, borrowed int64,
+	budget, podLimit int64,
 	haveCurrent bool,
 ) func() {
-	if haveCurrent && borrowed >= current && s.throttleMemory {
+	if haveCurrent && budget == 0 && s.throttleMemory {
 		r, err := cgroup.LiftActorLeafMemory(actorUID)
 		if err != nil {
 			slog.WarnContext(ctx, "Snapshotting under actor memory limit", slog.String("id", actorUID), slog.Any("err", err))
 		}
 		return r
 	}
-	var ceiling int64
-	if ra != nil {
-		ceiling = ra.memoryBytes
+	if !haveCurrent || budget > 0 {
+		if !haveCurrent {
+			budget = snapshotWriteHeadroom
+		}
+		r, err := cgroup.LimitActorLeafGrowth(actorUID, budget, podLimit)
+		if err != nil {
+			slog.WarnContext(ctx, "Snapshotting without page-cache limit", slog.String("id", actorUID), slog.Any("err", err))
+		}
+		return r
 	}
-	r, err := cgroup.LimitActorLeafGrowth(actorUID, max(snapshotWriteHeadroom, borrowed), ceiling)
-	if err != nil {
-		slog.WarnContext(ctx, "Snapshotting without page-cache limit", slog.String("id", actorUID), slog.Any("err", err))
-	}
-	return r
+	return nil
 }
 
 func (s *AteWorkerService) writeBackSnapshot(ctx context.Context, actorUID, checkpointDir string, borrowed int64) {

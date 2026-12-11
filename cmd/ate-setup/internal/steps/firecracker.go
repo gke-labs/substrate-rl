@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -67,6 +68,20 @@ func (o FirecrackerOptions) Validate() error {
 	if o.BinaryPath != "" && o.BinaryURL != "" {
 		return fmt.Errorf("set at most one of --firecracker-binary and --firecracker-url")
 	}
+	if o.BinaryURL != "" {
+		u, err := url.Parse(o.BinaryURL)
+		if err != nil {
+			return fmt.Errorf("invalid --firecracker-url %q: %w", o.BinaryURL, err)
+		}
+		switch u.Scheme {
+		case "http", "https", "gs":
+		default:
+			return fmt.Errorf("--firecracker-url %q must use http://, https://, or gs:// scheme", o.BinaryURL)
+		}
+		if u.Host == "" {
+			return fmt.Errorf("--firecracker-url %q must include a host", o.BinaryURL)
+		}
+	}
 	if o.SHA256 != "" && !isSHA256Hex(o.SHA256) {
 		return fmt.Errorf("firecracker sha256 %q must be 64 lowercase hex characters", o.SHA256)
 	}
@@ -91,7 +106,7 @@ type firecrackerPrepared struct {
 	digests map[string]string
 }
 
-// DeployFirecrackerSandboxConfig stages amd64 Firecracker and Kata 4.3.1 guest assets
+// DeployFirecrackerSandboxConfig stages amd64 Firecracker and Kata guest assets
 // and applies the cluster-wide firecracker SandboxConfig.
 func (e *Env) DeployFirecrackerSandboxConfig(ctx context.Context, opts FirecrackerOptions) error {
 	log.Step("deploy_firecracker_sandboxconfig")
@@ -288,12 +303,53 @@ func kataFilesMatch(outDir string, kataDigests map[string]string) bool {
 	return true
 }
 
+func parseFirecrackerStamp(raw string) (arch, kataVer, fcSHA string) {
+	for _, line := range strings.Split(raw, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "arch":
+			arch = v
+		case "kata":
+			kataVer = v
+		case "firecracker":
+			fcSHA = v
+		}
+	}
+	return arch, kataVer, fcSHA
+}
+
+func verifyStampedFirecrackerReuse(outDir string) error {
+	fcPath := filepath.Join(outDir, "firecracker")
+	if fi, err := os.Stat(fcPath); err != nil || !fi.Mode().IsRegular() {
+		return fmt.Errorf("missing %s/firecracker: supply --firecracker-binary or --firecracker-url", outDir)
+	}
+	raw, err := os.ReadFile(filepath.Join(outDir, assetStampFile))
+	if err != nil {
+		return fmt.Errorf("cached %s/firecracker has no valid %s stamp (%v): supply --firecracker-binary or --firecracker-url", outDir, assetStampFile, err)
+	}
+	arch, _, stampedSHA := parseFirecrackerStamp(string(raw))
+	if arch != firecrackerArch || !isSHA256Hex(stampedSHA) {
+		return fmt.Errorf("cached %s/%s has invalid stamp: supply --firecracker-binary or --firecracker-url", outDir, assetStampFile)
+	}
+	got, err := fileSHA256(fcPath)
+	if err != nil {
+		return err
+	}
+	if got != stampedSHA {
+		return fmt.Errorf("cached %s/firecracker sha256 %s does not match %s (%s): supply --firecracker-binary or --firecracker-url", outDir, got, assetStampFile, stampedSHA)
+	}
+	return nil
+}
+
 func firecrackerSourcesNeeded(outDir string, opts FirecrackerOptions, kataDigests map[string]string) (needKata, needFC bool, err error) {
 	needKata = !kataFilesMatch(outDir, kataDigests)
 	needFC = opts.BinaryPath != "" || opts.BinaryURL != ""
 	if !needFC {
-		if fi, statErr := os.Stat(filepath.Join(outDir, "firecracker")); statErr != nil || !fi.Mode().IsRegular() {
-			return false, false, fmt.Errorf("missing %s/firecracker: supply --firecracker-binary or --firecracker-url", outDir)
+		if err := verifyStampedFirecrackerReuse(outDir); err != nil {
+			return false, false, err
 		}
 	}
 	return needKata, needFC, nil
@@ -308,9 +364,9 @@ func (e *Env) populateFirecrackerAssets(ctx context.Context, releaseBaseURL, out
 
 	if needKata {
 		baseURL := strings.TrimSuffix(releaseBaseURL, "/")
-		kataURL := fmt.Sprintf("%s/kata-containers/kata-containers/releases/download/%s/kata-static-%s-%s.tar.zst",
+		kataURL := fmt.Sprintf("%s/kata-containers/kata-containers/releases/download/%s/kata-static-substrate-%s-%s.tar.zst",
 			baseURL, kataVer, kataVer, firecrackerArch)
-		log.Infof(">> Downloading kata-static %s (%s)...", kataVer, firecrackerArch)
+		log.Infof(">> Downloading kata-static-substrate %s (%s)...", kataVer, firecrackerArch)
 		if err := downloadAndExtractFirecrackerKataAssets(ctx, kataURL, workDir, outDir); err != nil {
 			return err
 		}
@@ -319,6 +375,15 @@ func (e *Env) populateFirecrackerAssets(ctx context.Context, releaseBaseURL, out
 		fcTmp := filepath.Join(workDir, "firecracker")
 		if err := e.stageFirecrackerBinary(ctx, opts, fcTmp); err != nil {
 			return err
+		}
+		if opts.SHA256 != "" {
+			got, err := fileSHA256(fcTmp)
+			if err != nil {
+				return err
+			}
+			if got != opts.SHA256 {
+				return fmt.Errorf("firecracker sha256 mismatch: got %s, want %s", got, opts.SHA256)
+			}
 		}
 		if err := os.Rename(fcTmp, filepath.Join(outDir, "firecracker")); err != nil {
 			return err

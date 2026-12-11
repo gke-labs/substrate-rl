@@ -15,7 +15,9 @@
 package imagecache
 
 import (
+	"fmt"
 	"io/fs"
+	"math"
 	"strings"
 )
 
@@ -137,21 +139,26 @@ func erofsXattrJoin(index uint8, suffix string) string {
 	return suffix
 }
 
-func erofsXattrEntrySizeAligned(name string, value []byte) int {
-	_, suffix := erofsXattrSplit(name)
-	sz := erofsXattrEntrySize + len(suffix) + len(value)
-	return alignUp(sz, 4)
-}
-
-func erofsCalcXattrSize(xattrs map[string][]byte) int {
+func erofsValidateAndCalcXattrSize(xattrs map[string][]byte) (int, error) {
 	if len(xattrs) == 0 {
-		return 0
+		return 0, nil
 	}
 	total := erofsXattrHeaderSize
 	for name, val := range xattrs {
-		total += erofsXattrEntrySizeAligned(name, val)
+		_, suffix := erofsXattrSplit(name)
+		if len(suffix) > math.MaxUint8 {
+			return 0, fmt.Errorf("erofs xattr %q suffix length %d exceeds uint8 max (%d)", name, len(suffix), math.MaxUint8)
+		}
+		if len(val) > math.MaxUint16 {
+			return 0, fmt.Errorf("erofs xattr %q value length %d exceeds uint16 max (%d)", name, len(val), math.MaxUint16)
+		}
+		total += alignUp(erofsXattrEntrySize+len(suffix)+len(val), 4)
 	}
-	return total
+	icount := (total-erofsXattrHeaderSize)/erofsXattrEntrySize + 1
+	if icount > math.MaxUint16 {
+		return 0, fmt.Errorf("erofs inline xattrs size %d (icount %d) exceeds uint16 max (%d)", total, icount, math.MaxUint16)
+	}
+	return total, nil
 }
 
 func erofsXattrICount(xattrSize int) uint16 {

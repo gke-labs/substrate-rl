@@ -29,7 +29,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/fc"
@@ -122,24 +121,14 @@ func guestDiskPath(n int) string {
 	return "/dev/vd" + name
 }
 
-// stageSnapshotDisk copies src when preserve is set or src has multiple hard links
-// so guest writes never mutate shared/cached snapshot inodes.
-func stageSnapshotDisk(ctx context.Context, src, dst string, preserve bool) error {
-	info, err := os.Stat(src)
-	if err != nil {
+// stageSnapshotDisk copies src via reflink/sparse copy so restore retries
+// (including coldBootActorRetrying and Unavailable RPC retries) never lose
+// source disks from from.dir and guest writes never mutate shared cache inodes.
+func stageSnapshotDisk(ctx context.Context, src, dst string) error {
+	if _, err := os.Stat(src); err != nil {
 		return err
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if preserve || !ok || st.Nlink > 1 {
-		return copyReflinkOrSparse(ctx, src, dst)
-	}
-	if err := os.Rename(src, dst); err != nil {
-		if errors.Is(err, syscall.EXDEV) {
-			return copyReflinkOrSparse(ctx, src, dst)
-		}
-		return err
-	}
-	return nil
+	return copyReflinkOrSparse(ctx, src, dst)
 }
 
 func copyReflinkOrSparse(ctx context.Context, srcPath, dstPath string) error {
@@ -224,10 +213,10 @@ func (st *diskStore) prepareActorDisks(
 		upper:       filepath.Join(upperBase, upperImageFile),
 		workDirName: workDirName,
 	}
-	if err := st.stageEtcDisk(ctx, out.etc, from); err != nil {
+	if err := st.prepareLowerAndVolumeDisks(ctx, out, actorDirs, containers, from); err != nil {
 		return nil, err
 	}
-	if err := st.prepareLowerAndVolumeDisks(ctx, out, actorDirs, containers, from); err != nil {
+	if err := st.stageEtcDisk(ctx, out.etc, from); err != nil {
 		return nil, err
 	}
 	if err := st.prepareDurableDisks(ctx, out, actorDirs, containers, from); err != nil {
@@ -241,7 +230,7 @@ func (st *diskStore) prepareActorDisks(
 
 func (st *diskStore) stageEtcDisk(ctx context.Context, dst string, from *restoreSource) error {
 	if from != nil && includesMemory(from.fidelity) {
-		return stageSnapshotDisk(ctx, filepath.Join(from.dir, etcSnapshotFile), dst, from.preserve)
+		return stageSnapshotDisk(ctx, filepath.Join(from.dir, etcSnapshotFile), dst)
 	}
 	return st.buildEtcImage(dst)
 }
@@ -374,6 +363,9 @@ func (st *diskStore) prepareDurableDisks(
 ) error {
 	upperBase := rootfsUpperDir(actorDirs)
 	for _, vol := range durableVolumeNames(containers) {
+		if !isSafeSnapshotToken(vol) {
+			return fmt.Errorf("invalid durable volume name %q", vol)
+		}
 		dst := filepath.Join(upperBase, "durable-"+vol+".ext4")
 		if err := st.stageDurableDisk(ctx, dst, vol, from); err != nil {
 			return fmt.Errorf("preparing durable volume %q: %w", vol, err)
@@ -392,7 +384,7 @@ func (st *diskStore) stageDurableDisk(ctx context.Context, dst, vol string, from
 		return err
 	}
 	if _, err := os.Stat(filepath.Join(from.dir, ext4Snap)); err == nil {
-		return stageSnapshotDisk(ctx, filepath.Join(from.dir, ext4Snap), dst, from.preserve)
+		return stageSnapshotDisk(ctx, filepath.Join(from.dir, ext4Snap), dst)
 	}
 	// Fallback for legacy CHV ROOTFS/VOLUMES snapshots carrying per-volume tar archives.
 	tarSnap, err := durableTarSnapshotFile(vol)
@@ -425,7 +417,7 @@ func (st *diskStore) prepareUpperDisk(
 	}
 	snapPath := filepath.Join(from.dir, upperSnapshotFile)
 	if _, err := os.Stat(snapPath); err == nil {
-		return stageSnapshotDisk(ctx, snapPath, dst, from.preserve)
+		return stageSnapshotDisk(ctx, snapPath, dst)
 	}
 	// Fallback for legacy CHV ROOTFS snapshots carrying rootfs-upper-<container>.tar files.
 	return st.stageLegacyTarUppers(ctx, dst, containers, from.dir)

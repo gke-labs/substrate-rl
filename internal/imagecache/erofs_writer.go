@@ -307,7 +307,9 @@ func (w *erofsWriter) sbAreaBlocks() uint32 {
 func (w *erofsWriter) plan(root *erofsNode) error {
 	w.collectEntries(root)
 	w.totalInodes = computeNlinks(w.entries)
-	w.assignNodeLayouts()
+	if err := w.assignNodeLayouts(); err != nil {
+		return err
+	}
 	return w.assignDataBlocks()
 }
 
@@ -369,23 +371,32 @@ func nodeIsCompact(e *erofsNode) bool {
 		e.mtime == 0 && e.mtimeNs == 0
 }
 
-func (w *erofsWriter) assignNodeLayouts() {
+func (w *erofsWriter) assignNodeLayouts() error {
 	currentOff := 0
 	for _, e := range w.entries {
 		if e.hardLinkPrimary != nil {
 			continue
 		}
-		currentOff = w.planPrimaryNode(e, currentOff)
+		var err error
+		currentOff, err = w.planPrimaryNode(e, currentOff)
+		if err != nil {
+			return err
+		}
 	}
 	for _, e := range w.entries {
 		if e.hardLinkPrimary != nil {
 			e.nid = e.hardLinkPrimary.nid
 		}
 	}
+	return nil
 }
 
-func (w *erofsWriter) planPrimaryNode(e *erofsNode, currentOff int) int {
-	e.xattrSize = erofsCalcXattrSize(e.xattrs)
+func (w *erofsWriter) planPrimaryNode(e *erofsNode, currentOff int) (int, error) {
+	xattrSize, err := erofsValidateAndCalcXattrSize(e.xattrs)
+	if err != nil {
+		return 0, fmt.Errorf("planning node %q: %w", e.name, err)
+	}
+	e.xattrSize = xattrSize
 	e.compact = nodeIsCompact(e)
 	inodeSize := erofsNodeCoreSize(e)
 	headerSize := inodeSize + e.xattrSize
@@ -400,7 +411,7 @@ func (w *erofsWriter) planPrimaryNode(e *erofsNode, currentOff int) int {
 	e.layout, e.chunkBits = w.chooseNodeLayout(e, inBlockOff, headerSize)
 	e.trailingSize = erofsTrailingSize(e)
 	e.chunkPad = erofsChunkPad(e, inodeSize)
-	return currentOff + alignUp(headerSize+e.chunkPad+e.trailingSize, erofsInodeCompactSize)
+	return currentOff + alignUp(headerSize+e.chunkPad+e.trailingSize, erofsInodeCompactSize), nil
 }
 
 func (w *erofsWriter) chooseNodeLayout(e *erofsNode, inBlockOff, headerSize int) (uint8, uint8) {

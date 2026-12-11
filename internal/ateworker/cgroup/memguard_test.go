@@ -103,7 +103,7 @@ func TestMemoryGuardPaused(t *testing.T) {
 	}
 }
 
-func TestMemoryGuardIncludeFilePagesPreservedAcrossResume(t *testing.T) {
+func TestMemoryGuardIncludeMappedFilePagesPreservedAcrossResume(t *testing.T) {
 	const limit = 256 << 20
 	root, name := t.TempDir(), "uid-file"
 	dir := filepath.Join(root, name)
@@ -113,7 +113,7 @@ func TestMemoryGuardIncludeFilePagesPreservedAcrossResume(t *testing.T) {
 	over := limit + 32<<20
 	for f, v := range map[string]string{
 		"memory.current": strconv.Itoa(over) + "\n",
-		"memory.stat":    "anon 1048576\nfile " + strconv.Itoa(over-1048576) + "\nkernel 0\nsock 0\nshmem 0\n",
+		"memory.stat":    "anon 1048576\nfile " + strconv.Itoa(over-1048576) + "\nfile_mapped " + strconv.Itoa(over-1048576) + "\nkernel 0\nsock 0\nshmem 0\n",
 		"cgroup.kill":    "",
 		"cgroup.events":  "populated 0\nfrozen 0\n",
 	} {
@@ -128,14 +128,14 @@ func TestMemoryGuardIncludeFilePagesPreservedAcrossResume(t *testing.T) {
 		t.Fatal("default MemoryGuard killed a file-page-dominated cgroup")
 	}
 
-	g := NewMemoryGuard(MemoryWatchConfig{IncludeFilePages: true})
-	g.SetWatchConfig(MemoryWatchConfig{IncludeFilePages: true})
+	g := NewMemoryGuard(MemoryWatchConfig{IncludeMappedFilePages: true})
+	g.SetWatchConfig(MemoryWatchConfig{IncludeMappedFilePages: true})
 	g.Resume(limit)
 	g.Pause()
 	g.Resume(limit)
 	kill, ok := g.Check(context.Background(), root, name)
 	if !ok {
-		t.Fatal("MemoryGuard with IncludeFilePages did not kill file-backed cgroup after Pause/Resume")
+		t.Fatal("MemoryGuard with IncludeMappedFilePages did not kill file-backed cgroup after Pause/Resume")
 	}
 	if err := <-kill.Done; err != nil {
 		t.Fatalf("kill failed: %v", err)

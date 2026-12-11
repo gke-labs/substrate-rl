@@ -337,3 +337,52 @@ func TestReleaseProviderLeases(t *testing.T) {
 		t.Errorf("ReleaseImage calls = %d after a second release, want 2", got)
 	}
 }
+
+func TestPrepareOCIDirectoryBuildVMDKBypassesImageProvider(t *testing.T) {
+	gates := preview.NewForTest(t, string(preview.GateImageProviderPlugin))
+	useTempNodeDirs(t)
+	host := imageVolumeTestRegistry(t)
+	ref := pushTestImage(t, host+"/app:v1", singleFileLayer(t, "app-bin", "hello"))
+	volRef := pushTestImage(t, host+"/models:v1", singleFileLayer(t, "weights", "w"))
+	volumes := []*ateletpb.Volume{{Name: "models", Image: &ateletpb.ImageVolumeSource{Reference: volRef}}}
+	mounts := []*ateletpb.VolumeMount{{Name: "models", MountPath: "/models"}}
+
+	layerDir := streamedLayerDir(t)
+	provider := providermock.New("nydus")
+	provider.PrepareImageFunc = func(context.Context, *providerclient.PrepareRequest) (*providerclient.PrepareResult, error) {
+		return streamedResult(layerDir), nil
+	}
+	store := newImageVolumeStore(t)
+	images := imageSource{cache: store, provider: provider, authModes: &providerAuthModes{}, gates: gates}
+
+	if _, _, err := prepareOCIDirectory(t.Context(), images, store, "actor-vmdk", "app", ref, volumes, mounts, true); err != nil {
+		t.Fatalf("prepareOCIDirectory(buildVMDK=true): %v", err)
+	}
+	if len(provider.PrepareCalls) != 0 {
+		t.Errorf("imageProvider PrepareImage called %d times with buildVMDK=true, want 0", len(provider.PrepareCalls))
+	}
+	spec, err := imagecache.ReadSpec(ateletpath.OCIBundlePath("actor-vmdk", "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.StoreLayers) == 0 || spec.VMDK == nil || spec.VMDK.Path == "" {
+		t.Fatalf("expected StoreLayers and VMDK populated, got StoreLayers=%v VMDK=%+v", spec.StoreLayers, spec.VMDK)
+	}
+	if len(spec.ImageVolumes) != 1 || len(spec.ImageVolumes[0].StoreLayers) == 0 || spec.ImageVolumes[0].VMDK == nil {
+		t.Fatalf("expected image volume StoreLayers and VMDK populated, got %+v", spec.ImageVolumes)
+	}
+
+	// populateContainerVMDKs must reject specs that have LowerDirs without StoreLayers.
+	badSpec := &imagecache.OverlaySpec{LowerDirs: []string{layerDir}}
+	if err := populateContainerVMDKs(t.Context(), store, "app", badSpec); err == nil {
+		t.Fatal("populateContainerVMDKs accepted LowerDirs without StoreLayers")
+	}
+	badVolSpec := &imagecache.OverlaySpec{
+		StoreLayers:  spec.StoreLayers,
+		LowerDirs:    spec.LowerDirs,
+		ImageVolumes: []imagecache.ImageVolumeOverlay{{Name: "models", LowerDirs: []string{layerDir}}},
+	}
+	if err := populateContainerVMDKs(t.Context(), store, "app", badVolSpec); err == nil {
+		t.Fatal("populateContainerVMDKs accepted image volume LowerDirs without StoreLayers")
+	}
+}

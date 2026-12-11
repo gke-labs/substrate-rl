@@ -483,43 +483,173 @@ func sendFileChunk(ctx context.Context, ac guestSystemInfoAgent, guestPath strin
 	})
 }
 
-func (s *systemInfoSyncer) StartWatcher(parent context.Context, ac guestSystemInfoAgent) context.CancelFunc {
-	s.EnableInPlace()
-	ctx, cancel := context.WithCancel(parent)
-	w, err := fsnotify.NewWatcher()
-	if err != nil {
-		slog.WarnContext(ctx, "fsnotify unavailable for system-info; polling only", slog.Any("err", err))
-		go s.pollLoop(ctx, ac, nil)
-		return cancel
-	}
-	s.addWatchDirs(w)
-	go s.pollLoop(ctx, ac, w)
-	return cancel
+// sysInfoWatchHub multiplexes a single fsnotify.Watcher across all actors in
+// the worker so scaling to --max-actors=4000 never exhausts Linux's default
+// fs.inotify.max_user_instances (128).
+type sysInfoWatchHub struct {
+	mu      sync.Mutex
+	watcher *fsnotify.Watcher
+	subs    map[string]map[chan fsnotify.Event]struct{}
+	chDirs  map[chan fsnotify.Event]map[string]struct{}
 }
 
-func (s *systemInfoSyncer) addWatchDirs(w *fsnotify.Watcher) {
-	_ = w.Add(s.rootsDir)
+var sharedSysInfoHub sysInfoWatchHub
+
+func (h *sysInfoWatchHub) ensureStarted() error {
+	if h.watcher != nil {
+		return nil
+	}
+	w, err := fsnotify.NewWatcher()
+	if err != nil {
+		return err
+	}
+	h.watcher = w
+	h.subs = make(map[string]map[chan fsnotify.Event]struct{})
+	h.chDirs = make(map[chan fsnotify.Event]map[string]struct{})
+	go h.dispatch(w)
+	return nil
+}
+
+func (h *sysInfoWatchHub) dispatch(w *fsnotify.Watcher) {
+	for {
+		select {
+		case ev, ok := <-w.Events:
+			if !ok {
+				return
+			}
+			h.fanOut(ev)
+		case _, ok := <-w.Errors:
+			if !ok {
+				return
+			}
+		}
+	}
+}
+
+func (h *sysInfoWatchHub) fanOut(ev fsnotify.Event) {
+	name := filepath.Clean(ev.Name)
+	dir := filepath.Clean(filepath.Dir(name))
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range h.subs[dir] {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	if name != dir {
+		for ch := range h.subs[name] {
+			select {
+			case ch <- ev:
+			default:
+			}
+		}
+	}
+}
+
+func (h *sysInfoWatchHub) subscribe() (chan fsnotify.Event, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.ensureStarted(); err != nil {
+		return nil, err
+	}
+	ch := make(chan fsnotify.Event, 16)
+	h.chDirs[ch] = make(map[string]struct{})
+	return ch, nil
+}
+
+func (h *sysInfoWatchHub) addDir(ch chan fsnotify.Event, dir string) {
+	dir = filepath.Clean(dir)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.watcher == nil {
+		return
+	}
+	dirs, ok := h.chDirs[ch]
+	if !ok {
+		return
+	}
+	if _, exists := dirs[dir]; exists {
+		return
+	}
+	set := h.subs[dir]
+	if len(set) == 0 {
+		if err := h.watcher.Add(dir); err != nil {
+			return
+		}
+		set = make(map[chan fsnotify.Event]struct{})
+		h.subs[dir] = set
+	}
+	set[ch] = struct{}{}
+	dirs[dir] = struct{}{}
+}
+
+func (h *sysInfoWatchHub) unsubscribe(ch chan fsnotify.Event) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	dirs := h.chDirs[ch]
+	delete(h.chDirs, ch)
+	for dir := range dirs {
+		set := h.subs[dir]
+		delete(set, ch)
+		if len(set) == 0 {
+			delete(h.subs, dir)
+			if h.watcher != nil {
+				_ = h.watcher.Remove(dir)
+			}
+		}
+	}
+}
+
+func (s *systemInfoSyncer) StartWatcher(parent context.Context, ac guestSystemInfoAgent) context.CancelFunc {
+	return s.startWatcherWithHub(parent, ac, &sharedSysInfoHub)
+}
+
+func (s *systemInfoSyncer) startWatcherWithHub(parent context.Context, ac guestSystemInfoAgent, hub *sysInfoWatchHub) context.CancelFunc {
+	s.EnableInPlace()
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	ch, err := hub.subscribe()
+	if err != nil {
+		slog.WarnContext(ctx, "fsnotify unavailable for system-info; polling only", slog.Any("err", err))
+		go func() {
+			defer close(done)
+			s.pollLoop(ctx, ac, nil, nil)
+		}()
+		return func() {
+			cancel()
+			<-done
+		}
+	}
+	s.addWatchDirs(hub, ch)
+	go func() {
+		defer close(done)
+		defer hub.unsubscribe(ch)
+		s.pollLoop(ctx, ac, hub, ch)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func (s *systemInfoSyncer) addWatchDirs(hub *sysInfoWatchHub, ch chan fsnotify.Event) {
+	hub.addDir(ch, s.rootsDir)
 	for _, vol := range s.volumes {
 		_ = filepath.WalkDir(filepath.Join(s.rootsDir, vol), func(p string, d fs.DirEntry, err error) error {
 			if err == nil && d.IsDir() {
-				_ = w.Add(p)
+				hub.addDir(ch, p)
 			}
 			return nil
 		})
 	}
 }
 
-func (s *systemInfoSyncer) pollLoop(ctx context.Context, ac guestSystemInfoAgent, w *fsnotify.Watcher) {
-	var events <-chan fsnotify.Event
-	var errs <-chan error
-	if w != nil {
-		defer w.Close()
-		events, errs = w.Events, w.Errors
-	}
+func (s *systemInfoSyncer) pollLoop(ctx context.Context, ac guestSystemInfoAgent, hub *sysInfoWatchHub, events chan fsnotify.Event) {
 	ticker := time.NewTicker(systemInfoPollInterval)
 	defer ticker.Stop()
 	for {
-		if !s.pollOnce(ctx, ac, w, events, errs, ticker.C) {
+		if !s.pollOnce(ctx, ac, hub, events, ticker.C) {
 			return
 		}
 	}
@@ -528,9 +658,8 @@ func (s *systemInfoSyncer) pollLoop(ctx context.Context, ac guestSystemInfoAgent
 func (s *systemInfoSyncer) pollOnce(
 	ctx context.Context,
 	ac guestSystemInfoAgent,
-	w *fsnotify.Watcher,
-	events <-chan fsnotify.Event,
-	errs <-chan error,
+	hub *sysInfoWatchHub,
+	events chan fsnotify.Event,
 	ticks <-chan time.Time,
 ) bool {
 	select {
@@ -540,21 +669,19 @@ func (s *systemInfoSyncer) pollOnce(
 		if !ok {
 			return false
 		}
-		s.handleWatchEvent(ctx, ac, w, ev)
-	case _, ok := <-errs:
-		return ok
+		s.handleWatchEvent(ctx, ac, hub, events, ev)
 	case <-ticks:
 		s.syncQuietly(ctx, ac)
 	}
 	return true
 }
 
-func (s *systemInfoSyncer) handleWatchEvent(ctx context.Context, ac guestSystemInfoAgent, w *fsnotify.Watcher, ev fsnotify.Event) {
+func (s *systemInfoSyncer) handleWatchEvent(ctx context.Context, ac guestSystemInfoAgent, hub *sysInfoWatchHub, ch chan fsnotify.Event, ev fsnotify.Event) {
 	if isAtomicTempFile(filepath.Base(ev.Name)) {
 		return
 	}
-	if w != nil && ev.Has(fsnotify.Create) {
-		s.addWatchDirs(w)
+	if hub != nil && ch != nil && ev.Has(fsnotify.Create) {
+		s.addWatchDirs(hub, ch)
 	}
 	s.syncQuietly(ctx, ac)
 }

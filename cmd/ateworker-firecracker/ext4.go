@@ -128,12 +128,13 @@ func writeExt4Superblocks(f *os.File, layout *ext4Layout, gdt []byte) error {
 
 func computeExt4Layout(sizeBytes int64) (ext4Layout, error) {
 	totalBlocks64 := sizeBytes / ext4BlockSize
-	if totalBlocks64 < 512 || totalBlocks64 > 0xFFFFFFFF {
+	const maxTotalBlocks = 0xFFFFFFFF - (ext4BlocksPerGroup - 1)
+	if totalBlocks64 < 512 || totalBlocks64 > maxTotalBlocks {
 		return ext4Layout{}, fmt.Errorf("ext4 size %d out of supported range", sizeBytes)
 	}
 	totalBlocks := uint32(totalBlocks64)
 	bpg := uint32(ext4BlocksPerGroup)
-	numGroups := (totalBlocks + bpg - 1) / bpg
+	numGroups := uint32((totalBlocks64 + ext4BlocksPerGroup - 1) / ext4BlocksPerGroup)
 	gdtBlocks := ext4GDTBlocks(numGroups)
 	inodesPerGroup, inodeTableBlocks := ext4InodesPerGroup(min(totalBlocks, bpg))
 

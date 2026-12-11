@@ -25,6 +25,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -34,6 +35,7 @@ import (
 	"github.com/spf13/pflag"
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/fc"
+	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/kata"
 	"go.ate.dev/substrate/internal/actorlock"
 	"go.ate.dev/substrate/internal/actorlog"
 	"go.ate.dev/substrate/internal/apierror"
@@ -119,8 +121,12 @@ func do(ctx context.Context) error {
 	if err := serverboot.SetLogLevel(*logLevelFlag); err != nil {
 		return err
 	}
-	if _, err := preview.New(*previewFlags...); err != nil {
+	previewGates, err := preview.New(*previewFlags...)
+	if err != nil {
 		return fmt.Errorf("invalid --preview: %w", err)
+	}
+	if err := validatePreviewGates(previewGates); err != nil {
+		return err
 	}
 	slog.InfoContext(ctx, "ateworker-firecracker booting", slog.String("version", version.Version))
 	if *maxActors < 0 {
@@ -199,6 +205,7 @@ func do(ctx context.Context) error {
 	if err := cgroup.Delegate(ctx); err != nil {
 		return fmt.Errorf("while delegating the worker cgroup: %w", err)
 	}
+	kata.CleanupOrphanedSandboxes(ctx)
 
 	tunnel, err := atunnel.Start(ctx, *tunnelConfig, actornet.ActorHTTPUpstream, mp.Meter(serviceName))
 	if err != nil {
@@ -207,6 +214,8 @@ func do(ctx context.Context) error {
 	svc := NewService(*podUID, *fcBinary, *guestDebug, *maxActors, tunnel, actorLogger, bootID, newDefaultDiskStore())
 	svc.snapshotStagingDir = *snapshotStagingDir
 	svc.throttleMemory = cgroup.PSIEnabled(cgroup.Root)
+	_, cgroupKillErr := os.Stat(filepath.Join(cgroup.Root, "cgroup.kill"))
+	svc.cgroupKillAvailable = cgroupKillErr == nil
 	if !svc.throttleMemory {
 		slog.WarnContext(ctx, "Kernel has no cgroup memory pressure (PSI), so actor cgroups get no memory limit")
 	}
@@ -281,24 +290,25 @@ func do(ctx context.Context) error {
 type AteWorkerService struct {
 	ateworkerpb.UnimplementedWorkerServer
 
-	locks              *actorlock.Locks
-	inFlight           *actorlock.InFlight
-	crashReporter      crashReporter
-	bootID             string
-	shuttingDown       atomic.Bool
-	epoch              register.Epoch
-	podUID             string
-	selfExe            string
-	fcBinary           string
-	snapshotStagingDir string
-	guestDebug         bool
-	disks              *diskStore
-	snapshotWrites     chan struct{}
-	borrow             *memborrow.Ledger
-	throttleMemory     bool
-	actorLogger        *actorlog.ActorLogger
-	tunnel             *atunnel.Tunnel
-	usage              *workerstats.UsageEmitter
+	locks               *actorlock.Locks
+	inFlight            *actorlock.InFlight
+	crashReporter       crashReporter
+	bootID              string
+	shuttingDown        atomic.Bool
+	epoch               register.Epoch
+	podUID              string
+	selfExe             string
+	fcBinary            string
+	snapshotStagingDir  string
+	guestDebug          bool
+	disks               *diskStore
+	snapshotWrites      chan struct{}
+	borrow              *memborrow.Ledger
+	throttleMemory      bool
+	cgroupKillAvailable bool
+	actorLogger         *actorlog.ActorLogger
+	tunnel              *atunnel.Tunnel
+	usage               *workerstats.UsageEmitter
 
 	actorsMu   sync.RWMutex
 	guestSlots chan struct{}
@@ -356,6 +366,13 @@ var supportedFidelities = []ateworkerpb.SnapshotFidelity{
 	ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
 	ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
 	ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+}
+
+func validatePreviewGates(gates *preview.Gates) error {
+	if gates != nil && gates.IsEnabled(preview.GateActorIPv6) {
+		return fmt.Errorf("preview gate %q is not supported by %s", preview.GateActorIPv6, serviceName)
+	}
+	return nil
 }
 
 func validateFidelity(fidelity ateworkerpb.SnapshotFidelity) error {

@@ -35,20 +35,58 @@ type sandboxMount struct {
 	dir string
 }
 
-func CleanupSandboxState(ctx context.Context, id string) {
+// CleanupSandboxDirs detaches leftover mounts and removes the per-actor VM dir.
+func CleanupSandboxDirs(ctx context.Context, id string) {
 	dirs := []string{filepath.Join(vcVMDir, id)}
 	cleanupSandboxDirs(ctx, dirs)
+}
+
+// KillOrphanedSandboxProcesses sweeps /proc for Firecracker processes belonging
+// to actor id. Used only as a fallback when cgroup.kill is unavailable or fails.
+func KillOrphanedSandboxProcesses(ctx context.Context, id string) {
 	killOrphanedSandboxProcesses(ctx, id)
 }
 
+// CleanupOrphanedSandboxes runs once at worker startup to kill any Firecracker
+// processes and clean up leftover VM directories from a previous crashed worker.
+func CleanupOrphanedSandboxes(ctx context.Context) {
+	entries, err := os.ReadDir(vcVMDir)
+	if err != nil {
+		return
+	}
+	var ids []string
+	var dirs []string
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		ids = append(ids, e.Name())
+		dirs = append(dirs, filepath.Join(vcVMDir, e.Name()))
+	}
+	if len(ids) == 0 {
+		return
+	}
+	killOrphanedSandboxProcessesBatch(ctx, ids)
+	cleanupSandboxDirs(ctx, dirs)
+}
+
 func cleanupSandboxDirs(ctx context.Context, dirs []string) {
+	var existing []string
+	for _, d := range dirs {
+		if _, err := os.Stat(d); err == nil {
+			existing = append(existing, d)
+		}
+	}
+	if len(existing) == 0 {
+		return
+	}
 	b, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
 		slog.WarnContext(ctx, "Cannot read mountinfo; leaving sandbox dirs in place", slog.Any("err", err))
 		return
 	}
-	removable := detachSandboxMounts(ctx, dirs, parseSandboxMounts(string(b), dirs))
-	for _, d := range dirs {
+	removable := detachSandboxMounts(ctx, existing, parseSandboxMounts(string(b), existing))
+	for _, d := range existing {
 		if !removable[d] {
 			slog.WarnContext(ctx, "Leaving sandbox dir in place: mounts under it were not all detached", slog.String("dir", d))
 			continue
@@ -99,6 +137,13 @@ func detachSandboxMounts(ctx context.Context, dirs []string, mounts []sandboxMou
 }
 
 func killOrphanedSandboxProcesses(ctx context.Context, id string) {
+	killOrphanedSandboxProcessesBatch(ctx, []string{id})
+}
+
+func killOrphanedSandboxProcessesBatch(ctx context.Context, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return
@@ -109,17 +154,34 @@ func killOrphanedSandboxProcesses(ctx context.Context, id string) {
 		if perr != nil || pid == self {
 			continue
 		}
-		killIfSandboxProcess(ctx, id, pid, e.Name())
+		killIfAnySandboxProcess(ctx, ids, pid, e.Name())
 	}
 }
 
-func killIfSandboxProcess(ctx context.Context, id string, pid int, procEntry string) {
+func killIfAnySandboxProcess(ctx context.Context, ids []string, pid int, procEntry string) {
 	cmdline, err := os.ReadFile(filepath.Join("/proc", procEntry, "cmdline"))
 	if err != nil {
 		return
 	}
+	cmdStr := string(cmdline)
+	var matchedIDs []string
+	for _, id := range ids {
+		if strings.Contains(cmdStr, id) {
+			matchedIDs = append(matchedIDs, id)
+		}
+	}
+	if len(matchedIDs) == 0 {
+		return
+	}
 	exe, _ := os.Readlink(filepath.Join("/proc", procEntry, "exe"))
-	if !isSandboxProcess(id, string(cmdline), exe) {
+	matched := false
+	for _, id := range matchedIDs {
+		if isSandboxProcess(id, cmdStr, exe) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
 		return
 	}
 	if err := unix.Kill(pid, unix.SIGKILL); err != nil {

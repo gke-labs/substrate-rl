@@ -26,10 +26,12 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -940,5 +942,298 @@ func TestEROFSModeConversions(t *testing.T) {
 	}
 	if got := erofsModeToGoMode(0); got&os.ModeIrregular == 0 {
 		t.Errorf("unknown mode 0 -> %v, want ModeIrregular", got)
+	}
+}
+
+func TestEROFSXattrOverflowRejected(t *testing.T) {
+	writeWithXattrs := func(xattrs map[string][]byte) error {
+		root := newEROFSDir("", erofsStatTypeDir|0o755, 0, 0)
+		root.setChild(&erofsNode{
+			name:   "f",
+			mode:   erofsStatTypeReg | 0o644,
+			xattrs: xattrs,
+		})
+		f, err := os.CreateTemp(t.TempDir(), "xattr-*.erofs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		_, err = writeEROFS(f, root, erofsWriteOptions{})
+		return err
+	}
+
+	// Suffix length boundary: 255 allowed, 256 rejected.
+	okSuffix := "user." + strings.Repeat("a", math.MaxUint8)
+	if err := writeWithXattrs(map[string][]byte{okSuffix: []byte("v")}); err != nil {
+		t.Fatalf("suffix len %d rejected: %v", math.MaxUint8, err)
+	}
+	badSuffix := "user." + strings.Repeat("a", math.MaxUint8+1)
+	if err := writeWithXattrs(map[string][]byte{badSuffix: []byte("v")}); err == nil {
+		t.Fatalf("suffix len %d succeeded, want error", math.MaxUint8+1)
+	}
+
+	// Value length boundary: 65535 allowed, 65536 rejected.
+	if err := writeWithXattrs(map[string][]byte{"user.k": make([]byte, math.MaxUint16)}); err != nil {
+		t.Fatalf("value len %d rejected: %v", math.MaxUint16, err)
+	}
+	if err := writeWithXattrs(map[string][]byte{"user.k": make([]byte, math.MaxUint16+1)}); err == nil {
+		t.Fatalf("value len %d succeeded, want error", math.MaxUint16+1)
+	}
+
+	// Total inline xattrs > 262,148 bytes (icount > 65535) must fail rather than wrap uint16.
+	many := make(map[string][]byte, 5)
+	for i := range 5 {
+		many[fmt.Sprintf("user.k%d", i)] = make([]byte, 60000)
+	}
+	if err := writeWithXattrs(many); err == nil {
+		t.Fatalf("inline xattrs > 262148 bytes succeeded, want uint16 icount overflow error")
+	}
+}
+
+func TestPopulateOverlayVMDKRejectsProviderOnlySpec(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Rootfs with LowerDirs (e.g. ImageProviderPlugin) and no StoreLayers must fail.
+	spec := &OverlaySpec{
+		LowerDirs: []string{"/provider/layer-0"},
+		ExtraDirs: []string{"/app"},
+	}
+	if _, err := store.populateOverlayVMDK(ctx, spec); err == nil {
+		t.Fatal("populateOverlayVMDK accepted rootfs LowerDirs without StoreLayers")
+	}
+
+	// Image volume with LowerDirs and no StoreLayers must fail.
+	layerDir, _ := makeLayerInPool(t, store, []testTarEntry{
+		{name: "ok.txt", typeflag: tar.TypeReg, body: []byte("ok"), mode: 0o644},
+	})
+	volSpec := &OverlaySpec{
+		StoreLayers: []string{layerDir},
+		LowerDirs:   []string{filepath.Join(layerDir, layerFSDirName)},
+		ImageVolumes: []ImageVolumeOverlay{{
+			Name:      "models",
+			LowerDirs: []string{"/provider/vol-0"},
+		}},
+	}
+	if _, err := store.populateOverlayVMDK(ctx, volSpec); err == nil {
+		t.Fatal("populateOverlayVMDK accepted image volume LowerDirs without StoreLayers")
+	}
+}
+
+func TestRetireVMDKConcurrentWithCachedHit(t *testing.T) {
+	ctx := context.Background()
+	store, err := New(t.TempDir(), WithMinAge(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	layerDir, _ := makeLayerInPool(t, store, []testTarEntry{
+		{name: "race.txt", typeflag: tar.TypeReg, body: []byte("race"), mode: 0o644},
+	})
+	spec, err := store.EnsureVMDK(ctx, []string{layerDir}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(store.vmdkEntryDir(spec.Key), old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			store.cachedVMDKHit(spec.Key)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		var stats EvictStats
+		_, _ = store.retireVMDKIfUnused(store.vmdkRootDir(), spec.Key, map[string]int{}, time.Now().Add(-time.Minute), false, &stats)
+	}()
+	wg.Wait()
+}
+
+func TestLayerSizeReadOnlyIncludesEROFS(t *testing.T) {
+	ctx := context.Background()
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	layerDir, hash := makeLayerInPool(t, store, []testTarEntry{
+		{name: "data.bin", typeflag: tar.TypeReg, body: bytes.Repeat([]byte("x"), 16384), mode: 0o644},
+	})
+	if _, err := store.EnsureVMDK(ctx, []string{layerDir}, nil); err != nil {
+		t.Fatal(err)
+	}
+	erofsSize := layerEROFSSize(layerDir)
+	if erofsSize == 0 {
+		t.Fatal("expected non-zero layer.erofs size")
+	}
+
+	// Path 1: recorded allocated file.
+	allocFile := filepath.Join(layerDir, layerAllocatedFileName)
+	if err := os.WriteFile(allocFile, []byte("8192\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotRecorded, err := store.layerSizeReadOnly(hash.Hex, layerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRecorded, err := store.layerSize(layerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRecorded != wantRecorded || gotRecorded != 8192+erofsSize {
+		t.Fatalf("recorded layerSizeReadOnly = %d, want %d (matching layerSize=%d)", gotRecorded, 8192+erofsSize, wantRecorded)
+	}
+
+	// Path 2: remembered size (without allocated file).
+	if err := os.Remove(allocFile); err != nil {
+		t.Fatal(err)
+	}
+	store.measuredMu.Lock()
+	store.measured = map[string]int64{layerDir: 4096}
+	store.measuredMu.Unlock()
+	gotRemembered, err := store.layerSizeReadOnly(hash.Hex, layerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRemembered != 4096+erofsSize {
+		t.Fatalf("remembered layerSizeReadOnly = %d, want %d", gotRemembered, 4096+erofsSize)
+	}
+
+	// Path 3: walked size (neither allocated file nor remembered).
+	store.measuredMu.Lock()
+	store.measured = nil
+	store.measuredMu.Unlock()
+	walkedFS, err := walkLayerSize(layerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotWalked, err := store.layerSizeReadOnly(hash.Hex, layerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotWalked != walkedFS+erofsSize {
+		t.Fatalf("walked layerSizeReadOnly = %d, want %d", gotWalked, walkedFS+erofsSize)
+	}
+}
+
+func TestSweepLayerEROFSTempFiles(t *testing.T) {
+	ctx := context.Background()
+	cacheDir := t.TempDir()
+	store, err := New(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layerDir, _ := makeLayerInPool(t, store, []testTarEntry{
+		{name: "a.txt", typeflag: tar.TypeReg, body: []byte("hello"), mode: 0o644},
+	})
+	if _, err := store.EnsureVMDK(ctx, []string{layerDir}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tmpEROFS := filepath.Join(layerDir, ".tmp-layer.erofs-crash123")
+	tmpMeta := filepath.Join(layerDir, ".tmp-layer.erofs.meta-crash123")
+	for _, p := range []string{tmpEROFS, tmpMeta} {
+		if err := os.WriteFile(p, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := New(cacheDir); err != nil {
+		t.Fatalf("reopening store: %v", err)
+	}
+	for _, p := range []string{tmpEROFS, tmpMeta} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("leftover temp file %q survived startup sweep: %v", p, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(layerDir, layerEROFSFileName)); err != nil {
+		t.Errorf("finalized layer.erofs was removed by startup sweep: %v", err)
+	}
+}
+
+func TestVMDKCacheKeyLengthPrefixed(t *testing.T) {
+	k1 := vmdkCacheKey([]string{"aaaa"}, []string{"dir1\ndir2"})
+	k2 := vmdkCacheKey([]string{"aaaa"}, []string{"dir1", "dir2"})
+	if k1 == k2 {
+		t.Fatalf("newline-containing extra dir collided with two separate extra dirs: %s", k1)
+	}
+	k3 := vmdkCacheKey([]string{"aaaa", "--"}, []string{"b"})
+	k4 := vmdkCacheKey([]string{"aaaa"}, []string{"--", "b"})
+	if k3 == k4 {
+		t.Fatalf("layer/extra boundary collided on '--': %s", k3)
+	}
+}
+
+func TestDirTimeSnapshotRestorePreservesMtime(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "declared")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantTime := time.Date(2024, 5, 6, 7, 8, 9, 123456789, time.UTC)
+	if err := os.Chtimes(sub, wantTime, wantTime); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	savedDir, savedTS, ok := snapshotDeepestExistingDirTime(root, "declared/new-implicit")
+	if !ok || savedDir != "declared" {
+		t.Fatalf("snapshotDeepestExistingDirTime = (%q, %v), want (declared, true)", savedDir, ok)
+	}
+	if err := root.MkdirAll("declared/new-implicit", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	restoreDirTime(root, savedDir, savedTS)
+
+	fi, err := os.Stat(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fi.ModTime().Equal(wantTime) {
+		t.Errorf("restored mtime = %v, want %v", fi.ModTime(), wantTime)
+	}
+}
+
+func TestEROFSValidatesWithFsckErofs(t *testing.T) {
+	fsckBin, err := exec.LookPath("fsck.erofs")
+	if err != nil {
+		for _, cand := range []string{"/sbin/fsck.erofs", "/usr/sbin/fsck.erofs"} {
+			if _, statErr := os.Stat(cand); statErr == nil {
+				fsckBin = cand
+				break
+			}
+		}
+	}
+	if fsckBin == "" {
+		t.Skip("fsck.erofs not installed on test host")
+	}
+
+	ctx := context.Background()
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	layerDir, _ := makeLayerInPool(t, store, []testTarEntry{
+		{name: "dir/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "dir/hello.txt", typeflag: tar.TypeReg, body: []byte("hello erofs"), mode: 0o644},
+		{name: "dir/link.txt", typeflag: tar.TypeSymlink, linkname: "hello.txt"},
+	})
+	if _, err := store.EnsureVMDK(ctx, []string{layerDir}, nil); err != nil {
+		t.Fatal(err)
+	}
+	erofsImg := filepath.Join(layerDir, layerEROFSFileName)
+	if out, err := exec.Command(fsckBin, erofsImg).CombinedOutput(); err != nil {
+		t.Fatalf("fsck.erofs %s failed: %v\n%s", erofsImg, err, out)
 	}
 }

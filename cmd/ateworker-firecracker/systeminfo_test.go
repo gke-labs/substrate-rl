@@ -382,3 +382,121 @@ func TestSystemInfoWatcherSyncsLiveRotation(t *testing.T) {
 	}
 	t.Fatal("watcher did not sync rotated system-info file in time")
 }
+
+func TestSystemInfoSharedWatcherScalesBeyondInotifyInstanceLimit(t *testing.T) {
+	// Default Linux fs.inotify.max_user_instances is 128; 160 actors sharing one hub must all succeed.
+	const numActors = 160
+	var hub sysInfoWatchHub
+	t.Cleanup(func() {
+		hub.mu.Lock()
+		if hub.watcher != nil {
+			_ = hub.watcher.Close()
+		}
+		hub.mu.Unlock()
+	})
+
+	stops := make([]context.CancelFunc, 0, numActors)
+	var lastVolDir string
+	var lastAgent *fakeSysInfoAgent
+	for range numActors {
+		roots := t.TempDir()
+		volDir := filepath.Join(roots, "identity")
+		if err := os.MkdirAll(volDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ac := newFakeSysInfoAgent()
+		s := newSystemInfoSyncer(roots, []string{"identity"}, false)
+		stops = append(stops, s.startWatcherWithHub(context.Background(), ac, &hub))
+		lastVolDir = volDir
+		lastAgent = ac
+	}
+
+	if err := os.WriteFile(filepath.Join(lastVolDir, "token"), []byte("actor-160"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stageTok := path.Join(ocispec.GuestSharedDir, sysInfoStageDirName, "identity", "token")
+	deadline := time.Now().Add(3 * time.Second)
+	synced := false
+	for time.Now().Before(deadline) {
+		lastAgent.mu.Lock()
+		got := string(lastAgent.copied[stageTok])
+		lastAgent.mu.Unlock()
+		if got == "actor-160" {
+			synced = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for _, stop := range stops {
+		stop()
+	}
+	if !synced {
+		t.Fatal("160th shared watcher did not observe file rotation")
+	}
+	hub.mu.Lock()
+	leftSubs, leftDirs := len(hub.chDirs), len(hub.subs)
+	hub.mu.Unlock()
+	if leftSubs != 0 || leftDirs != 0 {
+		t.Errorf("shared hub leaked subscriptions after stop: subs=%d dirs=%d", leftSubs, leftDirs)
+	}
+}
+
+type blockingSysInfoAgent struct {
+	*fakeSysInfoAgent
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingSysInfoAgent) CopyFile(ctx context.Context, req *agentpb.CopyFileRequest) error {
+	select {
+	case <-b.entered:
+	default:
+		close(b.entered)
+	}
+	<-b.release
+	return b.fakeSysInfoAgent.CopyFile(ctx, req)
+}
+
+func TestSystemInfoStopWatcherJoinsInFlightSync(t *testing.T) {
+	roots := t.TempDir()
+	volDir := filepath.Join(roots, "identity")
+	if err := os.MkdirAll(volDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ac := &blockingSysInfoAgent{
+		fakeSysInfoAgent: newFakeSysInfoAgent(),
+		entered:          make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+	s := newSystemInfoSyncer(roots, []string{"identity"}, false)
+	stop := s.StartWatcher(context.Background(), ac)
+
+	if err := os.WriteFile(filepath.Join(volDir, "token"), []byte("in-flight"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ac.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watcher never started CopyFile sync")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+
+	// stop() must wait while CopyFile is still in flight.
+	select {
+	case <-stopped:
+		t.Fatal("stopSystemInfo returned while in-flight Sync was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(ac.release)
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stopSystemInfo did not finish after in-flight Sync completed")
+	}
+}

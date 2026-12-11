@@ -151,13 +151,15 @@ func (s *Store) rememberedSize(layerDir string) (int64, bool) {
 // then walks. It never remembers a walk, so SaveMeasuredSizes never writes for
 // these dirs. Eviction and dry runs use it.
 func (s *Store) layerSizeReadOnly(hex, dir string) (int64, error) {
+	erofs := layerEROFSSize(dir)
 	if n, ok, err := recordedLayerSize(dir); err != nil || ok {
-		return n, err
+		return n + erofs, err
 	}
 	if n, ok := s.rememberedSize(filepath.Join(s.layersDir(), hex)); ok {
-		return n, nil
+		return n + erofs, nil
 	}
-	return walkLayerSize(dir)
+	n, err := walkLayerSize(dir)
+	return n + erofs, err
 }
 
 // recordedLayerSize reads the layer's allocated-bytes file. ok is false when

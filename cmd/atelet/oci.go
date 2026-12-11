@@ -233,6 +233,11 @@ func prepareOCIDirectory(ctx context.Context, images imageSource, imageCache *im
 	if err := initBundleDirs(bundlePath); err != nil {
 		return nil, "", err
 	}
+	if buildVMDK {
+		// Firecracker VMDK builds require unpacked imagecache StoreLayers,
+		// which image provider plugins (e.g. Riptide) do not populate.
+		images.provider = nil
+	}
 	img, imageVolumes, err := resolveBundleImages(ctx, images, actorUID, containerName, ref, volumes, volumeMounts)
 	if err != nil {
 		return nil, "", err
@@ -338,6 +343,14 @@ func collectExtraDirs(volumeMounts []*ateletpb.VolumeMount, cwd string) []string
 }
 
 func populateContainerVMDKs(ctx context.Context, imageCache *imagecache.Store, containerName string, spec *imagecache.OverlaySpec) error {
+	if len(spec.StoreLayers) == 0 && len(spec.LowerDirs) > 0 {
+		return fmt.Errorf("building rootfs VMDK for container %q: overlay spec has LowerDirs without StoreLayers", containerName)
+	}
+	for i := range spec.ImageVolumes {
+		if len(spec.ImageVolumes[i].StoreLayers) == 0 && len(spec.ImageVolumes[i].LowerDirs) > 0 {
+			return fmt.Errorf("building VMDK for image volume %q: overlay spec has LowerDirs without StoreLayers", spec.ImageVolumes[i].Name)
+		}
+	}
 	vg, vctx := errgroup.WithContext(ctx)
 	vg.Go(func() error {
 		vmdk, err := imageCache.EnsureVMDK(vctx, spec.StoreLayers, spec.ExtraDirs)

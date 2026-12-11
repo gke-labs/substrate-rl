@@ -223,6 +223,9 @@ func TestFirecrackerOptionsValidate(t *testing.T) {
 		{name: "url with valid sha", opts: FirecrackerOptions{BinaryURL: "https://example.com/fc", SHA256: validSHA}},
 		{name: "gs url with valid sha", opts: FirecrackerOptions{BinaryURL: "gs://bucket/firecracker", SHA256: validSHA}},
 		{name: "both path and url rejected", opts: FirecrackerOptions{BinaryPath: "/a", BinaryURL: "https://b"}, wantErr: true},
+		{name: "file scheme url rejected", opts: FirecrackerOptions{BinaryURL: "file:///etc/passwd"}, wantErr: true},
+		{name: "ftp scheme url rejected", opts: FirecrackerOptions{BinaryURL: "ftp://example.com/fc"}, wantErr: true},
+		{name: "url without host rejected", opts: FirecrackerOptions{BinaryURL: "https:///fc"}, wantErr: true},
 		{name: "short sha rejected", opts: FirecrackerOptions{BinaryPath: "/a", SHA256: "deadbeef"}, wantErr: true},
 		{name: "uppercase sha rejected", opts: FirecrackerOptions{BinaryPath: "/a", SHA256: strings.ToUpper(validSHA)}, wantErr: true},
 	} {
@@ -345,7 +348,7 @@ func TestAssembleFirecrackerAssetsLocalBinary(t *testing.T) {
 	}
 	archive := validKataSubstrateArchive(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-amd64.tar.zst" {
+		if r.URL.Path == "/kata-containers/kata-containers/releases/download/"+defaultKataVersion+"/kata-static-substrate-"+defaultKataVersion+"-amd64.tar.zst" {
 			_, _ = w.Write(archive)
 			return
 		}
@@ -354,7 +357,7 @@ func TestAssembleFirecrackerAssetsLocalBinary(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	outDir := t.TempDir()
-	digests, err := (&Env{}).assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", FirecrackerOptions{BinaryPath: fcSrc}, kataDigests)
+	digests, err := (&Env{}).assembleFirecrackerAssets(t.Context(), srv.URL, outDir, defaultKataVersion, FirecrackerOptions{BinaryPath: fcSrc}, kataDigests)
 	if err != nil {
 		t.Fatalf("assembleFirecrackerAssets() = %v", err)
 	}
@@ -375,7 +378,7 @@ func TestAssembleFirecrackerAssetsLocalBinary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := firecrackerAssetStamp("4.3.1", sha256HexString(fcBody)); string(stamp) != want {
+	if want := firecrackerAssetStamp(defaultKataVersion, sha256HexString(fcBody)); string(stamp) != want {
 		t.Errorf("stamp = %q, want %q", stamp, want)
 	}
 }
@@ -397,7 +400,7 @@ func TestAssembleFirecrackerAssetsFromTarGzURLAndRawURL(t *testing.T) {
 	kataHits := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-amd64.tar.zst":
+		case "/kata-containers/kata-containers/releases/download/" + defaultKataVersion + "/kata-static-substrate-" + defaultKataVersion + "-amd64.tar.zst":
 			kataHits++
 			_, _ = w.Write(kataArchive)
 		case "/firecracker-v1.19.0-x86_64.tgz":
@@ -422,7 +425,7 @@ func TestAssembleFirecrackerAssetsFromTarGzURLAndRawURL(t *testing.T) {
 		SHA256:    sha256HexString(fcBody),
 	}
 	env := &Env{}
-	if _, err := env.assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", opts, kataDigests); err != nil {
+	if _, err := env.assembleFirecrackerAssets(t.Context(), srv.URL, outDir, defaultKataVersion, opts, kataDigests); err != nil {
 		t.Fatalf("assembleFirecrackerAssets() = %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(outDir, "firecracker"))
@@ -433,8 +436,8 @@ func TestAssembleFirecrackerAssetsFromTarGzURLAndRawURL(t *testing.T) {
 		t.Errorf("firecracker bytes = %q, want %q", got, fcBody)
 	}
 
-	// Re-running with cached Kata files skips re-downloading kata-static.
-	if _, err := env.assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", FirecrackerOptions{SHA256: opts.SHA256}, kataDigests); err != nil {
+	// Re-running with cached Kata files skips re-downloading kata-static-substrate.
+	if _, err := env.assembleFirecrackerAssets(t.Context(), srv.URL, outDir, defaultKataVersion, FirecrackerOptions{SHA256: opts.SHA256}, kataDigests); err != nil {
 		t.Fatalf("second assembleFirecrackerAssets() = %v", err)
 	}
 	if kataHits != 1 {
@@ -442,7 +445,7 @@ func TestAssembleFirecrackerAssetsFromTarGzURLAndRawURL(t *testing.T) {
 	}
 
 	// Raw binary URL also works.
-	if _, err := env.assembleFirecrackerAssets(t.Context(), srv.URL, outDir, "4.3.1", FirecrackerOptions{BinaryURL: srv.URL + "/firecracker-raw"}, kataDigests); err != nil {
+	if _, err := env.assembleFirecrackerAssets(t.Context(), srv.URL, outDir, defaultKataVersion, FirecrackerOptions{BinaryURL: srv.URL + "/firecracker-raw"}, kataDigests); err != nil {
 		t.Fatalf("raw url assembleFirecrackerAssets() = %v", err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(outDir, "firecracker")); string(got) != rawBody {
@@ -558,7 +561,7 @@ func TestAssembleFirecrackerAssetsErrors(t *testing.T) {
 		t.Fatalf("directory BinaryPath err = %v, want not a regular file", err)
 	}
 
-	// Digest mismatch fails without writing stamp.
+	// Digest mismatch fails before renaming onto outDir/firecracker and without writing stamp.
 	fcSrc := filepath.Join(t.TempDir(), "firecracker")
 	if err := os.WriteFile(fcSrc, []byte("actual-bytes"), 0o755); err != nil {
 		t.Fatal(err)
@@ -569,11 +572,32 @@ func TestAssembleFirecrackerAssetsErrors(t *testing.T) {
 		}
 	}
 	opts := FirecrackerOptions{BinaryPath: fcSrc, SHA256: sha256HexString("different-bytes")}
-	if _, err := (&Env{}).assembleFirecrackerAssets(t.Context(), "http://unused", outDir, "4.3.1", opts, kataDigests); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+	if _, err := (&Env{}).assembleFirecrackerAssets(t.Context(), "http://unused", outDir, defaultKataVersion, opts, kataDigests); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
 		t.Fatalf("mismatch err = %v, want sha256 mismatch", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir, "firecracker")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("rejected binary was moved into outDir/firecracker despite digest mismatch: %v", statErr)
 	}
 	if _, statErr := os.Stat(filepath.Join(outDir, assetStampFile)); !errors.Is(statErr, os.ErrNotExist) {
 		t.Errorf("stamp written despite digest mismatch: %v", statErr)
+	}
+	// Subsequent reuse run without flags must fail rather than publish anything.
+	if _, err := (&Env{}).assembleFirecrackerAssets(t.Context(), "http://unused", outDir, defaultKataVersion, FirecrackerOptions{}, kataDigests); err == nil {
+		t.Errorf("reuse after rejected binary unexpectedly succeeded")
+	}
+
+	// An unstamped or tampered outDir/firecracker must be rejected on reuse.
+	if err := os.WriteFile(filepath.Join(outDir, "firecracker"), []byte("unverified-bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&Env{}).assembleFirecrackerAssets(t.Context(), "http://unused", outDir, defaultKataVersion, FirecrackerOptions{}, kataDigests); err == nil || !strings.Contains(err.Error(), assetStampFile) {
+		t.Fatalf("unstamped reuse err = %v, want stamp error", err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, assetStampFile), []byte(firecrackerAssetStamp(defaultKataVersion, sha256HexString("other-bytes"))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&Env{}).assembleFirecrackerAssets(t.Context(), "http://unused", outDir, defaultKataVersion, FirecrackerOptions{}, kataDigests); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("mismatched stamp reuse err = %v, want mismatch error", err)
 	}
 
 	// Empty Kata digests map rejected.

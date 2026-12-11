@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -65,10 +66,24 @@ func RunNetNSExec(args []string) error {
 	})
 }
 
+// minimalFirecrackerEnv is the stripped environment passed to Firecracker via
+// execve so worker pod credentials and unrelated env vars are not leaked.
+var minimalFirecrackerEnv = []string{
+	"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+}
+
 func runNetNSExecWith(args []string, deps netNSExecDeps) error {
 	spec, err := parseNetNSExecArgs(args)
 	if err != nil {
 		return err
+	}
+	binaryPath := spec.Binary
+	if !filepath.IsAbs(binaryPath) {
+		resolved, lookErr := exec.LookPath(binaryPath)
+		if lookErr != nil {
+			return fmt.Errorf("resolving binary %q: %w", binaryPath, lookErr)
+		}
+		binaryPath = resolved
 	}
 	if err := deps.setns(spec.NetNSFD, unix.CLONE_NEWNET); err != nil {
 		return fmt.Errorf("entering actor netns fd %d: %w", spec.NetNSFD, err)
@@ -77,7 +92,7 @@ func runNetNSExecWith(args []string, deps netNSExecDeps) error {
 	if err := deps.dropCaps(); err != nil {
 		return fmt.Errorf("dropping capabilities before exec: %w", err)
 	}
-	return deps.execve(spec.Binary, append([]string{spec.Binary}, spec.Args...), os.Environ())
+	return deps.execve(binaryPath, append([]string{binaryPath}, spec.Args...), minimalFirecrackerEnv)
 }
 
 func parseNetNSExecArgs(args []string) (NetNSExecSpec, error) {
@@ -115,6 +130,13 @@ func CommandInNetNS(
 	if binary == "" {
 		return nil, nil, errors.New("binary is required")
 	}
+	if !filepath.IsAbs(binary) {
+		resolved, err := exec.LookPath(binary)
+		if err != nil {
+			return nil, nil, fmt.Errorf("resolving firecracker binary %q: %w", binary, err)
+		}
+		binary = resolved
+	}
 	if actorNetNS < 0 {
 		return nil, nil, errors.New("invalid actor netns handle")
 	}
@@ -134,7 +156,7 @@ func CommandInNetNS(
 		return nil, nil, err
 	}
 	cmd := exec.Command(selfExe, NetNSExecFlag, string(raw))
-	cmd.Env = append(os.Environ(), "GOMAXPROCS=1", "GOGC=off")
+	cmd.Env = []string{"GOMAXPROCS=1", "GOGC=off"}
 	cmd.ExtraFiles = []*os.File{nsFile}
 	if baseAttr != nil {
 		attr := *baseAttr
@@ -147,7 +169,11 @@ func dropAllCapabilities() error {
 	lastCap := readCapLastCap()
 	for capNum := 0; capNum <= lastCap; capNum++ {
 		if err := unix.Prctl(unix.PR_CAPBSET_DROP, uintptr(capNum), 0, 0, 0); err != nil {
-			if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EPERM) {
+			if errors.Is(err, unix.EINVAL) {
+				break
+			}
+			if errors.Is(err, unix.EPERM) {
+				fmt.Fprintf(os.Stderr, "netns-exec: PR_CAPBSET_DROP(%d) returned EPERM; stopping bounding-set drop\n", capNum)
 				break
 			}
 			return fmt.Errorf("PR_CAPBSET_DROP(%d): %w", capNum, err)

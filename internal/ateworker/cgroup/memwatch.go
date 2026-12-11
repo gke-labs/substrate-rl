@@ -44,8 +44,11 @@ const (
 
 // MemoryWatchConfig configures a MemoryWatch.
 type MemoryWatchConfig struct {
-	// IncludeFilePages counts memory.stat "file" (which includes shmem) for MAP_PRIVATE file-backed guest RAM.
-	IncludeFilePages bool
+	// IncludeMappedFilePages counts memory.stat "file_mapped" (mapped guest RAM,
+	// pmem, and mapped shmem) instead of "shmem" so MAP_PRIVATE file-backed guest
+	// RAM is accounted while unmapped buffered host page cache from virtio-blk I/O
+	// is excluded.
+	IncludeMappedFilePages bool
 }
 
 // MemoryWatch decides when a cgroup with memory.high at its limit is stuck
@@ -158,8 +161,8 @@ func memoryUsed(dir string) (uint64, error) {
 }
 
 func memoryUsedFor(dir string, cfg MemoryWatchConfig) (uint64, error) {
-	if cfg.IncludeFilePages {
-		return sumMemoryStat(dir, memoryUsedWithFileStats...)
+	if cfg.IncludeMappedFilePages {
+		return sumMemoryStat(dir, memoryUsedWithMappedFileStats...)
 	}
 	return memoryUsed(dir)
 }
@@ -167,8 +170,10 @@ func memoryUsedFor(dir string, cfg MemoryWatchConfig) (uint64, error) {
 // memoryUsedStats are the memory.stat keys memoryUsed sums
 var memoryUsedStats = []string{"anon", "shmem", "kernel", "sock"}
 
-// memoryUsedWithFileStats includes "file" (which already contains shmem in cgroup v2 memory.stat).
-var memoryUsedWithFileStats = []string{"anon", "file", "kernel", "sock"}
+// memoryUsedWithMappedFileStats includes "file_mapped" (which covers MAP_PRIVATE
+// file-backed guest RAM, pmem, and mapped shmem without counting unmapped
+// buffered host page cache from virtio-blk Sync I/O).
+var memoryUsedWithMappedFileStats = []string{"anon", "file_mapped", "kernel", "sock"}
 
 // sumMemoryStat sums keys from one read of dir's memory.stat, which must have
 // anon.

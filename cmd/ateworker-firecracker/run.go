@@ -157,7 +157,7 @@ func bootParamsFromRequest(req workloadBootRequest) actorBootParams {
 		containers:        req.GetSpec().GetContainers(),
 		assetPaths:        req.GetRuntimeAssetPaths(),
 		egressGateway:     req.GetEgressGateway(),
-		size:              sizing.FromLimits(req.GetResources().GetLimits()),
+		size:              sizing.FromResources(req.GetResources()),
 		bookedMemoryBytes: sizing.BookedMemoryBytes(req.GetResources()),
 	}
 }
@@ -280,7 +280,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 		apiSocket:    apiSocket,
 		disks:        disks,
 		layout:       fcLayout{DriveIDs: disks.driveIDs(), PmemIDs: []string{fc.GuestImagePmemID}},
-		memoryBytes:  p.size.MemoryBytes,
+		memoryBytes:  p.bookedMemoryBytes,
 		guestAgent:   ac,
 		workloadIDs:  workloadIDs(ctrs),
 	}
