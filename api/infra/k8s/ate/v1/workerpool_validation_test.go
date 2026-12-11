@@ -297,6 +297,49 @@ func TestWorkerPoolValidation(t *testing.T) {
 		wantErr: true,
 		errMsg:  "nvidia.com/gpu is not supported when the sandbox class is 'microvm'",
 	}, {
+		name: "gpu limit and request on a gvisor pool",
+		mutate: func(wp *WorkerPool) {
+			gpu := corev1.ResourceList{gpuResourceName: resource.MustParse("2")}
+			wp.Spec.Template = gpuTemplate(gpu, gpu)
+		},
+		wantErr: false,
+	}, {
+		name: "gpu limit and request on a micro-VM pool",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
+			gpu := corev1.ResourceList{gpuResourceName: resource.MustParse("1")}
+			wp.Spec.Template = gpuTemplate(gpu, gpu)
+		},
+		wantErr: true,
+		errMsg:  "nvidia.com/gpu is not supported when the sandbox class is 'microvm'",
+	}, {
+		// The rule looks at the key, not the quantity: a zero GPU on a
+		// micro-VM pool is a mistake too.
+		name: "zero gpu limit on a micro-VM pool",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
+			wp.Spec.Template = gpuTemplate(corev1.ResourceList{gpuResourceName: resource.MustParse("0")}, nil)
+		},
+		wantErr: true,
+		errMsg:  "nvidia.com/gpu is not supported when the sandbox class is 'microvm'",
+	}, {
+		name: "micro-VM pool with cpu and memory only",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
+			wp.Spec.Template = gpuTemplate(corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("1"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			}, nil)
+		},
+		wantErr: false,
+	}, {
+		name: "micro-VM pool with a template and no resources",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
+			wp.Spec.Template = &WorkerPoolPodTemplate{NodeSelector: map[string]string{"pool": "kvm"}}
+		},
+		wantErr: false,
+	}, {
 		// Other extended resources are not interpreted: they only place the pod.
 		name: "other extended resource on a micro-VM pool",
 		mutate: func(wp *WorkerPool) {

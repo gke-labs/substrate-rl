@@ -1562,3 +1562,80 @@ func checkGPUPoolSecurityContext(t *testing.T, wantToolkit bool) {
 		t.Errorf("GPU worker sets host namespaces: hostUsers %v, hostPID %v, hostNetwork %v, hostIPC %v", gpu.HostUsers, gpu.HostPID, gpu.HostNetwork, gpu.HostIPC)
 	}
 }
+
+// Only a non-zero nvidia.com/gpu limit makes a pool a GPU pool. A request
+// alone does not: Kubernetes rejects an extended resource with no limit.
+func TestTemplateLimitsGPU(t *testing.T) {
+	gpu := func(q string) corev1.ResourceList {
+		return corev1.ResourceList{nvidiaGPUResource: resource.MustParse(q)}
+	}
+	for _, tc := range []struct {
+		name string
+		tmpl *atev1.WorkerPoolPodTemplate
+		want bool
+	}{
+		{name: "no template"},
+		{name: "no resources", tmpl: &atev1.WorkerPoolPodTemplate{}},
+		{name: "empty resources", tmpl: &atev1.WorkerPoolPodTemplate{Resources: &corev1.ResourceRequirements{}}},
+		{name: "cpu only", tmpl: &atev1.WorkerPoolPodTemplate{Resources: &corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+		}}},
+		{name: "other extended resource", tmpl: &atev1.WorkerPoolPodTemplate{Resources: &corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{"example.com/fpga": resource.MustParse("1")},
+		}}},
+		{name: "gpu request only", tmpl: &atev1.WorkerPoolPodTemplate{Resources: &corev1.ResourceRequirements{Requests: gpu("1")}}},
+		{name: "zero gpu limit", tmpl: &atev1.WorkerPoolPodTemplate{Resources: &corev1.ResourceRequirements{Limits: gpu("0")}}},
+		{name: "one gpu", tmpl: &atev1.WorkerPoolPodTemplate{Resources: &corev1.ResourceRequirements{Limits: gpu("1")}}, want: true},
+		{name: "four gpus", tmpl: &atev1.WorkerPoolPodTemplate{Resources: &corev1.ResourceRequirements{Limits: gpu("4"), Requests: gpu("4")}}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := templateLimitsGPU(tc.tmpl); got != tc.want {
+				t.Errorf("templateLimitsGPU() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The worker pod of a GPU pool asks the kubelet for the GPU with the gate on
+// and with it off: the device plugin, not Substrate, puts the device in the
+// pod.
+func TestGPUPoolWorkerRequestsTheGPU(t *testing.T) {
+	t.Setenv(nvidiaToolkitHostPathEnv, "")
+	t.Setenv(nvidiaDriverRootEnv, "")
+	for _, gates := range [][]string{nil, {string(preview.GateActorGPUs)}} {
+		c := buildGPUTestDeployment(gpuWorkerPool(atev1.SandboxClassGvisor), gates).Spec.Template.Spec.Containers[0]
+		if c.Resources == nil || c.Resources.Limits == nil {
+			t.Fatalf("gates %v: worker container has no resource limits", gates)
+		}
+		if q, ok := (*c.Resources.Limits)[nvidiaGPUResource]; !ok || q.Cmp(resource.MustParse("1")) != 0 {
+			t.Errorf("gates %v: worker %s limit = %v (set %v), want 1", gates, nvidiaGPUResource, q.String(), ok)
+		}
+	}
+}
+
+// The ActorGPUs gate works next to other gates, and the toolkit volume is a
+// directory hostPath: a missing directory must keep the pod from starting
+// rather than give the worker an empty one.
+func TestGPUPoolToolkitVolumeWithOtherGates(t *testing.T) {
+	t.Setenv(nvidiaToolkitHostPathEnv, "/usr/local/nvidia/toolkit")
+	t.Setenv(nvidiaDriverRootEnv, "")
+	gates := []string{"SomeOtherGate", string(preview.GateActorGPUs)}
+	ps := buildGPUTestDeployment(gpuWorkerPool(atev1.SandboxClassGvisor), gates).Spec.Template.Spec
+	hostPath, volume, mount, driverRoot := gpuPodShape(ps)
+	if !volume || !mount || hostPath != "/usr/local/nvidia/toolkit" || driverRoot != "" {
+		t.Fatalf("GPU pod shape = host path %q, volume %v, mount %v, driver root %q", hostPath, volume, mount, driverRoot)
+	}
+	var count int
+	for _, v := range ps.Volumes {
+		if v.Name == nil || *v.Name != nvidiaToolkitVolume {
+			continue
+		}
+		count++
+		if v.HostPath == nil || v.HostPath.Type == nil || *v.HostPath.Type != corev1.HostPathDirectory {
+			t.Errorf("toolkit volume = %+v, want a hostPath of type Directory", v.HostPath)
+		}
+	}
+	if count != 1 {
+		t.Errorf("pod has %d toolkit volumes, want 1", count)
+	}
+}
