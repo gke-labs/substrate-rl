@@ -86,6 +86,9 @@ type WorkerPoolPodTemplate struct {
 	ServiceAccountName *string `json:"serviceAccountName,omitempty"`
 }
 
+// WorkerPoolSpec is the desired state of a WorkerPool.
+//
+// +kubebuilder:validation:XValidation:rule="!self.sandboxClasses.exists(c, c.name == 'microvm') || !has(self.template) || !has(self.template.resources) || !((has(self.template.resources.limits) && 'nvidia.com/gpu' in self.template.resources.limits) || (has(self.template.resources.requests) && 'nvidia.com/gpu' in self.template.resources.requests))",message="nvidia.com/gpu is not supported when the sandbox class is 'microvm'"
 type WorkerPoolSpec struct {
 	// replicas is the number of worker pods to run.
 	// +required

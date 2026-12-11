@@ -274,11 +274,37 @@ func TestWorkerPoolValidation(t *testing.T) {
 		wantErr: true,
 		errMsg:  "spec.template.tolerations: Too many",
 	}, {
-		// Devices are no longer interpreted: the limit only places the pod.
-		name: "extended resource on a pool is not interpreted",
+		// Without the ActorGPUs preview gate the limit only places the pod.
+		name: "gpu limit on a gvisor pool",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.Template = gpuTemplate(corev1.ResourceList{gpuResourceName: resource.MustParse("1")}, nil)
+		},
+		wantErr: false,
+	}, {
+		name: "gpu limit on a micro-VM pool",
 		mutate: func(wp *WorkerPool) {
 			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
 			wp.Spec.Template = gpuTemplate(corev1.ResourceList{gpuResourceName: resource.MustParse("1")}, nil)
+		},
+		wantErr: true,
+		errMsg:  "nvidia.com/gpu is not supported when the sandbox class is 'microvm'",
+	}, {
+		name: "gpu request on a micro-VM pool",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
+			wp.Spec.Template = gpuTemplate(nil, corev1.ResourceList{gpuResourceName: resource.MustParse("1")})
+		},
+		wantErr: true,
+		errMsg:  "nvidia.com/gpu is not supported when the sandbox class is 'microvm'",
+	}, {
+		// Other extended resources are not interpreted: they only place the pod.
+		name: "other extended resource on a micro-VM pool",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
+			wp.Spec.Template = gpuTemplate(corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("1"),
+				"example.com/fpga": resource.MustParse("1"),
+			}, nil)
 		},
 		wantErr: false,
 	}}
