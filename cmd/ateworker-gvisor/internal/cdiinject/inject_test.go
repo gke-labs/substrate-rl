@@ -709,3 +709,57 @@ func TestIntoBundle_StatDevice(t *testing.T) {
 		}
 	}
 }
+
+// A mount of an allowed host directory itself passes, as a mount of anything
+// under it does. Its parent, and a path that only shares its prefix, do not.
+func TestIntoBundle_MountOfAllowedHostDir(t *testing.T) {
+	dir := t.TempDir()
+	allowedDir := filepath.Join(dir, "driver")
+	sibling := filepath.Join(dir, "driver-other")
+	for _, d := range []string{filepath.Join(allowedDir, "lib64"), sibling} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		hostPath string
+		wantErr  bool
+	}{
+		{name: "the allowed directory", hostPath: allowedDir},
+		{name: "a directory under it", hostPath: filepath.Join(allowedDir, "lib64")},
+		{name: "its parent", hostPath: dir, wantErr: true},
+		{name: "a sibling with the same prefix", hostPath: sibling, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle := filepath.Join(t.TempDir(), "bundle")
+			if err := os.MkdirAll(filepath.Join(bundle, "rootfs"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			data, _ := json.Marshal(&specs.Spec{Version: "1.0.0", Process: &specs.Process{Args: []string{"true"}}})
+			if err := os.WriteFile(filepath.Join(bundle, "config.json"), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			spec := &cdi.Spec{Devices: []cdi.Device{{Name: "all", ContainerEdits: cdi.Edits{
+				DeviceNodes: []cdi.Dev{{Path: "/dev/null"}},
+				Mounts:      []cdi.Mount{{HostPath: tc.hostPath, ContainerPath: "/usr/local/nvidia", Options: []string{"ro", "bind"}}},
+			}}}}
+			err := IntoBundle(context.Background(), bundle, spec, Options{Devices: []string{"all"}, AllowedHostDirs: []string{allowedDir}})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("IntoBundle() = %v, want an error: %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			out, _ := os.ReadFile(filepath.Join(bundle, "config.json"))
+			var got specs.Spec
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatal(err)
+			}
+			want := specs.Mount{Destination: "/usr/local/nvidia", Type: "bind", Source: tc.hostPath, Options: []string{"ro", "bind"}}
+			if len(got.Mounts) != 1 || !reflect.DeepEqual(got.Mounts[0], want) {
+				t.Errorf("mounts = %+v, want %+v", got.Mounts, want)
+			}
+		})
+	}
+}

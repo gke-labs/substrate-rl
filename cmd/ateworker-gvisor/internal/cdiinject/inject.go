@@ -55,8 +55,8 @@ type Options struct {
 	HookBinary string
 
 	// AllowedHostDirs are the host directories from which CDI mounts may be
-	// sourced. Every mount's HostPath must resolve inside one of these
-	// directories without escaping via symlinks.
+	// sourced. Every mount's HostPath must be one of these directories or
+	// resolve inside one without escaping via symlinks.
 	AllowedHostDirs []string
 
 	// LibraryDirs are prepended to the container's LD_LIBRARY_PATH.
@@ -277,9 +277,12 @@ func validateMount(m cdi.Mount, allowedHostDirs []string) error {
 	return err
 }
 
-// resolveAllowedHostPath verifies that hostPath is a clean absolute path inside
-// one of allowedDirs and that resolving it through os.Root does not escape that
-// directory via symlinks. It returns the matched root directory and relative path.
+// resolveAllowedHostPath verifies that hostPath is a clean absolute path that
+// is one of allowedDirs or inside one, and that resolving it through os.Root
+// does not escape that directory via symlinks. An allowed directory itself
+// passes: mounting all of it exposes nothing that mounting each entry under it
+// would not. It returns the matched root directory and relative path, "." for
+// the directory itself.
 func resolveAllowedHostPath(hostPath string, allowedDirs []string) (string, string, error) {
 	if hostPath == "" || !filepath.IsAbs(hostPath) || filepath.Clean(hostPath) != hostPath {
 		return "", "", fmt.Errorf("CDI mount hostPath %q must be a clean absolute path", hostPath)
@@ -293,7 +296,7 @@ func resolveAllowedHostPath(hostPath string, allowedDirs []string) (string, stri
 			continue
 		}
 		rel, err := filepath.Rel(cleanDir, hostPath)
-		if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		if err != nil || !filepath.IsLocal(rel) {
 			continue
 		}
 		root, err := os.OpenRoot(cleanDir)
