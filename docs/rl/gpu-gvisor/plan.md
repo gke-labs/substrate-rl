@@ -4,7 +4,9 @@ docsite: false
 
 # Plan: NVIDIA GPUs for gVisor actors
 
-Status: proposal. Nothing in this document is implemented on `main`.
+Status: proposal. Nothing in this document is implemented on `main`. Phase 1
+is in review in [#33](https://github.com/gke-labs/substrate-rl/pull/33); see
+[Results so far](#results-so-far).
 
 Acceptance criteria: [acceptance-criteria.md](acceptance-criteria.md).
 
@@ -94,8 +96,8 @@ the time:
 | T4 | not stated | Checkpoint with the flag succeeds, 301 MB image, workload keeps running |
 | RTX 3090 | 580.178.04 | Checkpoint 2.7 s (1.8 s in `cuda-checkpoint`), about 2 GB image for 2 GB of GPU memory, restore without a flag, two restores from one image |
 
-These are reports from other people. Nothing in this plan has been run by the
-authors of this document yet; phase 0 does that.
+These are reports from other people. Our own runs are in
+[Results so far](#results-so-far).
 
 ### Difference from the agent-sandbox example
 
@@ -135,7 +137,7 @@ A GPU actor is not a new sandbox class and not a new actor type.
 
 ### API shape
 
-Interim, behind a preview gate `ActorGPU` (off by default):
+Interim, behind a preview gate `ActorGPUs` (off by default):
 
 - WorkerPool: `template.resources.limits["nvidia.com/gpu"]: N` on a `gvisor`
   pool turns on GPU support for that pool. The same request on a `microvm` pool
@@ -163,14 +165,23 @@ this directory.
 
 **Phase 1: passthrough.**
 
-- `internal/preview`: gate `ActorGPU`.
-- `cmd/atecontroller`: for a gated `gvisor` pool that requests
-  `nvidia.com/gpu`, mount the host NVIDIA toolkit read-only into the worker.
-  The worker stays unprivileged.
-- `cmd/ateworker-gvisor`: generate the CDI spec, call `cdiinject.IntoBundle`
-  for app containers, pass `--nvproxy` on sandbox create and on restore.
-- Admission: reject GPU on `microvm` pools; limit GPU pools to one actor per
-  worker.
+- `internal/preview`: gate `ActorGPUs`.
+- `cmd/ateworker-gvisor`: build the device and mount list, call
+  `cdiinject.IntoBundle` for app containers, pass `--nvproxy` on sandbox create
+  and on restore. Two sources for the list:
+  - Driver root (default). The GKE device plugin puts the device nodes in the
+    worker pod and mounts the driver at `/usr/local/nvidia`. The worker passes
+    on `/dev/nvidiactl`, `/dev/nvidia-uvm`, each `/dev/nvidiaN` and that
+    directory. It runs no other program, so the distroless worker image works
+    and the node needs no NVIDIA container toolkit.
+  - Toolkit (optional). For clusters whose device plugin mounts no driver
+    root. The controller mounts the host toolkit read-only into the worker when
+    `ATE_NVIDIA_TOOLKIT_HOST_PATH` is set, and the worker runs
+    `nvidia-ctk cdi generate`.
+- The worker stays unprivileged in both modes.
+- Admission: reject GPU on `microvm` pools.
+- A GPU worker registers and enforces a capacity of one actor.
+- The atelet DaemonSet tolerates the `nvidia.com/gpu` node taint.
 
 **Phase 2: placement.**
 
@@ -211,6 +222,30 @@ this directory.
 - A device row in `docs/reference/sandbox-classes.md`, a guide, and an entry in
   the threat model.
 
+## Results so far
+
+Phase 1, 2026-12-11, PR [#33](https://github.com/gke-labs/substrate-rl/pull/33):
+
+| Item | Value |
+| :--- | :--- |
+| Node | GKE, n1-standard-4, 1x Tesla T4 |
+| NVIDIA driver | 580.178.04 |
+| `runsc` | release-20261102.0 |
+| Mode | Driver root, distroless worker image |
+
+- The probe starts in a gVisor actor through the Substrate API. `/state`
+  reports `Tesla T4`, and three bumps move the counter from 0 to 3 and the
+  checksum by 2^26 each.
+- `nvidia-smi` runs by name in the actor.
+- A second actor on the same GPU worker is refused.
+- Not run on a cluster: the gate plumbing from the controller (the test
+  cluster runs an upstream control plane; the worker image had the gate forced
+  on), the toolkit mode, suspend and resume, and L4 (out of stock in
+  us-central1 on that day).
+
+Phase 0 was not run as a separate spike. Its checkpoint criteria (GPU-0.3 to
+GPU-0.5) move to the start of phase 3.
+
 ## Risks
 
 - **Isolation.** nvproxy exposes the host driver to the sandbox. The gVisor
@@ -232,8 +267,10 @@ this directory.
 ## Open decisions
 
 1. Interim API as described, or wait for upstream #752.
-2. Driver libraries through `nvidia-ctk cdi generate` in the worker (as in
-   #502), or a fixed device and library list for GKE nodes.
-3. First target GPU. This plan assumes L4 on G2, as in the example.
+2. Decided in phase 1: a fixed device list and the driver root of the device
+   plugin by default; `nvidia-ctk cdi generate` only where the operator turns
+   it on.
+3. First target GPU. The first run is on T4. L4 on G2, as in the example, is
+   still open.
 4. Golden snapshots with a live CUDA context: allow after phase 3, or forbid.
 5. Whether GPU actors run code that the operator does not trust.

@@ -29,7 +29,7 @@ when all of its rows are met.
 
 | ID | Criterion | Evidence |
 | :--- | :--- | :--- |
-| GPU-1.1 | With gate `ActorGPU` off, a pool with `nvidia.com/gpu` behaves as on `main` today: no `--nvproxy`, no devices in the OCI spec. | Unit test |
+| GPU-1.1 | With gate `ActorGPUs` off, a pool with `nvidia.com/gpu` behaves as on `main` today: no `--nvproxy`, no devices in the OCI spec. | Unit test |
 | GPU-1.2 | With the gate on, the OCI spec of an app container on a GPU pool has the NVIDIA device nodes with host major and minor numbers, the driver library mounts and the env. The `pause` container has none. | Unit test on the generated spec |
 | GPU-1.3 | `--nvproxy` is passed on sandbox create and on restore, and on no other command. | Unit test on the argument list |
 | GPU-1.4 | A `microvm` pool that requests `nvidia.com/gpu` is rejected at admission. | Validation test |
