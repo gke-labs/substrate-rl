@@ -782,6 +782,10 @@ func TestAppendPath(t *testing.T) {
 			want: []string{"A=b", "PATH=" + defaultPath + ":/usr/local/nvidia/bin"}},
 		{name: "last PATH wins", env: []string{"PATH=/a", "PATH=/b"}, dirs: dirs,
 			want: []string{"PATH=/b:/usr/local/nvidia/bin"}},
+		{name: "an empty directory is not added", env: []string{"PATH=/usr/bin"}, dirs: []string{"", "/usr/local/nvidia/bin", ""},
+			want: []string{"PATH=/usr/bin:/usr/local/nvidia/bin"}},
+		{name: "only empty directories", env: []string{"PATH=/usr/bin"}, dirs: []string{""},
+			want: []string{"PATH=/usr/bin"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := appendPath(tc.env, tc.dirs)
@@ -789,5 +793,26 @@ func TestAppendPath(t *testing.T) {
 				t.Errorf("appendPath() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// The filesystem root is not an allowed host directory: each host path is
+// inside it, so it allows no mount.
+func TestResolveAllowedHostPath_RejectsRootAsAllowedDir(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "libcuda.so.1")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, allowed := range [][]string{{"/"}, {"//"}, {"/.."}, {"/", ""}} {
+		for _, hostPath := range []string{file, dir, "/etc/passwd", "/"} {
+			if root, rel, err := resolveAllowedHostPath(hostPath, allowed); err == nil {
+				t.Errorf("resolveAllowedHostPath(%q, %q) = %q, %q; want an error", hostPath, allowed, root, rel)
+			}
+		}
+	}
+	// A real directory next to the root still allows its own files.
+	if _, _, err := resolveAllowedHostPath(file, []string{"/", dir}); err != nil {
+		t.Errorf("resolveAllowedHostPath(%q, [/ %q]) = %v, want no error", file, dir, err)
 	}
 }

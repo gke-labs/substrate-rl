@@ -108,17 +108,22 @@ func TestPodGPUDevices(t *testing.T) {
 }
 
 // The driver root is /usr/local/nvidia unless ATE_NVIDIA_DRIVER_ROOT names
-// another directory.
+// another directory. The worker cleans the value. It does not start with a
+// relative path or with the filesystem root, with which each host path would
+// be inside the driver root.
 func TestGPUDriverRootFromEnv(t *testing.T) {
 	f := newGPUFixture(t, testCDISpec)
+	gates := preview.NewForTest(t, string(preview.GateActorGPUs))
 	for _, tc := range []struct{ env, want string }{
 		{env: "", want: defaultNvidiaDriverRoot},
 		{env: "/opt/nvidia", want: "/opt/nvidia"},
+		{env: "/opt//nvidia/", want: "/opt/nvidia"},
+		{env: "/opt/x/../nvidia", want: "/opt/nvidia"},
 	} {
 		t.Setenv(nvidiaDriverRootEnv, tc.env)
-		g := newGPUSupport(t.Context(), preview.NewForTest(t, string(preview.GateActorGPUs)), f.deviceGlob)
-		if g == nil {
-			t.Fatalf("%s=%q: newGPUSupport() = nil", nvidiaDriverRootEnv, tc.env)
+		g, err := newGPUSupport(t.Context(), gates, f.deviceGlob)
+		if err != nil || g == nil {
+			t.Fatalf("%s=%q: newGPUSupport() = %v, %v", nvidiaDriverRootEnv, tc.env, g, err)
 		}
 		if g.driverRoot != tc.want {
 			t.Errorf("%s=%q: driver root = %q, want %q", nvidiaDriverRootEnv, tc.env, g.driverRoot, tc.want)
@@ -126,6 +131,77 @@ func TestGPUDriverRootFromEnv(t *testing.T) {
 		if g.toolkitDir != nvidiaToolkitDir || g.specDir != cdiSpecDir {
 			t.Errorf("toolkit dir %q, spec dir %q; want %q, %q", g.toolkitDir, g.specDir, nvidiaToolkitDir, cdiSpecDir)
 		}
+	}
+	for _, bad := range []string{"/", "//", "/opt/..", "nvidia", "./nvidia", "../usr/local/nvidia"} {
+		t.Setenv(nvidiaDriverRootEnv, bad)
+		g, err := newGPUSupport(t.Context(), gates, f.deviceGlob)
+		if err == nil || !strings.Contains(err.Error(), nvidiaDriverRootEnv) {
+			t.Errorf("%s=%q: newGPUSupport() = %v, %v; want an error that names the variable", nvidiaDriverRootEnv, bad, g, err)
+		}
+		// A worker that passes no GPU does not read the variable.
+		if g, err := newGPUSupport(t.Context(), preview.NewForTest(t), f.deviceGlob); g != nil || err != nil {
+			t.Errorf("%s=%q, gate off: newGPUSupport() = %v, %v; want nil, nil", nvidiaDriverRootEnv, bad, g, err)
+		}
+	}
+}
+
+// In toolkit mode the search paths of a container come from the container
+// paths of the CDI mounts: the directory of each library, and the directory
+// of each program from bin of the driver root. Other mounts add nothing.
+func TestGPUToolkitSearchPathsFollowContainerPaths(t *testing.T) {
+	f := newGPUFixture(t, strings.ReplaceAll(testCDISpec, `"mounts": [`, `"mounts": [
+      {"hostPath": "DRIVER_ROOT/lib64/libnvidia-ml.so.1", "containerPath": "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"},
+      {"hostPath": "DRIVER_ROOT/lib64/libcuda.so", "containerPath": "/usr/lib/x86_64-linux-gnu/libcuda.so"},
+      {"hostPath": "DRIVER_ROOT/bin/nvidia-debugdump", "containerPath": "/usr/bin/nvidia-debugdump"},
+      {"hostPath": "DRIVER_ROOT/share/nvidia/application-profiles", "containerPath": "/usr/share/nvidia/application-profiles"},`))
+	for _, rel := range []string{"lib64/libnvidia-ml.so.1", "lib64/libcuda.so", "bin/nvidia-debugdump", "share/nvidia/application-profiles"} {
+		path := filepath.Join(f.driverRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("not an ELF file"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := gpuTestRunsc(t, f.mustGPUSupport(t))
+	if err := r.prepareBundle(t.Context(), "app"); err != nil {
+		t.Fatalf("prepareBundle(app) = %v", err)
+	}
+	_, app := readBundleSpec(t, r, "app")
+	want := []string{
+		"LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/local/nvidia/lib64",
+		// /usr/bin is on PATH of the image already.
+		"PATH=/usr/bin:/usr/local/nvidia/bin",
+	}
+	for _, w := range want {
+		if !slices.Contains(app.Process.Env, w) {
+			t.Errorf("app env = %v, want %q in it", app.Process.Env, w)
+		}
+	}
+	for _, e := range app.Process.Env {
+		if strings.Contains(e, f.driverRoot) {
+			t.Errorf("app env has %q: a path of the worker pod, not of the container", e)
+		}
+	}
+}
+
+// The toolkit lists each NVIDIA device node of the node. An actor gets only
+// the ones that nvproxy supports, the same as in driver-root mode.
+func TestGPUToolkitDevicesAreTheNvproxySet(t *testing.T) {
+	f := newGPUFixture(t, strings.ReplaceAll(testCDISpec,
+		`{"name": "all", "containerEdits": {"deviceNodes": [{"path": "/dev/nvidia0"}]}}`,
+		`{"name": "all", "containerEdits": {"deviceNodes": [{"path": "/dev/nvidia0"}, {"path": "/dev/nvidia-caps/nvidia-cap1"}, {"path": "/dev/nvidia-caps-imex-channels/channel0"}]}}`))
+	gpu := f.mustGPUSupport(t)
+	r := gpuTestRunsc(t, gpu)
+	if err := r.prepareBundle(t.Context(), "app"); err != nil {
+		t.Fatalf("prepareBundle(app) = %v", err)
+	}
+	_, app := readBundleSpec(t, r, "app")
+	if got, want := devicePaths(app), []string{"/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia0"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("app devices = %v, want %v", got, want)
+	}
+	if n := len(app.Linux.Resources.Devices); n != 3 {
+		t.Errorf("app has %d device cgroup rules, want 3", n)
 	}
 }
 
@@ -192,9 +268,14 @@ func TestGPUEachAppContainerGetsTheGPUs(t *testing.T) {
 				t.Errorf("the sandbox container has GPU edits: %+v", sandbox.Linux)
 			}
 			// A container whose image sets no LD_LIBRARY_PATH still finds the
-			// driver libraries.
-			if v, _ := envValue(sidecar.Process.Env, "LD_LIBRARY_PATH"); v != filepath.Join(f.driverRoot, "lib64") {
-				t.Errorf("sidecar LD_LIBRARY_PATH = %q, want the driver lib64", v)
+			// driver libraries, where they are in the container: at the
+			// driver root, or where the toolkit spec mounts them.
+			wantLib := filepath.Join(f.driverRoot, "lib64")
+			if mode == "toolkit" {
+				wantLib = "/usr/local/nvidia/lib64"
+			}
+			if v, _ := envValue(sidecar.Process.Env, "LD_LIBRARY_PATH"); v != wantLib {
+				t.Errorf("sidecar LD_LIBRARY_PATH = %q, want %q", v, wantLib)
 			}
 		})
 	}

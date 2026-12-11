@@ -15,7 +15,7 @@
 package controllers
 
 import (
-	"os"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +30,7 @@ import (
 
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/internal/deviceplugin"
+	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/installdefaults"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/preview"
@@ -120,7 +121,7 @@ const (
 // Deployment managed by a WorkerPool. Only fields owned by this controller
 // are declared here. otel and pprof are propagated to the worker container
 // (see workerContainerEnv).
-func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, pprof WorkerPprofSettings, systemNamespace, ateletServiceAccount, routerServiceAccount, dnsEgressPolicy string, previewGates []string) *appsv1ac.DeploymentApplyConfiguration {
+func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, pprof WorkerPprofSettings, systemNamespace, ateletServiceAccount, routerServiceAccount, dnsEgressPolicy string, previewGates []string, gpu WorkerGPUSettings) *appsv1ac.DeploymentApplyConfiguration {
 	labels := map[string]string{}
 	annotations := map[string]string{}
 	if wp.Spec.Template != nil {
@@ -268,7 +269,7 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, p
 	applySandboxClassToleration(podSpecAC, wp.Spec.DefaultSandboxClass())
 	maybeApplyMicroVMPodShape(podSpecAC, containerAC, wp.Spec.DefaultSandboxClass())
 	if slices.Contains(previewGates, string(preview.GateActorGPUs)) {
-		maybeApplyGPUPodShape(podSpecAC, containerAC, wp.Spec.Template, wp.Spec.DefaultSandboxClass())
+		maybeApplyGPUPodShape(podSpecAC, containerAC, wp.Spec.Template, wp.Spec.DefaultSandboxClass(), gpu)
 	}
 	podSpecAC.WithContainers(containerAC)
 	podSpecAC.WithTerminationGracePeriodSeconds(workerTerminationGracePeriodSeconds)
@@ -582,19 +583,57 @@ const nvidiaToolkitVolume = "nvidia-toolkit"
 // container read-only, and a mount cannot create its own mountpoint there.
 const nvidiaToolkitContainerPath = "/opt/nvidia-toolkit"
 
-// nvidiaToolkitHostPathEnv, on the controller, names where the NVIDIA
+// NvidiaToolkitHostPathEnv, on the controller, names where the NVIDIA
 // container toolkit lives on GPU nodes, for clusters whose device plugin
 // mounts no driver into the pod (gpu-operator installs the toolkit at
 // /usr/local/nvidia/toolkit). Unset, which is the default, GPU workers get no
 // toolkit and use the driver that the device plugin mounts.
-const nvidiaToolkitHostPathEnv = "ATE_NVIDIA_TOOLKIT_HOST_PATH"
+const NvidiaToolkitHostPathEnv = "ATE_NVIDIA_TOOLKIT_HOST_PATH"
 
-// nvidiaDriverRootEnv names the directory the GPU device plugin mounts the
+// NvidiaDriverRootEnv names the directory the GPU device plugin mounts the
 // driver into a pod at. The worker derives the driver library and binary
 // paths from it. Only set it on the controller when the cluster's device
 // plugin does not use the /usr/local/nvidia convention; the controller
 // forwards its own value onto GPU worker pods.
-const nvidiaDriverRootEnv = "ATE_NVIDIA_DRIVER_ROOT"
+const NvidiaDriverRootEnv = "ATE_NVIDIA_DRIVER_ROOT"
+
+// WorkerGPUSettings is the NVIDIA configuration that the controller applies
+// to GPU worker pods. The zero value adds nothing to a worker pod.
+type WorkerGPUSettings struct {
+	// ToolkitHostPath is the directory of the NVIDIA container toolkit on GPU
+	// nodes. When set, GPU worker pods mount it read-only.
+	ToolkitHostPath string
+	// DriverRoot is where the GPU device plugin mounts the driver into a pod.
+	// When set, GPU worker pods get it as NvidiaDriverRootEnv.
+	DriverRoot string
+}
+
+// WorkerGPUSettingsFromEnv reads the settings from the environment of the
+// controller, through getenv. A value that is set must be an absolute path
+// other than the filesystem root: the toolkit path becomes a hostPath volume,
+// and the driver root is the only directory a worker mounts into actors.
+// Each path is returned in its clean form.
+func WorkerGPUSettingsFromEnv(getenv func(string) string) (WorkerGPUSettings, error) {
+	var s WorkerGPUSettings
+	for _, v := range []struct {
+		env string
+		dst *string
+	}{
+		{NvidiaToolkitHostPathEnv, &s.ToolkitHostPath},
+		{NvidiaDriverRootEnv, &s.DriverRoot},
+	} {
+		raw := getenv(v.env)
+		if raw == "" {
+			continue
+		}
+		dir, err := hardware.CleanHostDir(raw)
+		if err != nil {
+			return WorkerGPUSettings{}, fmt.Errorf("%s: %w", v.env, err)
+		}
+		*v.dst = dir
+	}
+	return s, nil
+}
 
 // maybeApplyGPUPodShape shapes a gVisor worker pod that requests an NVIDIA GPU
 // so the worker can pass the GPU to actors. By default it adds nothing: the
@@ -613,6 +652,7 @@ func maybeApplyGPUPodShape(
 	containerAC *corev1ac.ContainerApplyConfiguration,
 	tmpl *atev1.WorkerPoolPodTemplate,
 	sandboxClass atev1.SandboxClass,
+	gpu WorkerGPUSettings,
 ) {
 	if sandboxClass != atev1.SandboxClassGvisor && sandboxClass != "" {
 		return
@@ -620,7 +660,7 @@ func maybeApplyGPUPodShape(
 	if !templateLimitsGPU(tmpl) {
 		return
 	}
-	if hostPath := os.Getenv(nvidiaToolkitHostPathEnv); hostPath != "" {
+	if hostPath := gpu.ToolkitHostPath; hostPath != "" {
 		containerAC.WithVolumeMounts(corev1ac.VolumeMount().
 			WithName(nvidiaToolkitVolume).
 			WithMountPath(nvidiaToolkitContainerPath).
@@ -632,8 +672,8 @@ func maybeApplyGPUPodShape(
 				WithType(corev1.HostPathDirectory)))
 	}
 	// Only forwarded when set, so a default install adds no env to worker pods.
-	if root := os.Getenv(nvidiaDriverRootEnv); root != "" {
-		containerAC.WithEnv(corev1ac.EnvVar().WithName(nvidiaDriverRootEnv).WithValue(root))
+	if root := gpu.DriverRoot; root != "" {
+		containerAC.WithEnv(corev1ac.EnvVar().WithName(NvidiaDriverRootEnv).WithValue(root))
 	}
 }
 
@@ -644,7 +684,7 @@ func templateLimitsGPU(tmpl *atev1.WorkerPoolPodTemplate) bool {
 		return false
 	}
 	q, ok := tmpl.Resources.Limits[nvidiaGPUResource]
-	return ok && !q.IsZero()
+	return ok && q.Sign() > 0
 }
 
 // sandboxClassTaintKey is the taint key a cluster puts on a node pool reserved

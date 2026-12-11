@@ -455,3 +455,25 @@ func TestBestRuntime(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanHostDir(t *testing.T) {
+	for _, tc := range []struct {
+		dir, want string
+		wantErr   bool
+	}{
+		{dir: "/usr/local/nvidia", want: "/usr/local/nvidia"},
+		{dir: "/usr/local//nvidia/", want: "/usr/local/nvidia"},
+		{dir: "/usr/local/x/../nvidia", want: "/usr/local/nvidia"},
+		{dir: "", wantErr: true},
+		{dir: "nvidia", wantErr: true},
+		{dir: "./nvidia", wantErr: true},
+		{dir: "/", wantErr: true},
+		{dir: "//", wantErr: true},
+		{dir: "/usr/..", wantErr: true},
+	} {
+		got, err := CleanHostDir(tc.dir)
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Errorf("CleanHostDir(%q) = %q, %v; want %q, error %v", tc.dir, got, err, tc.want, tc.wantErr)
+		}
+	}
+}

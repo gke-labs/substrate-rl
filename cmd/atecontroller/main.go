@@ -188,6 +188,11 @@ func main() {
 		setupLog.Error(err, "invalid flag", "flag", "--dns-egress-policy", "value", *dnsEgressPolicy)
 		os.Exit(1)
 	}
+	workerGPU, err := controllers.WorkerGPUSettingsFromEnv(os.Getenv)
+	if err != nil {
+		setupLog.Error(err, "invalid NVIDIA environment variable")
+		os.Exit(1)
+	}
 
 	// Both providers must be registered before the ateapi client below:
 	// otelgrpc.NewClientHandler captures the global tracer and meter providers at
@@ -281,6 +286,7 @@ func main() {
 			MutexFraction: *workerPprofMutexFraction,
 			BlockRate:     *workerPprofBlockRate,
 		},
+		WorkerGPU:            workerGPU,
 		SystemNamespace:      systemNamespace,
 		AteletServiceAccount: *ateletServiceAccount,
 		RouterServiceAccount: *routerServiceAccount,

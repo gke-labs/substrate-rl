@@ -286,7 +286,10 @@ func do(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	gpu := newGPUSupport(ctx, previewGates, nvidiaDeviceGlob)
+	gpu, err := newGPUSupport(ctx, previewGates, nvidiaDeviceGlob)
+	if err != nil {
+		return fmt.Errorf("while setting up GPU support: %w", err)
+	}
 	// A GPU worker hosts one actor: each actor gets all GPUs of the pod.
 	actorLimit := gpu.actorLimit(ctx, *maxActors)
 	ateworkerService := NewService(tunnel, actorLogger, actorLimit, flags, bootID, families)

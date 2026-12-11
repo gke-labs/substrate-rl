@@ -168,8 +168,8 @@ What happens:
   worker stays unprivileged, with the same capabilities as any other gVisor
   worker.
 - Every application container of every actor on the worker gets all GPUs of the
-  pod. Run one GPU actor per worker at a time; Substrate does not enforce this
-  yet.
+  pod. A GPU worker thus hosts one actor at a time: it registers a capacity of
+  one actor, whatever `--max-actors` says, and a second actor is refused.
 - `NVIDIA_VISIBLE_DEVICES` is removed from the env of each container.
 
 The worker takes the GPUs from one of two sources.
@@ -189,25 +189,43 @@ container toolkit. Each application container gets:
   and shadows no program of the image.
 
 Set `ATE_NVIDIA_DRIVER_ROOT` on `atecontroller` when the device plugin mounts
-the driver elsewhere. An actor fails to start when the driver root has no
-`lib64` directory.
+the driver elsewhere. The value must be an absolute path and not `/`:
+`atecontroller` does not start with another value, and neither does a GPU
+worker. An actor fails to start when the driver root has no `lib64` directory.
 
-**NVIDIA container toolkit (optional).** For clusters whose device plugin
-mounts no driver root into the pod, such as gpu-operator. Set
+**NVIDIA container toolkit (optional).** The worker generates a CDI spec with
+the node's `nvidia-ctk` instead of the fixed list above. Set
 `ATE_NVIDIA_TOOLKIT_HOST_PATH` on `atecontroller` to the toolkit directory on
-the node (gpu-operator: `/usr/local/nvidia/toolkit`). The controller then
-mounts it read-only into GPU worker pods, and the worker generates a CDI spec
-with the node's `nvidia-ctk` when that binary exists in the pod. This mode
-needs:
+the node (gpu-operator: `/usr/local/nvidia/toolkit`), an absolute path and not
+`/`. The controller then mounts it read-only into GPU worker pods, and the
+worker uses it when `nvidia-ctk` exists in the pod.
+
+This mode does not remove the need for the driver root. The driver must still
+be in the worker pod under `ATE_NVIDIA_DRIVER_ROOT` (default
+`/usr/local/nvidia`): `nvidia-ctk` searches `lib64` there, and a CDI mount from
+a host path outside the driver root is rejected. A cluster that puts the
+driver in the pod at another path only is not supported.
+
+What differs from the driver root mode:
+
+- each driver file is mounted where the CDI spec says, which can be another
+  path than in the worker pod. `LD_LIBRARY_PATH` and `PATH` get the container
+  directories of the mounted libraries and of the programs from `bin`;
+- the hooks `create-symlinks` and `enable-cuda-compat` of the CDI spec run. No
+  other hook runs.
+
+The device nodes are the same: nodes of the CDI spec other than
+`/dev/nvidiactl`, `/dev/nvidia-uvm` and `/dev/nvidiaN` are dropped.
+
+This mode needs:
 
 - a glibc `ateworker-gvisor` image, set as `spec.workerImage`. The default
   distroless image cannot execute `nvidia-ctk`;
 - the toolkit directory on each GPU node. The worker pod does not start when it
   is absent.
 
-Of the CDI hooks only `create-symlinks` and `enable-cuda-compat` run. A CDI
-spec that mounts a host path from outside the driver root is rejected, and the
-actor fails to start.
+An actor fails to start when the CDI spec mounts a host path from outside the
+driver root.
 
 Requirements for both:
 

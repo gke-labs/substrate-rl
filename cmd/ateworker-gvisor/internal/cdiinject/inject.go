@@ -297,7 +297,9 @@ func resolveAllowedHostPath(hostPath string, allowedDirs []string) (string, stri
 			continue
 		}
 		cleanDir := filepath.Clean(dir)
-		if !filepath.IsAbs(cleanDir) {
+		// The filesystem root as an allowed directory would allow each path
+		// of the host, so it allows none.
+		if !filepath.IsAbs(cleanDir) || cleanDir == "/" {
 			continue
 		}
 		rel, err := filepath.Rel(cleanDir, hostPath)
@@ -397,7 +399,7 @@ func appendPath(env, dirs []string) []string {
 	val := existing
 	added := false
 	for _, d := range dirs {
-		if have[d] {
+		if d == "" || have[d] {
 			continue
 		}
 		have[d] = true

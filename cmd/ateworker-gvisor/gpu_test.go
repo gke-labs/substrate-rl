@@ -35,8 +35,8 @@ import (
 
 // testCDISpec is the shape of what `nvidia-ctk cdi generate` writes for a pod
 // with one GPU: device nodes with no numbers, the same nodes repeated in the
-// per-index device and in "all", driver mounts from under the driver root,
-// and hooks. DRIVER_ROOT is replaced with the test's driver root.
+// per-index device and in "all", device nodes that nvproxy does not support,
+// driver mounts from under the driver root, and hooks. DRIVER_ROOT is replaced with the test's driver root.
 const testCDISpec = `{
   "cdiVersion": "0.5.0",
   "kind": "nvidia.com/gpu",
@@ -48,7 +48,9 @@ const testCDISpec = `{
     "env": ["NVIDIA_CTK_LIBCUDA_DIR=/usr/local/nvidia/lib64"],
     "deviceNodes": [
       {"path": "/dev/nvidiactl"},
-      {"path": "/dev/nvidia-uvm"}
+      {"path": "/dev/nvidia-uvm"},
+      {"path": "/dev/nvidia-uvm-tools"},
+      {"path": "/dev/nvidia-modeset"}
     ],
     "mounts": [
       {"hostPath": "DRIVER_ROOT/lib64/libcuda.so.580.65.06", "containerPath": "/usr/local/nvidia/lib64/libcuda.so.580.65.06",
@@ -142,11 +144,21 @@ func (f *gpuFixture) removeToolkit(t *testing.T) {
 	}
 }
 
+// mustNewGPUSupport is newGPUSupport for a pod whose configuration is valid.
+func mustNewGPUSupport(t *testing.T, gates *preview.Gates, deviceGlob string) *gpuSupport {
+	t.Helper()
+	g, err := newGPUSupport(t.Context(), gates, deviceGlob)
+	if err != nil {
+		t.Fatalf("newGPUSupport() = %v", err)
+	}
+	return g
+}
+
 // gpuSupport returns the GPU support of a worker in the fixture's pod that
 // runs with the given preview gates. Nil when the worker passes no GPU.
 func (f *gpuFixture) gpuSupport(t *testing.T, gates ...string) *gpuSupport {
 	t.Helper()
-	g := newGPUSupport(t.Context(), preview.NewForTest(t, gates...), f.deviceGlob)
+	g := mustNewGPUSupport(t, preview.NewForTest(t, gates...), f.deviceGlob)
 	if g == nil {
 		return nil
 	}
@@ -282,7 +294,7 @@ func TestGPUGateOff(t *testing.T) {
 // A worker with the gate on and no GPU assigned to its pod passes none.
 func TestGPUSupportNeedsDevice(t *testing.T) {
 	f := newGPUFixture(t, testCDISpec)
-	if g := newGPUSupport(t.Context(), preview.NewForTest(t, string(preview.GateActorGPUs)), filepath.Join(t.TempDir(), "nvidia[0-9]*")); g != nil {
+	if g := mustNewGPUSupport(t, preview.NewForTest(t, string(preview.GateActorGPUs)), filepath.Join(t.TempDir(), "nvidia[0-9]*")); g != nil {
 		t.Errorf("newGPUSupport() = %+v with no GPU device node, want nil", g)
 	}
 	// The control nodes alone are not a GPU, nor is a name that only starts
@@ -293,7 +305,7 @@ func TestGPUSupportNeedsDevice(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if g := newGPUSupport(t.Context(), preview.NewForTest(t, string(preview.GateActorGPUs)), filepath.Join(ctlOnly, "nvidia[0-9]*")); g != nil {
+	if g := mustNewGPUSupport(t, preview.NewForTest(t, string(preview.GateActorGPUs)), filepath.Join(ctlOnly, "nvidia[0-9]*")); g != nil {
 		t.Errorf("newGPUSupport() = %+v with only control device nodes, want nil", g)
 	}
 	if g := f.gpuSupport(t, string(preview.GateActorGPUs)); g == nil {
@@ -361,10 +373,12 @@ func TestGPUInjectedIntoAppContainerOnly(t *testing.T) {
 		}
 	}
 
+	// The search paths are the directories of the container that the CDI
+	// mounts put the driver in, not the driver root of the worker pod.
 	wantEnv := []string{
 		"NVIDIA_CTK_LIBCUDA_DIR=/usr/local/nvidia/lib64",
-		"LD_LIBRARY_PATH=" + filepath.Join(f.driverRoot, "lib64"),
-		"PATH=/usr/bin:" + filepath.Join(f.driverRoot, "bin"),
+		"LD_LIBRARY_PATH=/usr/local/nvidia/lib64",
+		"PATH=/usr/bin:/usr/local/nvidia/bin",
 	}
 	if !reflect.DeepEqual(app.Process.Env, wantEnv) {
 		t.Errorf("app env = %v, want %v", app.Process.Env, wantEnv)
