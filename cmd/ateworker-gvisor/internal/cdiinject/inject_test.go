@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -759,6 +760,33 @@ func TestIntoBundle_MountOfAllowedHostDir(t *testing.T) {
 			want := specs.Mount{Destination: "/usr/local/nvidia", Type: "bind", Source: tc.hostPath, Options: []string{"ro", "bind"}}
 			if len(got.Mounts) != 1 || !reflect.DeepEqual(got.Mounts[0], want) {
 				t.Errorf("mounts = %+v, want %+v", got.Mounts, want)
+			}
+		})
+	}
+}
+
+func TestAppendPath(t *testing.T) {
+	dirs := []string{"/usr/local/nvidia/bin"}
+	for _, tc := range []struct {
+		name string
+		env  []string
+		dirs []string
+		want []string
+	}{
+		{name: "no dirs", env: []string{"PATH=/usr/bin"}, want: []string{"PATH=/usr/bin"}},
+		{name: "appended after the image path", env: []string{"A=b", "PATH=/usr/bin"}, dirs: dirs,
+			want: []string{"A=b", "PATH=/usr/bin:/usr/local/nvidia/bin"}},
+		{name: "already present", env: []string{"PATH=/usr/local/nvidia/bin:/usr/bin"}, dirs: dirs,
+			want: []string{"PATH=/usr/local/nvidia/bin:/usr/bin"}},
+		{name: "no PATH keeps the default", env: []string{"A=b"}, dirs: dirs,
+			want: []string{"A=b", "PATH=" + defaultPath + ":/usr/local/nvidia/bin"}},
+		{name: "last PATH wins", env: []string{"PATH=/a", "PATH=/b"}, dirs: dirs,
+			want: []string{"PATH=/b:/usr/local/nvidia/bin"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := appendPath(tc.env, tc.dirs)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("appendPath() = %q, want %q", got, tc.want)
 			}
 		})
 	}

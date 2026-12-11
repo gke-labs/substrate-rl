@@ -62,6 +62,10 @@ type Options struct {
 	// LibraryDirs are prepended to the container's LD_LIBRARY_PATH.
 	LibraryDirs []string
 
+	// PathDirs are appended to the container's PATH, after what the image
+	// set, so they shadow no program of the image.
+	PathDirs []string
+
 	// DropEnv are environment variables to remove from the container.
 	DropEnv []string
 
@@ -147,6 +151,7 @@ func IntoBundle(ctx context.Context, bundleDir string, spec *cdi.Spec, opts Opti
 			ociSpec.Process.Env = dropEnvVar(ociSpec.Process.Env, key)
 		}
 		ociSpec.Process.Env = prependLibraryPath(ociSpec.Process.Env, opts.LibraryDirs)
+		ociSpec.Process.Env = appendPath(ociSpec.Process.Env, opts.PathDirs)
 	}
 
 	if ociSpec.Hooks == nil {
@@ -362,4 +367,48 @@ func prependLibraryPath(env, dirs []string) []string {
 		val += ":" + existing
 	}
 	return append(dropEnvVar(env, "LD_LIBRARY_PATH"), "LD_LIBRARY_PATH="+val)
+}
+
+// defaultPath is the PATH that container runtimes give a process whose image
+// sets none.
+const defaultPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+// appendPath puts dirs at the end of PATH, keeping whatever the image already
+// set. An image that sets no PATH gets the runtime default first, so that
+// adding dirs does not take the default away. Directories already on the path
+// are left alone.
+func appendPath(env, dirs []string) []string {
+	if len(dirs) == 0 {
+		return env
+	}
+	existing, found := "", false
+	for _, e := range env {
+		if v, ok := strings.CutPrefix(e, "PATH="); ok {
+			existing, found = v, true // OCI semantics: a later entry wins.
+		}
+	}
+	if !found {
+		existing = defaultPath
+	}
+	have := map[string]bool{}
+	for _, d := range strings.Split(existing, ":") {
+		have[d] = true
+	}
+	val := existing
+	added := false
+	for _, d := range dirs {
+		if have[d] {
+			continue
+		}
+		have[d] = true
+		added = true
+		if val != "" {
+			val += ":"
+		}
+		val += d
+	}
+	if !added {
+		return env
+	}
+	return append(dropEnvVar(env, "PATH"), "PATH="+val)
 }
