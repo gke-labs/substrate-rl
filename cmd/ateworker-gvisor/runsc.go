@@ -81,7 +81,7 @@ func (r *runsc) buildArgs(command, containerName string, extraArgs ...string) []
 }
 
 // nvproxyCommand reports whether a runsc command of a GPU actor takes
-// --nvproxy. The flag must be set when the sandbox is created, with the pause
+// --nvproxy. The flag must be set when the sandbox is created, with the _sandbox
 // container that holds no device, so the sentry sets up GPU support up front:
 // runsc's own detection never fires there, and a sentry without it crashes
 // when a container with NVIDIA devices joins. create and restore are the

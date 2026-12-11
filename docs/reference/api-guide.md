@@ -226,11 +226,19 @@ actor.
 
 Limits:
 
-- Placement does not know about GPUs. Use a pool label and the template's
-  `workerSelector` to send GPU actors to a GPU pool and keep other actors off
-  it.
+- Placement does not know about GPUs. Each actor that lands on a GPU worker
+  gets the GPUs of that worker, whether its template wants one or not. A
+  worker selector matches each pool that carries its labels, so give a GPU
+  pool a label that no other pool has, select that label in GPU templates, and
+  do not put labels on a GPU pool that templates of other actors select.
 - A memory snapshot of an actor with an open CUDA context fails, and the
-  sandbox exits. Suspend a GPU actor only while it holds no CUDA context.
+  sandbox exits. Suspend a GPU actor only while it holds no CUDA context. An
+  actor with no open CUDA context suspends and resumes with its memory.
+- A memory snapshot taken on a GPU worker records the number of GPUs
+  (`nvidia_gpu_count`) and restores only on a worker with the same number. On
+  another worker, or after the gate is turned off, the actor cold boots with
+  its files. A memory snapshot taken on a worker with no GPU records no such
+  value, so nothing but the worker selector keeps it off a GPU worker.
 - No Multi-Instance GPU (MIG), no GPU time-sharing, no non-NVIDIA devices.
 
 

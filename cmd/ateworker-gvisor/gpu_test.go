@@ -303,7 +303,7 @@ func TestGPUSupportNeedsDevice(t *testing.T) {
 
 // With the gate on, the OCI spec of an application container has the NVIDIA
 // device nodes with the host's numbers, the driver mounts, the env and the
-// allowlisted hooks. The sandbox (pause) container has none of them.
+// allowlisted hooks. The sandbox container (_sandbox) has none of them.
 func TestGPUInjectedIntoAppContainerOnly(t *testing.T) {
 	f := newGPUFixture(t, testCDISpec)
 	gpu := f.gpuSupport(t, string(preview.GateActorGPUs))
@@ -557,7 +557,7 @@ func TestToolkitBinaryPrefersReal(t *testing.T) {
 
 // With no toolkit in the pod, the worker passes on what the device plugin gave
 // the pod: the device nodes that nvproxy supports, with the host's numbers,
-// and the driver root, read-only. No hook runs, and the sandbox (pause)
+// and the driver root, read-only. No hook runs, and the sandbox
 // container gets nothing.
 func TestGPUDriverRootMode(t *testing.T) {
 	f := newGPUFixture(t, testCDISpec)

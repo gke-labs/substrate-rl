@@ -26,11 +26,14 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"sync"
 
 	"go.ate.dev/substrate/cmd/ateworker-gvisor/internal/cdiinject"
 	"go.ate.dev/substrate/internal/cdi"
+	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/sandboxruntimes"
 )
 
 const (
@@ -319,4 +322,22 @@ func (g *gpuSupport) actorLimit(ctx context.Context, configured int) int {
 	slog.InfoContext(ctx, "GPU worker hosts one actor at a time",
 		slog.Int("configured", configured), slog.Int("limit", gpuWorkerActorLimit))
 	return gpuWorkerActorLimit
+}
+
+// runtimeAttributes returns the compatibility attributes that a GPU worker
+// adds to its sandbox runtime: the number of GPUs it passes to actors. A
+// memory snapshot records them, and restores only on a worker that reports
+// the same. The sandbox of a GPU actor runs with nvproxy and its containers
+// hold GPU device nodes, so its memory state is of no use on a worker with no
+// GPU.
+//
+// A worker with no GPU support (a nil g) adds none, so its snapshots and the
+// snapshots taken before this attribute existed stay restorable as before.
+// It follows that a snapshot from a worker with no GPU still matches a GPU
+// worker: keep such actors off GPU pools with the worker selector.
+func (g *gpuSupport) runtimeAttributes() sandboxruntimes.Attributes {
+	if g == nil {
+		return nil
+	}
+	return sandboxruntimes.Attributes{hardware.AttrNvidiaGPUCount: strconv.Itoa(len(g.gpuDevices))}
 }

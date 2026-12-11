@@ -29,6 +29,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,7 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/e2e"
+	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/resources"
 )
@@ -214,6 +216,18 @@ func TestGPUActor(t *testing.T) {
 		}
 		fidelity := snapshots[0].GetFidelity()
 		t.Logf("snapshot fidelity: %v", fidelity)
+		// The snapshot records the GPU count of the worker, so that it
+		// restores only on a worker with the same count.
+		var gpuCount string
+		for _, a := range snapshots[0].GetSandboxRuntime().GetVersion().GetAttributes() {
+			if a.GetKey() == hardware.AttrNvidiaGPUCount {
+				gpuCount = a.GetValue()
+			}
+		}
+		if want := strconv.Itoa(len(before.SMI.GPUs)); gpuCount != want {
+			t.Errorf("snapshot %s = %q, want %q; attributes: %v", hardware.AttrNvidiaGPUCount, gpuCount, want,
+				snapshots[0].GetSandboxRuntime().GetVersion().GetAttributes())
+		}
 
 		if _, err := e2e.ResumeActorAwaitCapacity(t, ctx, clients, &ateapi.ResumeActorRequest{Actor: actorRef(first)}); err != nil {
 			t.Fatalf("ResumeActor %q after suspend: %v", first, err)

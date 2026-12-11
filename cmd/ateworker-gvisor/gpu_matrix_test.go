@@ -28,6 +28,7 @@ import (
 
 	"github.com/opencontainers/runtime-spec/specs-go"
 
+	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/ocispec"
 	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
@@ -369,5 +370,29 @@ func TestNvproxyCommand(t *testing.T) {
 		if got := nvproxyCommand(command); got != want {
 			t.Errorf("nvproxyCommand(%q) = %v, want %v", command, got, want)
 		}
+	}
+}
+
+// A GPU worker reports its GPU count as a compatibility attribute, so a
+// memory snapshot of a GPU actor restores only on a worker with the same
+// count. A worker with no GPU support reports nothing more than before.
+func TestGPURuntimeAttributes(t *testing.T) {
+	var none *gpuSupport
+	if got := none.runtimeAttributes(); got != nil {
+		t.Errorf("runtimeAttributes() with no GPU support = %v, want nil", got)
+	}
+
+	f := newGPUFixture(t, "")
+	if got := f.gpuSupport(t).runtimeAttributes(); got != nil {
+		t.Errorf("runtimeAttributes() with the gate off = %v, want nil", got)
+	}
+	one := f.mustGPUSupport(t).runtimeAttributes()
+	if want := map[string]string{hardware.AttrNvidiaGPUCount: "1"}; !reflect.DeepEqual(map[string]string(one), want) {
+		t.Errorf("runtimeAttributes() with one GPU = %v, want %v", one, want)
+	}
+	f.addDevices(t, "nvidia0", "nvidia5")
+	three := f.mustGPUSupport(t).runtimeAttributes()
+	if want := map[string]string{hardware.AttrNvidiaGPUCount: "3"}; !reflect.DeepEqual(map[string]string(three), want) {
+		t.Errorf("runtimeAttributes() with three GPUs = %v, want %v", three, want)
 	}
 }

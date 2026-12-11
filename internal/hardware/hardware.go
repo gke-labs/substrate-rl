@@ -31,6 +31,12 @@ const (
 	// microVM guest network.
 	AttrActorIPFamilies = "actor_ip_families"
 
+	// AttrNvidiaGPUCount is the number of NVIDIA GPUs that a gVisor worker
+	// passes to its actors. Only a worker that passes GPUs reports it, so a
+	// memory snapshot taken on one restores only on a worker with the same
+	// number of GPUs, and never on a worker with none.
+	AttrNvidiaGPUCount = "nvidia_gpu_count"
+
 	// AttrArchitecture is the CPU architecture ("amd64", "arm64", etc.).
 	AttrArchitecture = "architecture"
 
