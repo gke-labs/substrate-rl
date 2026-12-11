@@ -111,6 +111,9 @@ var realGates = map[Gate]GateInfo{
 		IntroducedIn: "v1.1",
 		Description: "Passes the NVIDIA GPUs of a `gvisor` `WorkerPool` that requests `nvidia.com/gpu` through to its actors (`runsc --nvproxy`). " +
 			"The device API is interim and will change.",
+		Docs: []DocLink{
+			{Title: "Devices (GPUs)", Path: "api-guide.md#devices-gpus"},
+		},
 	},
 	GateActorIPv6: {
 		IntroducedIn: "v1.1",

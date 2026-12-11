@@ -42,6 +42,7 @@ Passes the NVIDIA GPUs of a `gvisor` `WorkerPool` that requests `nvidia.com/gpu`
 
 - Enable: `--preview=ActorGPUs` on the server (no client opt-in required).
 - Version: introduced in v1.1 (off by default).
+- Docs: [Devices (GPUs)](api-guide.md#devices-gpus)
 
 ### `ActorIPv6`
 

@@ -118,15 +118,93 @@ spec:
       policy.example.com/exemption: sandbox-host
 ```
 
-### Devices (GPUs) — temporarily unsupported
+### Devices (GPUs)
 
-Substrate does not pass devices through to actors. A GPU worker pod's devices were
-injected into every actor container; that was removed while the device API is
-designed, since a resource name and a count cannot express which container gets a
-device, sharing one, or resuming onto compatible hardware.
+By default Substrate does not pass devices through to actors. A `nvidia.com/gpu`
+pool limit is an ordinary extended resource: it places the worker pod on a GPU
+node and reserves the device, and nothing else reads it.
 
-A `nvidia.com/gpu` pool limit is now an ordinary extended resource: it places the
-worker pod on a GPU node and reserves the device, and nothing else reads it.
+A `microvm` pool that requests `nvidia.com/gpu` is rejected: a micro-VM worker
+has no way to hand the device to a guest.
+
+#### NVIDIA GPUs for gVisor actors (preview)
+
+With the [`ActorGPUs`](preview-gates.md#actorgpus) preview gate on, a `gvisor`
+pool with a non-zero `nvidia.com/gpu` limit passes the GPUs of each worker pod
+through to the actors on it. The API is interim: a resource name and a count
+cannot express which container gets a device, sharing one, or resuming onto
+compatible hardware. It will change when the device API is designed.
+
+```yaml
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: gpu-pool
+  namespace: ate-demo
+spec:
+  replicas: 2
+  # A glibc build of ateworker-gvisor. See Requirements.
+  workerImage: <your-registry>/ateworker-gvisor-glibc@sha256:...
+  sandboxClasses:
+  - name: gvisor
+  template:
+    nodeSelector:
+      cloud.google.com/gke-accelerator: nvidia-l4
+    tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+    resources:
+      limits:
+        cpu: "4"
+        memory: 16Gi
+        nvidia.com/gpu: "1"
+```
+
+What happens:
+
+- `atecontroller` mounts the node's NVIDIA container toolkit read-only into the
+  worker pod. The worker stays unprivileged, with the same capabilities as any
+  other gVisor worker.
+- When the device plugin has assigned a GPU to the pod (a `/dev/nvidiaN` node
+  exists), `ateworker-gvisor` generates a CDI spec with the node's
+  `nvidia-ctk`. It adds the device nodes, the driver library mounts and the env
+  to the OCI spec of each application container, and runs `runsc create` and
+  `runsc restore` with `--nvproxy`.
+- Every application container of every actor on the worker gets all GPUs of the
+  pod. Run one GPU actor per worker at a time; Substrate does not enforce this
+  yet.
+- The driver library directory is prepended to `LD_LIBRARY_PATH` of each
+  container, and `NVIDIA_VISIBLE_DEVICES` is removed from its env.
+- A CDI spec that mounts a host path from outside the driver root is rejected,
+  and the actor fails to start. Of the CDI hooks only `create-symlinks` and
+  `enable-cuda-compat` run.
+
+Requirements:
+
+- **The gate on `atecontroller`.** It forwards its gates to the workers. Turning
+  the gate on or off rolls the worker pods.
+- **A glibc `ateworker-gvisor` image**, set as `spec.workerImage`. The default
+  distroless image cannot execute `nvidia-ctk`.
+- **`nvidia-ctk` and `nvidia-cdi-hook` on the node.** The controller mounts
+  `/usr/local/nvidia/toolkit`, where gpu-operator installs them. Set
+  `ATE_NVIDIA_TOOLKIT_HOST_PATH` on `atecontroller` for another location. The
+  worker pod does not start when the directory is absent.
+- **The driver in the pod at `/usr/local/nvidia`**, mounted there by the device
+  plugin. Set `ATE_NVIDIA_DRIVER_ROOT` on `atecontroller` for another location.
+- **A driver version that the pinned `runsc` supports**
+  (`runsc nvproxy list-supported-drivers`).
+- **`atelet` on the GPU nodes.** Add a toleration to its DaemonSet when the
+  nodes are tainted.
+
+Limits:
+
+- Placement does not know about GPUs. Use a pool label and the template's
+  `workerSelector` to send GPU actors to a GPU pool and keep other actors off
+  it.
+- A memory snapshot of an actor with an open CUDA context fails, and the
+  sandbox exits. Suspend a GPU actor only while it holds no CUDA context.
+- No Multi-Instance GPU (MIG), no GPU time-sharing, no non-NVIDIA devices.
 
 
 ### Status (`WorkerPoolStatus`)
