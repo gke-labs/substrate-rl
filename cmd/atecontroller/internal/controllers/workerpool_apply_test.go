@@ -17,6 +17,7 @@ package controllers
 import (
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1367,5 +1368,158 @@ func TestWorkerPodTemplateGolden(t *testing.T) {
 			}
 			testgolden.Check(t, testCase.goldenFile, append(renderedTemplate, '\n'))
 		})
+	}
+}
+
+// gpuWorkerPool returns a pool of the given class whose template limits one
+// nvidia.com/gpu.
+func gpuWorkerPool(class atev1.SandboxClass) *atev1.WorkerPool {
+	wp := testWorkerPoolApplyConfig(&atev1.WorkerPoolPodTemplate{
+		Resources: &corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{nvidiaGPUResource: resource.MustParse("1")},
+		},
+	})
+	if class != "" {
+		wp.Spec.SandboxClasses = []atev1.WorkerPoolSandboxClass{{Name: class}}
+	}
+	return wp
+}
+
+func buildGPUTestDeployment(wp *atev1.WorkerPool, gates []string) *appsv1ac.DeploymentApplyConfiguration {
+	return buildDeploymentApplyConfig(wp, workerOTelSettings{}, WorkerPprofSettings{}, installdefaults.SystemNamespace, installdefaults.AteletServiceAccount, installdefaults.RouterServiceAccount, egresspolicy.DNSEgressPolicyEnforceInAtunnel, gates)
+}
+
+// gpuPodShape reports the parts of a worker pod that GPU support adds.
+func gpuPodShape(ps *corev1ac.PodSpecApplyConfiguration) (hostPath string, volume, mount bool, driverRoot string) {
+	for _, v := range ps.Volumes {
+		if v.Name != nil && *v.Name == nvidiaToolkitVolume {
+			volume = true
+			if v.HostPath != nil && v.HostPath.Path != nil {
+				hostPath = *v.HostPath.Path
+			}
+		}
+	}
+	for _, c := range ps.Containers {
+		for _, m := range c.VolumeMounts {
+			if m.Name != nil && *m.Name == nvidiaToolkitVolume {
+				mount = m.MountPath != nil && *m.MountPath == nvidiaToolkitContainerPath && m.ReadOnly != nil && *m.ReadOnly
+			}
+		}
+		for _, e := range c.Env {
+			if e.Name != nil && *e.Name == nvidiaDriverRootEnv && e.Value != nil {
+				driverRoot = *e.Value
+			}
+		}
+	}
+	return hostPath, volume, mount, driverRoot
+}
+
+// With the ActorGPUs gate off, a nvidia.com/gpu limit is an ordinary extended
+// resource: the Deployment equals the one for the same pool before GPU
+// support existed, whatever the controller's NVIDIA environment says.
+func TestGPUPoolGateOffIsUnchanged(t *testing.T) {
+	t.Setenv(nvidiaToolkitHostPathEnv, "/home/kubernetes/bin/nvidia/toolkit")
+	t.Setenv(nvidiaDriverRootEnv, "/opt/nvidia")
+
+	want := expectedDeploymentApplyConfig(func(podSpecAC *corev1ac.PodSpecApplyConfiguration) {
+		podSpecAC.Containers[0].WithResources(corev1ac.ResourceRequirements().
+			WithLimits(corev1.ResourceList{nvidiaGPUResource: resource.MustParse("1")}))
+	})
+	for _, gates := range [][]string{nil, {"SomeOtherGate"}} {
+		got := buildGPUTestDeployment(gpuWorkerPool(atev1.SandboxClassGvisor), gates)
+		if len(gates) > 0 {
+			// Any gate changes the forwarded --preview arg; nothing else may differ.
+			args := got.Spec.Template.Spec.Containers[0].Args
+			i := slices.Index(args, "--preview="+strings.Join(gates, ","))
+			if i < 0 {
+				t.Fatalf("no --preview arg for %v in %v", gates, args)
+			}
+			args[i] = "--preview="
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("gates %v: Deployment of a GPU pool changed with the gate off (-want +got):\n%s", gates, diff)
+		}
+	}
+}
+
+// With the gate on, a gvisor pool with a nvidia.com/gpu limit mounts the
+// host's NVIDIA toolkit read-only. Other pools get nothing.
+func TestGPUPoolPodShape(t *testing.T) {
+	gateOn := []string{string(preview.GateActorGPUs)}
+	noGPU := testWorkerPoolApplyConfig(nil)
+	zeroGPU := gpuWorkerPool(atev1.SandboxClassGvisor)
+	zeroGPU.Spec.Template.Resources.Limits[nvidiaGPUResource] = resource.MustParse("0")
+
+	for _, tc := range []struct {
+		name           string
+		wp             *atev1.WorkerPool
+		toolkitEnv     string
+		driverRootEnv  string
+		wantShape      bool
+		wantHostPath   string
+		wantDriverRoot string
+	}{
+		{name: "gvisor", wp: gpuWorkerPool(atev1.SandboxClassGvisor), wantShape: true, wantHostPath: defaultNvidiaToolkitHostPath},
+		{name: "default class", wp: gpuWorkerPool(""), wantShape: true, wantHostPath: defaultNvidiaToolkitHostPath},
+		{
+			name: "paths from the controller environment", wp: gpuWorkerPool(atev1.SandboxClassGvisor),
+			toolkitEnv: "/home/kubernetes/bin/nvidia/toolkit", driverRootEnv: "/opt/nvidia",
+			wantShape: true, wantHostPath: "/home/kubernetes/bin/nvidia/toolkit", wantDriverRoot: "/opt/nvidia",
+		},
+		// The CRD rejects this pool; one that exists anyway gets no GPU shape.
+		{name: "microvm", wp: gpuWorkerPool(atev1.SandboxClassMicroVM), driverRootEnv: "/opt/nvidia"},
+		{name: "no gpu limit", wp: noGPU, driverRootEnv: "/opt/nvidia"},
+		{name: "zero gpu limit", wp: zeroGPU, driverRootEnv: "/opt/nvidia"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(nvidiaToolkitHostPathEnv, tc.toolkitEnv)
+			t.Setenv(nvidiaDriverRootEnv, tc.driverRootEnv)
+			ps := buildGPUTestDeployment(tc.wp, gateOn).Spec.Template.Spec
+			hostPath, volume, mount, driverRoot := gpuPodShape(ps)
+			if volume != tc.wantShape || mount != tc.wantShape {
+				t.Errorf("toolkit volume = %v, read-only mount at %s = %v; want both %v", volume, nvidiaToolkitContainerPath, mount, tc.wantShape)
+			}
+			if hostPath != tc.wantHostPath {
+				t.Errorf("toolkit host path = %q, want %q", hostPath, tc.wantHostPath)
+			}
+			if driverRoot != tc.wantDriverRoot {
+				t.Errorf("%s = %q, want %q", nvidiaDriverRootEnv, driverRoot, tc.wantDriverRoot)
+			}
+		})
+	}
+}
+
+// A GPU worker has the security posture of any other gVisor worker: the same
+// security context, capabilities included, and no pod-level relaxation.
+func TestGPUPoolKeepsGvisorSecurityContext(t *testing.T) {
+	gateOn := []string{string(preview.GateActorGPUs)}
+	gvisor := testWorkerPoolApplyConfig(nil)
+	gvisor.Spec.SandboxClasses = []atev1.WorkerPoolSandboxClass{{Name: atev1.SandboxClassGvisor}}
+	plain := buildGPUTestDeployment(gvisor, gateOn).Spec.Template.Spec
+	gpu := buildGPUTestDeployment(gpuWorkerPool(atev1.SandboxClassGvisor), gateOn).Spec.Template.Spec
+	if _, volume, _, _ := gpuPodShape(gpu); !volume {
+		t.Fatal("the GPU pool has no GPU pod shape, so this test compares nothing")
+	}
+
+	sc := gpu.Containers[0].SecurityContext
+	if sc == nil || sc.Privileged == nil || *sc.Privileged {
+		t.Errorf("GPU worker security context = %+v, want privileged false", sc)
+	}
+	if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		t.Errorf("GPU worker security context = %+v, want allowPrivilegeEscalation false", sc)
+	}
+	if sc != nil && sc.Capabilities != nil {
+		if diff := cmp.Diff(workerGvisorCapabilities, sc.Capabilities.Add); diff != "" {
+			t.Errorf("GPU worker capabilities differ from the gVisor set (-want +got):\n%s", diff)
+		}
+	}
+	if diff := cmp.Diff(plain.Containers[0].SecurityContext, sc); diff != "" {
+		t.Errorf("GPU worker container security context differs from a gVisor worker's (-gvisor +gpu):\n%s", diff)
+	}
+	if diff := cmp.Diff(plain.SecurityContext, gpu.SecurityContext); diff != "" {
+		t.Errorf("GPU worker pod security context differs from a gVisor worker's (-gvisor +gpu):\n%s", diff)
+	}
+	if gpu.HostUsers != nil || gpu.HostPID != nil || gpu.HostNetwork != nil || gpu.HostIPC != nil {
+		t.Errorf("GPU worker sets host namespaces: hostUsers %v, hostPID %v, hostNetwork %v, hostIPC %v", gpu.HostUsers, gpu.HostPID, gpu.HostNetwork, gpu.HostIPC)
 	}
 }

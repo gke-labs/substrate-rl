@@ -15,6 +15,7 @@
 package controllers
 
 import (
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,6 +32,7 @@ import (
 	"go.ate.dev/substrate/internal/deviceplugin"
 	"go.ate.dev/substrate/internal/installdefaults"
 	"go.ate.dev/substrate/internal/nodepath"
+	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/workercapacity"
 )
 
@@ -265,6 +267,9 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, p
 	applyWorkerPoolPodTemplate(podSpecAC, containerAC, wp.Spec.Template)
 	applySandboxClassToleration(podSpecAC, wp.Spec.DefaultSandboxClass())
 	maybeApplyMicroVMPodShape(podSpecAC, containerAC, wp.Spec.DefaultSandboxClass())
+	if slices.Contains(previewGates, string(preview.GateActorGPUs)) {
+		maybeApplyGPUPodShape(podSpecAC, containerAC, wp.Spec.Template, wp.Spec.DefaultSandboxClass())
+	}
 	podSpecAC.WithContainers(containerAC)
 	podSpecAC.WithTerminationGracePeriodSeconds(workerTerminationGracePeriodSeconds)
 
@@ -562,6 +567,83 @@ func maybeApplyMicroVMPodShape(
 	// Extended resources constrain where this pod fits but repel nothing, so a
 	// cluster reserving nested-virt nodes with a taint also needs the toleration
 	// that applySandboxClassToleration adds for every class.
+}
+
+// nvidiaGPUResource is the extended resource the NVIDIA device plugin serves.
+const nvidiaGPUResource = corev1.ResourceName("nvidia.com/gpu")
+
+// nvidiaToolkitVolume names the worker pod's volume for the host's NVIDIA
+// container toolkit.
+const nvidiaToolkitVolume = "nvidia-toolkit"
+
+// nvidiaToolkitContainerPath is where the host toolkit is mounted inside the
+// worker; ateworker-gvisor's toolkit directory must match it. It sits outside
+// /usr/local/nvidia because the GPU device plugin mounts that tree into the
+// container read-only, and a mount cannot create its own mountpoint there.
+const nvidiaToolkitContainerPath = "/opt/nvidia-toolkit"
+
+// defaultNvidiaToolkitHostPath is where gpu-operator installs the toolkit
+// (toolkit.installDir defaults to /usr/local/nvidia).
+const defaultNvidiaToolkitHostPath = "/usr/local/nvidia/toolkit"
+
+// nvidiaToolkitHostPathEnv, on the controller, overrides where the NVIDIA
+// container toolkit lives on GPU nodes. The location is platform-specific.
+const nvidiaToolkitHostPathEnv = "ATE_NVIDIA_TOOLKIT_HOST_PATH"
+
+// nvidiaDriverRootEnv names the directory the GPU device plugin mounts the
+// driver into a pod at. The worker derives the driver library and binary
+// paths from it. Only set it on the controller when the cluster's device
+// plugin does not use the /usr/local/nvidia convention; the controller
+// forwards its own value onto GPU worker pods.
+const nvidiaDriverRootEnv = "ATE_NVIDIA_DRIVER_ROOT"
+
+// maybeApplyGPUPodShape shapes a gVisor worker pod that requests an NVIDIA GPU
+// so the worker can pass the GPU to actors: it mounts the host's NVIDIA
+// container toolkit read-only, for the worker to generate a CDI spec with. The
+// security context is untouched, so the pod keeps the posture of any other
+// gVisor worker. No-op for pools with no GPU limit and for other sandbox
+// classes; an empty class means the API default, gvisor.
+//
+// The caller checks the ActorGPUs preview gate.
+func maybeApplyGPUPodShape(
+	podSpecAC *corev1ac.PodSpecApplyConfiguration,
+	containerAC *corev1ac.ContainerApplyConfiguration,
+	tmpl *atev1.WorkerPoolPodTemplate,
+	sandboxClass atev1.SandboxClass,
+) {
+	if sandboxClass != atev1.SandboxClassGvisor && sandboxClass != "" {
+		return
+	}
+	if !templateLimitsGPU(tmpl) {
+		return
+	}
+	hostPath := os.Getenv(nvidiaToolkitHostPathEnv)
+	if hostPath == "" {
+		hostPath = defaultNvidiaToolkitHostPath
+	}
+	containerAC.WithVolumeMounts(corev1ac.VolumeMount().
+		WithName(nvidiaToolkitVolume).
+		WithMountPath(nvidiaToolkitContainerPath).
+		WithReadOnly(true))
+	podSpecAC.WithVolumes(corev1ac.Volume().
+		WithName(nvidiaToolkitVolume).
+		WithHostPath(corev1ac.HostPathVolumeSource().
+			WithPath(hostPath).
+			WithType(corev1.HostPathDirectory)))
+	// Only forwarded when set, so a default install adds no env to worker pods.
+	if root := os.Getenv(nvidiaDriverRootEnv); root != "" {
+		containerAC.WithEnv(corev1ac.EnvVar().WithName(nvidiaDriverRootEnv).WithValue(root))
+	}
+}
+
+// templateLimitsGPU reports whether the pool template has a non-zero
+// nvidia.com/gpu limit.
+func templateLimitsGPU(tmpl *atev1.WorkerPoolPodTemplate) bool {
+	if tmpl == nil || tmpl.Resources == nil {
+		return false
+	}
+	q, ok := tmpl.Resources.Limits[nvidiaGPUResource]
+	return ok && !q.IsZero()
 }
 
 // sandboxClassTaintKey is the taint key a cluster puts on a node pool reserved
