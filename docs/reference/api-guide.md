@@ -184,9 +184,9 @@ container toolkit. Each application container gets:
   of the pod. Other NVIDIA nodes of the pod (`nvidia-uvm-tools`,
   `nvidia-modeset`) are not passed on: gVisor does not support them;
 - the driver root, mounted read-only at the same path;
-- `/usr/local/nvidia/lib64` at the front of `LD_LIBRARY_PATH`. `PATH` is not
-  changed: run `nvidia-smi` as `/usr/local/nvidia/bin/nvidia-smi`, or put that
-  directory on `PATH` in the image.
+- `/usr/local/nvidia/lib64` at the front of `LD_LIBRARY_PATH`;
+- `/usr/local/nvidia/bin` at the end of `PATH`, so `nvidia-smi` runs by name
+  and shadows no program of the image.
 
 Set `ATE_NVIDIA_DRIVER_ROOT` on `atecontroller` when the device plugin mounts
 the driver elsewhere. An actor fails to start when the driver root has no
@@ -215,8 +215,14 @@ Requirements for both:
   the gate on or off rolls the worker pods.
 - **A driver version that the pinned `runsc` supports**
   (`runsc nvproxy list-supported-drivers`).
-- **`atelet` on the GPU nodes.** Add a toleration to its DaemonSet when the
-  nodes are tainted.
+- **`atelet` on the GPU nodes.** The `atelet` DaemonSet tolerates the
+  `nvidia.com/gpu` taint that managed Kubernetes puts on GPU nodes. Add a
+  toleration for any other taint of those nodes.
+
+A GPU worker hosts one actor at a time, whatever `--max-actors` says: each
+actor gets all GPUs of the worker pod, and actors that share a GPU are not
+isolated from each other. Size the pool with one replica per concurrent GPU
+actor.
 
 Limits:
 
