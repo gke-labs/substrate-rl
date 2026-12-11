@@ -14,7 +14,7 @@ Acceptance criteria: [acceptance-criteria.md](acceptance-criteria.md).
 
 An actor in the `gvisor` sandbox class can use an NVIDIA GPU, and can suspend
 and resume with its CUDA state intact. The reference for the user-visible
-behaviour is the agent-sandbox example
+behavior is the agent-sandbox example
 [gpu-l4-snapshot-sandbox](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/gpu-l4-snapshot-sandbox):
 a process keeps a buffer and a counter in GPU memory, is snapshotted, and
 after resume reports the same values.
@@ -38,7 +38,7 @@ after resume reports the same values.
 | 2026-08 | [#502](https://github.com/agent-substrate/substrate/pull/502): CDI-based NVIDIA passthrough into gVisor actors, `runsc --nvproxy` | Removed |
 | 2026-09 | [#1389](https://github.com/agent-substrate/substrate/pull/1389): "temporarily drop device support" | Merged; maintainers want a different device API |
 | 2026-10 | [#2315](https://github.com/agent-substrate/substrate/pull/2315): confine CDI device paths and host mounts | Merged; the code has no caller |
-| open | [#752](https://github.com/agent-substrate/substrate/issues/752): select devices per container; discussion favours a model based on Dynamic Resource Allocation (DRA) | Design only |
+| open | [#752](https://github.com/agent-substrate/substrate/issues/752): select devices per container; discussion favors a model based on Dynamic Resource Allocation (DRA) | Design only |
 | open | [#779](https://github.com/agent-substrate/substrate/issues/779): snapshot and restore for GPU actors | Tested by hand, not implemented |
 | closed | [#1366](https://github.com/agent-substrate/substrate/pull/1366): gate actor placement on worker device capacity | Closed without merge |
 
@@ -74,7 +74,8 @@ From the gVisor source and user guide:
   supports (`runsc nvproxy list-supported-drivers`). An unlisted version fails
   at sandbox start. The table follows the drivers that GKE ships.
 - `--nvproxy` must be set when the sandbox is created. In Substrate the sandbox
-  is created with a `pause` container that holds no device, so automatic
+  is created as `_sandbox` with `runsc create -no-root-container`, which holds
+  no device, so automatic
   detection does not apply.
 - Default driver capabilities are `utility,compute`.
 - `runsc checkpoint --cuda-checkpoint-path=<path in the container>` runs
@@ -126,14 +127,45 @@ A GPU actor is not a new sandbox class and not a new actor type.
   type and one GPU count per worker.
 - **The pool references its own SandboxConfig.** `spec.sandboxClasses[].configRef`
   already exists. A `gvisor-gpu` SandboxConfig has `sandboxClass: gvisor` and
-  one more asset, `cuda-checkpoint`. The asset set is part of
-  `sandbox_bundle_hash`, so memory snapshots do not cross between GPU pools and
-  other pools.
-- **An ActorTemplate asks for a GPU explicitly** (see [API shape](#api-shape)),
-  and placement puts it only on a worker that has one.
+  one more asset, `cuda-checkpoint` (phase 3). This is how the tool reaches the
+  worker. It is not what keeps snapshots apart: `configRef` is optional, and
+  `sandbox_bundle_hash` covers asset digests only, so a GPU pool that shares a
+  SandboxConfig with another pool has the same hash.
+- **Snapshots are kept apart by explicit compatibility attributes**, stamped by
+  the worker, as `actor_ip_families` is for `ActorIPv6`. See
+  [Snapshot separation](#snapshot-separation).
+- **An ActorTemplate asks for a GPU explicitly** from phase 2 (see
+  [API shape](#api-shape)), and placement puts it only on a worker that has
+  one.
 - **Machine and GPU type are compatibility attributes, not types.** The worker
-  reports GPU model, GPU count and driver version. A memory snapshot records
-  them, and a resume needs a worker where they are equal.
+  reports GPU count (phase 1), GPU model and driver version (phase 4). A memory
+  snapshot records them, and a resume needs a worker where they are equal.
+
+### Snapshot separation
+
+The compatibility check (`matchesCompat`) needs each attribute of the snapshot
+on the worker with an equal value, and ignores attributes that only the worker
+has. Two directions follow:
+
+| Snapshot from | Restore on | Kept apart by |
+| :--- | :--- | :--- |
+| GPU worker | Worker with no GPU, or another GPU count | `nvidia_gpu_count`, stamped by GPU workers. Phase 1. |
+| GPU worker | GPU worker with another model or driver | `nvidia_gpu_model`, `nvidia_driver_version`. Phase 4. |
+| Worker with no GPU | GPU worker | Phase 4: with the gate on, a gVisor worker with no GPU stamps `nvidia_gpu_count=0`. Until then, the worker selector only. |
+
+Limits of this design, stated plainly:
+
+- A snapshot taken before a worker stamped the attribute has no such key, and
+  still matches a GPU worker. Only the worker selector keeps it away.
+- Stamping `nvidia_gpu_count=0` on workers with no GPU is behind the gate
+  because it follows the rule for non-API snapshot changes in the
+  [version skew policy](../../reference/version-skew-policy.md): a snapshot
+  with the key does not restore memory on a worker that does not report it,
+  for example after the gate is turned off. The actor then cold boots with its
+  files.
+- We do not make a dedicated SandboxConfig mandatory at admission. The
+  attribute gives the same separation with no new admission rule, and it also
+  covers pools that share a SandboxConfig.
 
 ### API shape
 
@@ -142,10 +174,13 @@ Interim, behind a preview gate `ActorGPUs` (off by default):
 - WorkerPool: `template.resources.limits["nvidia.com/gpu"]: N` on a `gvisor`
   pool turns on GPU support for that pool. The same request on a `microvm` pool
   is rejected at admission.
-- ActorTemplate: a GPU count in the resource limits of the template. Phase 1
-  gives a GPU actor all GPUs of its worker, so the count must equal the count
-  of the pool.
-- A GPU pool hosts one actor per worker at a time.
+- A GPU worker hosts one actor at a time, and that actor gets all GPUs of the
+  worker.
+- Phase 1 has no ActorTemplate field. Each actor that lands on a GPU worker
+  gets its GPUs. The template reaches the pool through `workerSelector`.
+- Phase 2 adds a GPU count to the resource limits of the ActorTemplate. The
+  count must equal the count of the pool, because an actor gets all GPUs of
+  its worker.
 
 This is the model that upstream removed. It is used here because the code
 exists and because it gives a working system to measure. When upstream settles
@@ -157,11 +192,9 @@ default use.
 Each phase is one or more PRs. Phases 1 to 4 are `upstream-candidate` and
 follow section 3.2 of the [fork policy](../../fork-policy.md).
 
-**Phase 0: spike, no merge.**
-Restore the removed code on a branch. Run it on one L4 node pool. Confirm the
-driver version against the pinned `runsc`. Run the probe, take a checkpoint by
-hand with `--cuda-checkpoint-path`, restore, compare. Record times and sizes in
-this directory.
+**Phase 0: spike.** Not run as a separate step. The passthrough part is
+covered by the phase 1 run in [Results so far](#results-so-far). The manual
+checkpoint with `--cuda-checkpoint-path` is the first step of phase 3.
 
 **Phase 1: passthrough.**
 
@@ -185,30 +218,84 @@ this directory.
 
 **Phase 2: placement.**
 
+- The ActorTemplate gets a GPU count in its resource limits.
 - Worker capacity reports devices. The scheduler places an actor that asks for
   a GPU only on a worker that has one. An absent device is "none", not
-  "unknown". This is the content of upstream #1366.
-- Until this lands, a pool label and `worker_selector` do the same by
-  convention.
+  "unknown". This is the content of upstream #1366. With no GPU worker at all,
+  placement returns `ErrNoCapacity`; a GPU actor never starts on a worker with
+  no GPU.
+- A worker selector is a label selector: it matches each pool that carries its
+  labels, so a broad selector (a region or an environment label) also matches
+  a GPU pool. A selector thus cannot be the opt-in. From this phase the opt-in
+  is the GPU count of the template: a GPU worker is not a candidate for an
+  actor that asks for no GPU, whatever its selector matches, and the worker
+  injects GPUs only into an actor that asks for them.
+- Until this lands, the opt-in is a convention: a GPU pool carries a label
+  that no other pool has, GPU templates select it, and the pool carries no
+  label that other templates select. An actor that lands on a GPU worker
+  anyway gets the GPUs.
 
 **Phase 3: snapshot and restore.**
 
+- First step: the manual run of GPU-0.3 to GPU-0.5 (checkpoint by hand with
+  `--cuda-checkpoint-path`, restore, compare, record times and sizes).
 - `cuda-checkpoint` is an asset of the `gvisor-gpu` SandboxConfig. atelet
-  already stages named assets.
-- The worker binds the tool read-only into each GPU container and passes
-  `--cuda-checkpoint-path` on memory checkpoints.
-- A memory checkpoint of a GPU actor is refused with an error when the tool is
-  absent. The sandbox must not exit.
-- GPU memory is copied into process memory during the checkpoint. The memory
-  limit of the actor must cover it; admission or documentation states the rule.
+  already stages named assets. atelet fetches assets through the object-store
+  plugin (`gs://`, `s3://`) or anonymous GCS only, not from an `https://` URL,
+  so the binary must be mirrored to a bucket.
+- The worker binds the tool read-only into each GPU container at a fixed
+  container path, on run and on restore. `runsc restore` runs the tool again
+  at the path that the image recorded, so `RestoreWorkload` must make the same
+  bind before `runsc restore`.
+- The worker passes `--cuda-checkpoint-path` on memory checkpoints.
+- NVIDIA's `cuda-checkpoint` binary is dynamically linked: interpreter
+  `/lib64/ld-linux-x86-64.so.2`, `libc.so.6`, `libcuda.so.1` (checked on the
+  x86_64 binary of the NVIDIA repository). gVisor runs it in the mount
+  namespace of the container. A GPU actor image thus needs glibc; an image
+  based on musl, distroless static or scratch cannot checkpoint a CUDA
+  context. The guide states this.
+- **Refusal when the tool is absent.** Today a failed checkpoint cannot leave
+  the actor running: `SuspendActor` marks the actor `SUSPENDING` before it
+  calls atelet, a non-retriable error then marks it `CRASHED`, atelet wraps
+  worker errors as crashes, and the worker deactivates the tunnel before it
+  runs the checkpoint. The refusal thus happens in `ate-api-server`, before
+  `MarkSuspending`:
+  - The worker knows if the tool is staged, because the asset is in the
+    sandbox asset directory of the actor next to `runsc`. No new field in
+    `CheckpointWorkloadRequest` is necessary.
+  - A GPU worker with the tool reports a snapshot capability for it. A suspend
+    at memory fidelity of an actor on a GPU worker with no such capability
+    returns `FailedPrecondition`, and the actor stays `RUNNING`. A template
+    can ask for `ROOTFS` fidelity instead.
+  - A failure of the tool during a checkpoint (for example CUDA IPC memory)
+    still follows the crash path of today. A rollback to `RUNNING` is not in
+    this plan.
+- **Memory.** During a checkpoint the tool copies GPU memory into process
+  memory, and `runsc checkpoint` writes the pages through the host page cache
+  in the checkpoint cgroup. Two limits apply:
+  - `limits.memoryBytes` of the actor sizes the sentry. It must cover the
+    process memory plus the GPU memory in use.
+  - `template.resources.limits.memory` of the worker pod bounds the actor, the
+    copy and the page cache. The checkpoint cgroup has only 16 MiB of headroom
+    (`checkpointWriteHeadroom`) when bookings fill the pod, and a pod over its
+    limit is OOM-killed as a whole.
+  - Bookings use `requests.memoryBytes`. A GPU template sets requests equal to
+    limits for memory, so the booking covers the peak.
+  The guide states the rule with the measured peak from GPU-0.5; admission
+  enforces what it can (requests equal to limits on a GPU template).
 - GPU checkpoints on arm64 are refused.
 
 **Phase 4: restore compatibility.**
 
-- gVisor compatibility attributes gain `gpu_model`, `gpu_count` and
-  `nvidia_driver_version`.
-- A resume with no matching worker falls back to a cold boot at a lower
-  fidelity, as for a CPU mismatch.
+- gVisor compatibility attributes gain `nvidia_gpu_model` and
+  `nvidia_driver_version`, next to `nvidia_gpu_count` of phase 1.
+- With the gate on, a gVisor worker with no GPU stamps `nvidia_gpu_count=0`
+  (see [Snapshot separation](#snapshot-separation)).
+- A resume with no worker that matches the attributes, but with another GPU
+  worker that is eligible (another model or driver), falls back to a cold boot
+  at a lower fidelity on that worker, as for a CPU mismatch. With no GPU worker
+  at all, the resume returns `ErrNoCapacity` (phase 2); it does not cold-boot
+  on a worker with no GPU.
 
 **Phase 5: verification.**
 
@@ -220,7 +307,8 @@ this directory.
 **Phase 6: documentation.**
 
 - A device row in `docs/reference/sandbox-classes.md`, a guide, and an entry in
-  the threat model.
+  the threat model. A change to `docs/security/threat-model.md` needs
+  `docs/threats.json` regenerated (`hack/verify/threats.sh` checks it).
 
 ## Results so far
 
@@ -230,7 +318,7 @@ Phase 1, 2026-12-11, PR [#33](https://github.com/gke-labs/substrate-rl/pull/33):
 | :--- | :--- |
 | Node | GKE, n1-standard-4, 1x Tesla T4 |
 | NVIDIA driver | 580.178.04 |
-| `runsc` | release-20261102.0 |
+| `runsc` | release-20261102.0, which is `v7` of `gvisor-default` and the default of the upstream control plane on the test cluster |
 | Mode | Driver root, distroless worker image |
 
 - The probe starts in a gVisor actor through the Substrate API. `/state`
@@ -238,13 +326,17 @@ Phase 1, 2026-12-11, PR [#33](https://github.com/gke-labs/substrate-rl/pull/33):
   checksum by 2^26 each.
 - `nvidia-smi` runs by name in the actor.
 - A second actor on the same GPU worker is refused.
+- An actor with no open CUDA context (it runs `nvidia-smi` only) suspends with
+  a memory snapshot and resumes: the process survives and `nvidia-smi` works
+  after the restore.
+- The default of this repository is `v8` (nightly 2026-12-02), not `v7`. No
+  actor ran on `v8`. `runsc nvproxy list-supported-drivers` of the `v8` bundle
+  lists 580.178.04 (run on the arm64 build of the bundle; `v7` is covered by
+  the run itself).
 - Not run on a cluster: the gate plumbing from the controller (the test
   cluster runs an upstream control plane; the worker image had the gate forced
-  on), the toolkit mode, suspend and resume, and L4 (out of stock in
-  us-central1 on that day).
-
-Phase 0 was not run as a separate spike. Its checkpoint criteria (GPU-0.3 to
-GPU-0.5) move to the start of phase 3.
+  on), the toolkit mode, suspend and resume of a live CUDA context, and L4
+  (out of stock in us-central1 on that day).
 
 ## Risks
 
@@ -260,17 +352,27 @@ GPU-0.5) move to the start of phase 3.
   template with a small limit fails at suspend, not at start.
 - **Workloads that cannot checkpoint.** Processes that share CUDA memory
   through IPC, and some multi-GPU setups, fail in `cuda-checkpoint`.
-- **Golden snapshots.** A golden snapshot is always a memory snapshot. A
-  template that holds a CUDA context at that moment needs phase 3.
+- **Golden snapshots.** A golden snapshot uses `preferredFidelity` of the
+  template. At memory fidelity, a template that holds a CUDA context at that
+  moment needs phase 3. A template with `ROOTFS` or `VOLUMES` fidelity, or
+  with `goldenSnapshotConfig.mode: DISABLED`, does not.
 - **Upstream direction.** The final API will differ from the interim one.
 
 ## Open decisions
 
 1. Interim API as described, or wait for upstream #752.
-2. Decided in phase 1: a fixed device list and the driver root of the device
-   plugin by default; `nvidia-ctk cdi generate` only where the operator turns
-   it on.
-3. First target GPU. The first run is on T4. L4 on G2, as in the example, is
+2. First target GPU. The first run is on T4. L4 on G2, as in the example, is
    still open.
-4. Golden snapshots with a live CUDA context: allow after phase 3, or forbid.
+3. Golden snapshots with a live CUDA context: allow after phase 3, or forbid.
+4. Phase 3 refuses a memory suspend on a GPU worker with no `cuda-checkpoint`.
+   Phase 1 permits it, and it works for an actor with no open CUDA context.
+   Keep the refusal for all actors, or permit it at the risk of the operator.
 5. Whether GPU actors run code that the operator does not trust.
+
+## Decided
+
+- Driver libraries (phase 1): a fixed device list and the driver root of the
+  device plugin by default; `nvidia-ctk cdi generate` only where the operator
+  turns it on.
+- Snapshot separation: explicit compatibility attributes stamped by the
+  worker, not a mandatory dedicated SandboxConfig.
