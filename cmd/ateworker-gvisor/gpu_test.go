@@ -69,7 +69,9 @@ const testCDISpec = `{
 // test pod. No such node exists where the tests run.
 var testNvidiaDevices = map[string][2]int64{
 	"/dev/nvidia0":          {195, 0},
+	"/dev/nvidia1":          {195, 1},
 	"/dev/nvidia2":          {195, 2},
+	"/dev/nvidia3":          {195, 3},
 	"/dev/nvidiactl":        {195, 255},
 	"/dev/nvidia-modeset":   {195, 254},
 	"/dev/nvidia-uvm":       {511, 0},
