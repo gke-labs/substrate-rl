@@ -1442,8 +1442,10 @@ func TestGPUPoolGateOffIsUnchanged(t *testing.T) {
 	}
 }
 
-// With the gate on, a gvisor pool with a nvidia.com/gpu limit mounts the
-// host's NVIDIA toolkit read-only. Other pools get nothing.
+// With the gate on, a gvisor pool with a nvidia.com/gpu limit gets no extra
+// volume by default: the device plugin gives the pod the devices and the
+// driver. It mounts the host's NVIDIA toolkit read-only only when the
+// controller names the toolkit's host path. Other pools get nothing.
 func TestGPUPoolPodShape(t *testing.T) {
 	gateOn := []string{string(preview.GateActorGPUs)}
 	noGPU := testWorkerPoolApplyConfig(nil)
@@ -1459,17 +1461,22 @@ func TestGPUPoolPodShape(t *testing.T) {
 		wantHostPath   string
 		wantDriverRoot string
 	}{
-		{name: "gvisor", wp: gpuWorkerPool(atev1.SandboxClassGvisor), wantShape: true, wantHostPath: defaultNvidiaToolkitHostPath},
-		{name: "default class", wp: gpuWorkerPool(""), wantShape: true, wantHostPath: defaultNvidiaToolkitHostPath},
+		{name: "gvisor, no toolkit configured", wp: gpuWorkerPool(atev1.SandboxClassGvisor)},
+		{name: "gvisor, driver root configured", wp: gpuWorkerPool(atev1.SandboxClassGvisor), driverRootEnv: "/opt/nvidia", wantDriverRoot: "/opt/nvidia"},
 		{
-			name: "paths from the controller environment", wp: gpuWorkerPool(atev1.SandboxClassGvisor),
-			toolkitEnv: "/home/kubernetes/bin/nvidia/toolkit", driverRootEnv: "/opt/nvidia",
-			wantShape: true, wantHostPath: "/home/kubernetes/bin/nvidia/toolkit", wantDriverRoot: "/opt/nvidia",
+			name: "gvisor, toolkit configured", wp: gpuWorkerPool(atev1.SandboxClassGvisor),
+			toolkitEnv: "/usr/local/nvidia/toolkit",
+			wantShape:  true, wantHostPath: "/usr/local/nvidia/toolkit",
+		},
+		{
+			name: "default class, toolkit and driver root configured", wp: gpuWorkerPool(""),
+			toolkitEnv: "/usr/local/nvidia/toolkit", driverRootEnv: "/opt/nvidia",
+			wantShape: true, wantHostPath: "/usr/local/nvidia/toolkit", wantDriverRoot: "/opt/nvidia",
 		},
 		// The CRD rejects this pool; one that exists anyway gets no GPU shape.
-		{name: "microvm", wp: gpuWorkerPool(atev1.SandboxClassMicroVM), driverRootEnv: "/opt/nvidia"},
-		{name: "no gpu limit", wp: noGPU, driverRootEnv: "/opt/nvidia"},
-		{name: "zero gpu limit", wp: zeroGPU, driverRootEnv: "/opt/nvidia"},
+		{name: "microvm", wp: gpuWorkerPool(atev1.SandboxClassMicroVM), toolkitEnv: "/usr/local/nvidia/toolkit", driverRootEnv: "/opt/nvidia"},
+		{name: "no gpu limit", wp: noGPU, toolkitEnv: "/usr/local/nvidia/toolkit", driverRootEnv: "/opt/nvidia"},
+		{name: "zero gpu limit", wp: zeroGPU, toolkitEnv: "/usr/local/nvidia/toolkit", driverRootEnv: "/opt/nvidia"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(nvidiaToolkitHostPathEnv, tc.toolkitEnv)
@@ -1489,16 +1496,48 @@ func TestGPUPoolPodShape(t *testing.T) {
 	}
 }
 
-// A GPU worker has the security posture of any other gVisor worker: the same
-// security context, capabilities included, and no pod-level relaxation.
+// With the gate on and no toolkit host path on the controller, a GPU pool's
+// Deployment differs from the gate-off one only in the forwarded --preview
+// arg: no volume, no mount, no env. A hostPath that is absent on the node
+// would keep the pod from starting.
+func TestGPUPoolWithoutToolkitAddsNothing(t *testing.T) {
+	t.Setenv(nvidiaToolkitHostPathEnv, "")
+	t.Setenv(nvidiaDriverRootEnv, "")
+	gate := string(preview.GateActorGPUs)
+	want := buildGPUTestDeployment(gpuWorkerPool(atev1.SandboxClassGvisor), nil)
+	got := buildGPUTestDeployment(gpuWorkerPool(atev1.SandboxClassGvisor), []string{gate})
+	args := got.Spec.Template.Spec.Containers[0].Args
+	i := slices.Index(args, "--preview="+gate)
+	if i < 0 {
+		t.Fatalf("no --preview=%s arg in %v", gate, args)
+	}
+	args[i] = "--preview="
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("gated GPU pool with no toolkit configured differs from the gate-off Deployment (-off +on):\n%s", diff)
+	}
+}
+
+// A GPU worker has the security posture of any other gVisor worker, with and
+// without the toolkit mount: the same security context, capabilities
+// included, and no pod-level relaxation.
 func TestGPUPoolKeepsGvisorSecurityContext(t *testing.T) {
+	for _, toolkit := range []string{"", "/usr/local/nvidia/toolkit"} {
+		t.Run("toolkit="+toolkit, func(t *testing.T) {
+			t.Setenv(nvidiaToolkitHostPathEnv, toolkit)
+			checkGPUPoolSecurityContext(t, toolkit != "")
+		})
+	}
+}
+
+func checkGPUPoolSecurityContext(t *testing.T, wantToolkit bool) {
+	t.Helper()
 	gateOn := []string{string(preview.GateActorGPUs)}
 	gvisor := testWorkerPoolApplyConfig(nil)
 	gvisor.Spec.SandboxClasses = []atev1.WorkerPoolSandboxClass{{Name: atev1.SandboxClassGvisor}}
 	plain := buildGPUTestDeployment(gvisor, gateOn).Spec.Template.Spec
 	gpu := buildGPUTestDeployment(gpuWorkerPool(atev1.SandboxClassGvisor), gateOn).Spec.Template.Spec
-	if _, volume, _, _ := gpuPodShape(gpu); !volume {
-		t.Fatal("the GPU pool has no GPU pod shape, so this test compares nothing")
+	if _, volume, _, _ := gpuPodShape(gpu); volume != wantToolkit {
+		t.Fatalf("toolkit volume on the GPU pool = %v, want %v", volume, wantToolkit)
 	}
 
 	sc := gpu.Containers[0].SecurityContext

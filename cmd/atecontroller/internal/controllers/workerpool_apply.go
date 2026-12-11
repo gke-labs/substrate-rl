@@ -582,12 +582,11 @@ const nvidiaToolkitVolume = "nvidia-toolkit"
 // container read-only, and a mount cannot create its own mountpoint there.
 const nvidiaToolkitContainerPath = "/opt/nvidia-toolkit"
 
-// defaultNvidiaToolkitHostPath is where gpu-operator installs the toolkit
-// (toolkit.installDir defaults to /usr/local/nvidia).
-const defaultNvidiaToolkitHostPath = "/usr/local/nvidia/toolkit"
-
-// nvidiaToolkitHostPathEnv, on the controller, overrides where the NVIDIA
-// container toolkit lives on GPU nodes. The location is platform-specific.
+// nvidiaToolkitHostPathEnv, on the controller, names where the NVIDIA
+// container toolkit lives on GPU nodes, for clusters whose device plugin
+// mounts no driver into the pod (gpu-operator installs the toolkit at
+// /usr/local/nvidia/toolkit). Unset, which is the default, GPU workers get no
+// toolkit and use the driver that the device plugin mounts.
 const nvidiaToolkitHostPathEnv = "ATE_NVIDIA_TOOLKIT_HOST_PATH"
 
 // nvidiaDriverRootEnv names the directory the GPU device plugin mounts the
@@ -598,11 +597,15 @@ const nvidiaToolkitHostPathEnv = "ATE_NVIDIA_TOOLKIT_HOST_PATH"
 const nvidiaDriverRootEnv = "ATE_NVIDIA_DRIVER_ROOT"
 
 // maybeApplyGPUPodShape shapes a gVisor worker pod that requests an NVIDIA GPU
-// so the worker can pass the GPU to actors: it mounts the host's NVIDIA
-// container toolkit read-only, for the worker to generate a CDI spec with. The
-// security context is untouched, so the pod keeps the posture of any other
-// gVisor worker. No-op for pools with no GPU limit and for other sandbox
-// classes; an empty class means the API default, gvisor.
+// so the worker can pass the GPU to actors. By default it adds nothing: the
+// device plugin gives the pod the devices and the driver. When the controller
+// is configured with the toolkit's host path, it mounts the host's NVIDIA
+// container toolkit read-only, for the worker to generate a CDI spec with.
+// The mount is opt-in because a hostPath that is absent on the node (GKE
+// installs no toolkit) keeps the pod from starting. The security context is
+// untouched, so the pod keeps the posture of any other gVisor worker. No-op
+// for pools with no GPU limit and for other sandbox classes; an empty class
+// means the API default, gvisor.
 //
 // The caller checks the ActorGPUs preview gate.
 func maybeApplyGPUPodShape(
@@ -617,19 +620,17 @@ func maybeApplyGPUPodShape(
 	if !templateLimitsGPU(tmpl) {
 		return
 	}
-	hostPath := os.Getenv(nvidiaToolkitHostPathEnv)
-	if hostPath == "" {
-		hostPath = defaultNvidiaToolkitHostPath
+	if hostPath := os.Getenv(nvidiaToolkitHostPathEnv); hostPath != "" {
+		containerAC.WithVolumeMounts(corev1ac.VolumeMount().
+			WithName(nvidiaToolkitVolume).
+			WithMountPath(nvidiaToolkitContainerPath).
+			WithReadOnly(true))
+		podSpecAC.WithVolumes(corev1ac.Volume().
+			WithName(nvidiaToolkitVolume).
+			WithHostPath(corev1ac.HostPathVolumeSource().
+				WithPath(hostPath).
+				WithType(corev1.HostPathDirectory)))
 	}
-	containerAC.WithVolumeMounts(corev1ac.VolumeMount().
-		WithName(nvidiaToolkitVolume).
-		WithMountPath(nvidiaToolkitContainerPath).
-		WithReadOnly(true))
-	podSpecAC.WithVolumes(corev1ac.Volume().
-		WithName(nvidiaToolkitVolume).
-		WithHostPath(corev1ac.HostPathVolumeSource().
-			WithPath(hostPath).
-			WithType(corev1.HostPathDirectory)))
 	// Only forwarded when set, so a default install adds no env to worker pods.
 	if root := os.Getenv(nvidiaDriverRootEnv); root != "" {
 		containerAC.WithEnv(corev1ac.EnvVar().WithName(nvidiaDriverRootEnv).WithValue(root))
