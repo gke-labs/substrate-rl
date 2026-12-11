@@ -143,8 +143,7 @@ metadata:
   namespace: ate-demo
 spec:
   replicas: 2
-  # A glibc build of ateworker-gvisor. See Requirements.
-  workerImage: <your-registry>/ateworker-gvisor-glibc@sha256:...
+  workerImage: ko://go.ate.dev/substrate/cmd/ateworker-gvisor
   sandboxClasses:
   - name: gvisor
   template:
@@ -163,35 +162,57 @@ spec:
 
 What happens:
 
-- `atecontroller` mounts the node's NVIDIA container toolkit read-only into the
-  worker pod. The worker stays unprivileged, with the same capabilities as any
-  other gVisor worker.
 - When the device plugin has assigned a GPU to the pod (a `/dev/nvidiaN` node
-  exists), `ateworker-gvisor` generates a CDI spec with the node's
-  `nvidia-ctk`. It adds the device nodes, the driver library mounts and the env
-  to the OCI spec of each application container, and runs `runsc create` and
-  `runsc restore` with `--nvproxy`.
+  exists), `ateworker-gvisor` adds the GPUs to the OCI spec of each application
+  container and runs `runsc create` and `runsc restore` with `--nvproxy`. The
+  worker stays unprivileged, with the same capabilities as any other gVisor
+  worker.
 - Every application container of every actor on the worker gets all GPUs of the
   pod. Run one GPU actor per worker at a time; Substrate does not enforce this
   yet.
-- The driver library directory is prepended to `LD_LIBRARY_PATH` of each
-  container, and `NVIDIA_VISIBLE_DEVICES` is removed from its env.
-- A CDI spec that mounts a host path from outside the driver root is rejected,
-  and the actor fails to start. Of the CDI hooks only `create-symlinks` and
-  `enable-cuda-compat` run.
+- `NVIDIA_VISIBLE_DEVICES` is removed from the env of each container.
 
-Requirements:
+The worker takes the GPUs from one of two sources.
+
+**Driver root (default).** The device plugin puts the device nodes in the
+worker pod and mounts the driver into it at `/usr/local/nvidia` (`lib64`,
+`bin`). GKE's device plugin does this. The worker passes that on and runs no
+other program, so the default worker image works and the node needs no NVIDIA
+container toolkit. Each application container gets:
+
+- the device nodes `/dev/nvidiactl`, `/dev/nvidia-uvm` and each `/dev/nvidiaN`
+  of the pod. Other NVIDIA nodes of the pod (`nvidia-uvm-tools`,
+  `nvidia-modeset`) are not passed on: gVisor does not support them;
+- the driver root, mounted read-only at the same path;
+- `/usr/local/nvidia/lib64` at the front of `LD_LIBRARY_PATH`. `PATH` is not
+  changed: run `nvidia-smi` as `/usr/local/nvidia/bin/nvidia-smi`, or put that
+  directory on `PATH` in the image.
+
+Set `ATE_NVIDIA_DRIVER_ROOT` on `atecontroller` when the device plugin mounts
+the driver elsewhere. An actor fails to start when the driver root has no
+`lib64` directory.
+
+**NVIDIA container toolkit (optional).** For clusters whose device plugin
+mounts no driver root into the pod, such as gpu-operator. Set
+`ATE_NVIDIA_TOOLKIT_HOST_PATH` on `atecontroller` to the toolkit directory on
+the node (gpu-operator: `/usr/local/nvidia/toolkit`). The controller then
+mounts it read-only into GPU worker pods, and the worker generates a CDI spec
+with the node's `nvidia-ctk` when that binary exists in the pod. This mode
+needs:
+
+- a glibc `ateworker-gvisor` image, set as `spec.workerImage`. The default
+  distroless image cannot execute `nvidia-ctk`;
+- the toolkit directory on each GPU node. The worker pod does not start when it
+  is absent.
+
+Of the CDI hooks only `create-symlinks` and `enable-cuda-compat` run. A CDI
+spec that mounts a host path from outside the driver root is rejected, and the
+actor fails to start.
+
+Requirements for both:
 
 - **The gate on `atecontroller`.** It forwards its gates to the workers. Turning
   the gate on or off rolls the worker pods.
-- **A glibc `ateworker-gvisor` image**, set as `spec.workerImage`. The default
-  distroless image cannot execute `nvidia-ctk`.
-- **`nvidia-ctk` and `nvidia-cdi-hook` on the node.** The controller mounts
-  `/usr/local/nvidia/toolkit`, where gpu-operator installs them. Set
-  `ATE_NVIDIA_TOOLKIT_HOST_PATH` on `atecontroller` for another location. The
-  worker pod does not start when the directory is absent.
-- **The driver in the pod at `/usr/local/nvidia`**, mounted there by the device
-  plugin. Set `ATE_NVIDIA_DRIVER_ROOT` on `atecontroller` for another location.
 - **A driver version that the pinned `runsc` supports**
   (`runsc nvproxy list-supported-drivers`).
 - **`atelet` on the GPU nodes.** Add a toleration to its DaemonSet when the
