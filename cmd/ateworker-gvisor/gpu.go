@@ -292,9 +292,31 @@ func (g *gpuSupport) injectIntoBundle(ctx context.Context, bundleDir string) err
 		DropEnv:    []string{"NVIDIA_VISIBLE_DEVICES"},
 		StatDevice: g.statDevice,
 	}
+	// The driver tools (nvidia-smi) are in bin of the driver root. They go
+	// last on PATH, so they shadow nothing of the image.
+	if fi, err := os.Stat(g.driverBinDir()); err == nil && fi.IsDir() {
+		opts.PathDirs = []string{g.driverBinDir()}
+	}
 	if toolkit {
 		opts.AllowedHooks = allowedCDIHooks
 		opts.HookBinary = g.toolkitBinary("nvidia-cdi-hook")
 	}
 	return cdiinject.IntoBundle(ctx, bundleDir, spec, opts)
+}
+
+// gpuWorkerActorLimit is how many actors a GPU worker hosts at once. Each
+// actor gets all GPUs of the pod, and nvproxy does not isolate actors that
+// share a GPU from each other, so it is one.
+const gpuWorkerActorLimit = 1
+
+// actorLimit returns how many actors the worker hosts at once: configured for
+// a worker with no GPU support (a nil g), and at most gpuWorkerActorLimit for
+// a GPU worker. Zero stays zero.
+func (g *gpuSupport) actorLimit(ctx context.Context, configured int) int {
+	if g == nil || configured <= gpuWorkerActorLimit {
+		return configured
+	}
+	slog.InfoContext(ctx, "GPU worker hosts one actor at a time",
+		slog.Int("configured", configured), slog.Int("limit", gpuWorkerActorLimit))
+	return gpuWorkerActorLimit
 }

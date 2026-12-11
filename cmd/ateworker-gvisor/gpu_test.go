@@ -360,9 +360,9 @@ func TestGPUInjectedIntoAppContainerOnly(t *testing.T) {
 	}
 
 	wantEnv := []string{
-		"PATH=/usr/bin",
 		"NVIDIA_CTK_LIBCUDA_DIR=/usr/local/nvidia/lib64",
 		"LD_LIBRARY_PATH=" + filepath.Join(f.driverRoot, "lib64"),
+		"PATH=/usr/bin:" + filepath.Join(f.driverRoot, "bin"),
 	}
 	if !reflect.DeepEqual(app.Process.Env, wantEnv) {
 		t.Errorf("app env = %v, want %v", app.Process.Env, wantEnv)
@@ -613,7 +613,11 @@ func TestGPUDriverRootMode(t *testing.T) {
 		t.Errorf("app driver mounts = %+v, want %+v", driverMounts, wantMounts)
 	}
 
-	wantEnv := []string{"PATH=/usr/bin", "LD_LIBRARY_PATH=" + filepath.Join(f.driverRoot, "lib64")}
+	// The driver tools are last on PATH, after the path of the image.
+	wantEnv := []string{
+		"LD_LIBRARY_PATH=" + filepath.Join(f.driverRoot, "lib64"),
+		"PATH=/usr/bin:" + filepath.Join(f.driverRoot, "bin"),
+	}
 	if !reflect.DeepEqual(app.Process.Env, wantEnv) {
 		t.Errorf("app env = %v, want %v", app.Process.Env, wantEnv)
 	}
@@ -752,5 +756,40 @@ func TestGPUDriverRootNeedsLib64(t *testing.T) {
 	}
 	if err := r.prepareBundle(t.Context(), "app"); err != nil {
 		t.Fatalf("prepareBundle(app) after the driver appeared = %v", err)
+	}
+}
+
+// A GPU worker hosts one actor at a time; a worker with no GPU support keeps
+// the configured limit.
+func TestGPUWorkerActorLimit(t *testing.T) {
+	var none *gpuSupport
+	if got := none.actorLimit(t.Context(), 1000); got != 1000 {
+		t.Errorf("actorLimit(1000) with no GPU support = %d, want 1000", got)
+	}
+	gpu := &gpuSupport{}
+	for configured, want := range map[int]int{1000: 1, 1: 1, 0: 0} {
+		if got := gpu.actorLimit(t.Context(), configured); got != want {
+			t.Errorf("actorLimit(%d) on a GPU worker = %d, want %d", configured, got, want)
+		}
+	}
+}
+
+// The runsc driver of a run and of a restore request carries the GPU support
+// of the worker, and none on a worker that has none.
+func TestNewRunscCarriesGPUSupport(t *testing.T) {
+	gpu := &gpuSupport{}
+	reqs := map[string]workloadRequest{
+		"run":     &ateworkerpb.RunWorkloadRequest{ActorUid: "uid-a", RunscPath: "/usr/bin/runsc"},
+		"restore": &ateworkerpb.RestoreWorkloadRequest{ActorUid: "uid-a", RunscPath: "/usr/bin/runsc"},
+	}
+	for name, req := range reqs {
+		if r := (&AteWorkerService{gpu: gpu}).newRunsc(req); r.gpu != gpu {
+			t.Errorf("%s: newRunsc().gpu = %p, want the GPU support of the worker", name, r.gpu)
+		} else if r.actorUID != "uid-a" || r.path != "/usr/bin/runsc" {
+			t.Errorf("%s: newRunsc() = uid %q path %q, want the values of the request", name, r.actorUID, r.path)
+		}
+		if r := (&AteWorkerService{}).newRunsc(req); r.gpu != nil {
+			t.Errorf("%s: newRunsc().gpu on a worker with no GPU support = %p, want nil", name, r.gpu)
+		}
 	}
 }
