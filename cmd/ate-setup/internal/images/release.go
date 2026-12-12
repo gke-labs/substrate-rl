@@ -36,7 +36,7 @@ const SourceLabel = "org.opencontainers.image.source"
 // SourceURL is the SourceLabel value for images built from this repository:
 // its GitHub URL, which ghcr.io matches. It cannot be derived from ModulePath,
 // which is a vanity import path.
-const SourceURL = "https://github.com/agent-substrate/substrate"
+const SourceURL = "https://github.com/diamondburned/substrate-fork"
 
 // RevisionLabel is the OCI image label naming the commit an image was built
 // from.
