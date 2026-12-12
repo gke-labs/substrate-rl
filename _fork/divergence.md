@@ -36,6 +36,7 @@ Only a checkpoint edits Divergences, Base, and Checkpoints. On a version branch,
 
 | PR | Description | Kind | Added Date | Upstream | Depends on | Maintainer | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| #34 | microVM `/dev/net/tun` for rootless engines | soft | 2026-12-12 | N/A | N/A | @sunnylovestiramisu | Creates `/dev/net/tun` and allows `c 10:200` for gVisor parity. Part of [issue 4033](https://github.com/agent-substrate/substrate/issues/4033) |
 
 ## Base
 
