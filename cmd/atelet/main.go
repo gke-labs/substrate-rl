@@ -27,9 +27,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	providerclient "github.com/ai-on-gke/image-provider-plugin/client"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/spf13/pflag"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -119,6 +121,7 @@ var (
 	imageCredentialProviderBinDir = pflag.String("image-credential-provider-bin-dir", "", "Directory holding the credential provider executables named by --image-credential-provider-config. Required when that flag is set.")
 
 	localhostRegistryReplacement = pflag.String("localhost-registry-replacement", "", "The replacement registry endpoint for localhost and/or loopback IP addresses, useful for local development. for example kind-registry:5000")
+	imageProviderSocket          = pflag.String("image-provider-socket", providerclient.DefaultSocketPath, "Unix socket of the node's image provider plugin. While the socket exists, atelet asks the plugin to prepare each image, and pulls into the image cache when the plugin declines or fails. Empty disables the plugin.")
 	imageCacheDir                = pflag.String("image-cache-dir", ateletpath.ImageCacheDir, "Directory for the node-local OCI image layer cache. Must be on the volume shared with the worker pods (the cached layers are their overlay lowerdirs), and on a disk sized for both capacity and IOPS: unpack throughput is gated by the volume's IOPS.")
 
 	showVersion  = pflag.Bool("version", false, "Print version and exit.")
@@ -292,6 +295,19 @@ func main() {
 	if *imageCacheGCPeriod > 0 {
 		go newImageCacheGC(imageCache, *imageCacheDir).Run(ctx)
 	}
+	var imageProvider providerclient.Client
+	if *imageProviderSocket != "" {
+		c, err := providerclient.NewGRPCClient(*imageProviderSocket)
+		if err != nil {
+			serverboot.Fatal(ctx, "Failed to create the image provider client", err)
+		}
+		defer c.Close()
+		imageProvider = c
+		if !preview.IsEnabled(preview.GateImageProviderPlugin) {
+			slog.InfoContext(ctx, "The ImageProviderPlugin preview gate is off; atelet takes no new image provider leases",
+				slog.String("socket", *imageProviderSocket))
+		}
+	}
 
 	sandboxAssetCache, err := openSandboxAssetCache(ctx, *sandboxAssetCacheDir, *sandboxAssetCacheMinAge, *sandboxAssetFetchTimeout, nodepath.ActorsDir, nodepath.WorkersDir())
 	if err != nil {
@@ -434,6 +450,8 @@ func main() {
 		objectstore.NewAssetProviderClient(objectStorePluginConn),
 		*objectStorePluginSocket,
 		imageCache,
+		imageProvider,
+		imageCredsKeychain,
 		sandboxAssetCache,
 		snapshotCache,
 		runtimes,
@@ -446,6 +464,9 @@ func main() {
 		bootID,
 	)
 	store.s = wmService
+	if imageProvider != nil {
+		go wmService.monitorImageProvider(ctx, *imageProviderSocket, nodepath.ActorsDir, nodepath.WorkersDir())
+	}
 	snapshots.Start()
 	go systemInfoVolumes.run(ctx)
 
@@ -722,6 +743,26 @@ type Atelet struct {
 
 	workerDialer *WorkerDialer
 	imageCache   *imagecache.Store
+	// imageProvider is the node's image provider plugin, or nil when
+	// --image-provider-socket is empty.
+	imageProvider providerclient.Client
+	// imageKeychain resolves the registry credentials imageProvider gets.
+	imageKeychain authn.Keychain
+	// providerLeaseMu is held for reading while bundles take or return
+	// provider leases, and for writing while atelet reconciles the plugin's
+	// leases with the overlay specs.
+	providerLeaseMu sync.RWMutex
+	// providerAuth is what the plugin reported in auth_refresh for each
+	// provider lease.
+	providerAuth providerAuthModes
+	// drainSuspended is the actors suspendStreamedActors has asked the
+	// control plane to suspend, guarded by drainMu.
+	drainMu        sync.Mutex
+	drainSuspended map[string]bool
+	// drainSuspending is set while a suspendStreamedActors call runs.
+	drainSuspending atomic.Bool
+	// workers is the control plane's WorkerService.
+	workers ateapi.WorkerServiceClient
 	// sandboxAssetCache holds every sandbox asset on the node once; actors get hard
 	// links into their own directories (see ensureSandboxAssets).
 	sandboxAssetCache *filecache.Store
@@ -798,6 +839,8 @@ func NewService(
 	assetPlugin objectstore.AssetProviderClient,
 	pluginSocket string,
 	imageCache *imagecache.Store,
+	imageProvider providerclient.Client,
+	imageKeychain authn.Keychain,
 	sandboxAssetCache *filecache.Store,
 	snapshotCache *filecache.Store,
 	runtimes *runtimeIndex,
@@ -812,6 +855,8 @@ func NewService(
 	wms := &Atelet{
 		workerDialer:          workerDialer,
 		imageCache:            imageCache,
+		imageProvider:         imageProvider,
+		imageKeychain:         imageKeychain,
 		sandboxAssetCache:     sandboxAssetCache,
 		snapshotCache:         snapshotCache,
 		runtimes:              runtimes,
@@ -825,6 +870,8 @@ func NewService(
 		csiDriverConfigGetter: csiDriverConfigGetter,
 		systemInfoVolumes:     systemInfoVolumes,
 		snapshots:             snapshots,
+		drainSuspended:        map[string]bool{},
+		workers:               workers,
 		workerActorJWTs:       newWorkerActorJWTs(workers),
 		bootID:                bootID,
 		checkpointTimeout:     defaultCheckpointTimeout,
@@ -884,6 +931,9 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	}()
 
 	s.systemInfoVolumes.Deregister(actorUID)
+	// The reset deletes the overlay specs of an earlier activation, so release
+	// the provider leases they record first.
+	s.releaseProviderLeases(ctx, actorUID)
 	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
 		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
@@ -905,8 +955,11 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 
 	var registration *registeredActor
 	defer func() {
-		if err != nil && registration != nil {
-			s.systemInfoVolumes.DeregisterOwned(registration)
+		if err != nil {
+			if registration != nil {
+				s.systemInfoVolumes.DeregisterOwned(registration)
+			}
+			s.releaseProviderLeases(ctx, actorUID)
 		}
 	}()
 	if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
@@ -1245,6 +1298,8 @@ func (s *Atelet) cleanUpAfterCheckpoint(ctx context.Context, req *ateletpb.Check
 		slog.WarnContext(ctx, "failed to prune superseded local checkpoints",
 			slog.Any("actor", resources.ActorRef{Atespace: req.GetAtespace(), Name: req.GetActorName()}), slog.Any("err", err))
 	}
+
+	s.releaseProviderLeases(ctx, actorUID)
 
 	if err := s.unmountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes()); err != nil {
 		return fmt.Errorf("while unmounting external volumes: %w", err)
@@ -1698,6 +1753,9 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	// Canceled so ate-api-server retries instead of crashing the actor. A
 	// failure here points at atelet or the node's disk, not the actor.
 	s.systemInfoVolumes.Deregister(actorUID)
+	// The reset deletes the overlay specs of an earlier activation, so release
+	// the provider leases they record first.
+	s.releaseProviderLeases(ctx, actorUID)
 	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
 		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
@@ -1731,18 +1789,62 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	localDir := ateletpath.LocalSnapshotDir(actorUID, req.GetSnapshot().GetSnapshotUuid())
 	directLocal := false
 
-	// Fetch the snapshot manifest stored beside the checkpoint images
-	// first: it lists the checkpoint files to download and records the actor
-	// identity used to label the restore's metrics. Try the node-local
-	// checkpoint directory first and fall back to object storage if the local
-	// copy is absent or unusable.
-	tManifest := time.Now()
-	manifestDone := false
+	// Return the image provider leases if the restore fails. Every return
+	// below joins the errgroup before this defer runs, so the bundle prep is
+	// done by then.
 	defer func() {
-		if !manifestDone {
-			dManifest = time.Since(tManifest)
+		if err != nil {
+			s.releaseProviderLeases(ctx, actorUID)
 		}
 	}()
+
+	// Three legs: the sandbox assets + OCI bundle prep, the snapshot manifest
+	// fetch, and the memory snapshot download. Only the download needs the
+	// manifest, and only the final worker.RestoreWorkload needs all of them,
+	// so the prep leg starts first and overlaps both. On a cold node the
+	// image unpack is the longest of the three.
+	var assetPaths map[string]string
+	var containerSpecs []*ateworkerpb.ContainerSpec
+	// One per leg: a single field written from both goroutines would race.
+	var downloadErr, prepErr error
+	var prepFailedPhase string
+	prepCtx, cancelPrep := context.WithCancel(ctx)
+	defer cancelPrep()
+	g, gctx := errgroup.WithContext(prepCtx)
+	g.Go(func() (err error) {
+		defer func() { prepErr = err }()
+		tAssets := time.Now()
+		assetPaths, err = s.ensureSandboxAssets(gctx, runtimeRec, ateletpath.SandboxAssetsDir(actorUID))
+		dAssets = time.Since(tAssets)
+		if err != nil {
+			prepFailedPhase = ateattr.SnapshotPhaseSandboxAssets
+			return err
+		}
+		t := time.Now()
+		containerSpecs, err = s.prepareOCIBundles(gctx, actorUID, actorRef, req.GetSpec())
+		dBundles = time.Since(t)
+		if err != nil {
+			prepFailedPhase = ateattr.SnapshotPhaseOCIUnpack
+			return err
+		}
+		return nil
+	})
+	// stopPrep cancels the prep leg after a manifest failure and waits for the
+	// leg to return, so its phases are reported as cut short. The asset
+	// fetches and image pulls it started run on detached.
+	stopPrep := func() {
+		cancelPrep()
+		if gErr := g.Wait(); gErr != nil {
+			dAssets, dBundles = assetsAfterCollateral(prepFailedPhase, dAssets), 0
+		}
+	}
+
+	// Fetch the snapshot manifest stored beside the checkpoint images: it
+	// lists the checkpoint files to download and records the actor identity
+	// used to label the restore's metrics. Try the node-local checkpoint
+	// directory first and fall back to object storage if the local copy is
+	// absent or unusable.
+	tManifest := time.Now()
 	var sandboxRec *sandboxAssetsRecord
 	localRec, localErr := readLocalSnapshot(localDir, s.bootID)
 	durable := req.GetSnapshot().GetObject()
@@ -1757,44 +1859,28 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 				slog.String("local_dir", localDir), slog.Any("err", localErr))
 		}
 		manifest, err := s.fetchManifestCached(ctx, actor, durable.GetSnapshotUri(), snapshotCacheMode(durable, cacheModeLink))
-		if status.Code(err) == codes.NotFound {
-			return nil, apierror.NotFound("snapshot %q has no usable local copy and no uploaded copy: %w",
+		if err == nil {
+			sandboxRec, err = unmarshalSandboxRecord(manifest)
+			if err != nil {
+				err = fmt.Errorf("while unmarshalling sandbox record: %w", err)
+			}
+		} else if status.Code(err) == codes.NotFound {
+			err = apierror.NotFound("snapshot %q has no usable local copy and no uploaded copy: %w",
 				req.GetSnapshot().GetSnapshotUuid(), localErr)
+		} else {
+			err = fmt.Errorf("while fetching snapshot manifest: %w", err)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("while fetching snapshot manifest: %w", err)
-		}
-		if sandboxRec, err = unmarshalSandboxRecord(manifest); err != nil {
-			return nil, fmt.Errorf("while unmarshalling sandbox record: %w", err)
+			dManifest = time.Since(tManifest)
+			stopPrep()
+			return nil, err
 		}
 	}
-
 	dManifest = time.Since(tManifest)
-	manifestDone = true
 
 	// The snapshot kind is recorded once the manifest has been read.
 	op.kind = restoreSnapshotKind(directLocal, sandboxRec)
 
-	var registration *registeredActor
-	// Undo the Register if the restore fails. The errgroup join below happens
-	// before this defer can read registration, so the handoff is synchronized.
-	defer func() {
-		if err != nil && registration != nil {
-			s.systemInfoVolumes.DeregisterOwned(registration)
-		}
-	}()
-
-	// Download the memory snapshot and prepare the sandbox assets + OCI bundle
-	// CONCURRENTLY. They are independent — only the final worker.RestoreWorkload
-	// needs both — so overlapping the GCS download (~0.5s warm) with the asset
-	// fetch + image unpack hides whichever leg is shorter, and on a cold node
-	// (uncached assets + image, ~2.5s unpack) that overlap is large.
-	var assetPaths map[string]string
-	var containerSpecs []*ateworkerpb.ContainerSpec
-	// One per leg: a single field written from both goroutines would race.
-	var downloadErr, prepErr error
-	var prepFailedPhase string
-	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
 		t := time.Now()
 		defer func() {
@@ -1815,28 +1901,6 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 		mode := snapshotCacheMode(durable, cacheModeFor(runtimeRec.SandboxClass))
 		return s.downloadExternalCheckpoint(gctx, actor, durable.GetSnapshotUri(), checkpointDir, sandboxRec.SnapshotFiles, mode)
 	})
-	g.Go(func() (err error) {
-		defer func() { prepErr = err }()
-		tAssets := time.Now()
-		assetPaths, err = s.ensureSandboxAssets(gctx, runtimeRec, ateletpath.SandboxAssetsDir(actorUID))
-		dAssets = time.Since(tAssets)
-		if err != nil {
-			prepFailedPhase = ateattr.SnapshotPhaseSandboxAssets
-			return err
-		}
-		if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
-			prepFailedPhase = ateattr.SnapshotPhaseOCIUnpack
-			return err
-		}
-		t := time.Now()
-		containerSpecs, err = s.prepareOCIBundles(gctx, actorUID, actorRef, req.GetSpec())
-		dBundles = time.Since(t)
-		if err != nil {
-			prepFailedPhase = ateattr.SnapshotPhaseOCIUnpack
-			return err
-		}
-		return nil
-	})
 	if err := g.Wait(); err != nil {
 		if isCollateral(err, downloadErr) {
 			dDownload = 0
@@ -1844,6 +1908,18 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 		if isCollateral(err, prepErr) {
 			dAssets, dBundles = assetsAfterCollateral(prepFailedPhase, dAssets), 0
 		}
+		return nil, err
+	}
+
+	// Register after the parallel legs join so a manifest or download failure
+	// does not rewrite the projection that ResetActorDirsKeepingVolumes removed.
+	var registration *registeredActor
+	defer func() {
+		if err != nil && registration != nil {
+			s.systemInfoVolumes.DeregisterOwned(registration)
+		}
+	}()
+	if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
 		return nil, err
 	}
 
@@ -2058,6 +2134,7 @@ func (s *Atelet) Terminate(ctx context.Context, req *ateletpb.TerminateRequest) 
 
 	// Deregister after teardown succeeds
 	s.systemInfoVolumes.Deregister(actorUID)
+	s.releaseProviderLeases(ctx, actorUID)
 
 	// Unmount external volumes
 	if err := s.unmountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes()); err != nil {
@@ -2250,6 +2327,9 @@ func (s *Atelet) prepareOCIBundles(
 		}
 	}
 
+	s.providerLeaseMu.RLock()
+	defer s.providerLeaseMu.RUnlock()
+	images := s.imageSource()
 	g, gCtx := errgroup.WithContext(ctx)
 
 	// Application containers.
@@ -2260,7 +2340,7 @@ func (s *Atelet) prepareOCIBundles(
 			envs = append(envs, fmt.Sprintf("%s=%s", env.GetName(), env.GetValue()))
 		}
 		g.Go(func() error {
-			img, cwd, err := prepareOCIDirectory(gCtx, s.imageCache, actorUID, ctr.GetName(), ctr.GetImage(), spec.GetVolumes(), ctr.GetVolumeMounts())
+			img, cwd, err := prepareOCIDirectory(gCtx, images, actorUID, ctr.GetName(), ctr.GetImage(), spec.GetVolumes(), ctr.GetVolumeMounts())
 			if err != nil {
 				return wrapFileSystemErr(fmt.Sprintf("while creating %q OCI bundle", ctr.GetName()), err)
 			}
@@ -2287,6 +2367,59 @@ func (s *Atelet) prepareOCIBundles(
 		return nil, err
 	}
 	return containerSpecs, nil
+}
+
+// releaseProviderLeases returns the image provider leases that the overlay
+// specs of actorUID's bundles record, and removes the specs so that a second
+// call releases nothing. The actor's workload must no longer use its rootfs.
+func (s *Atelet) releaseProviderLeases(ctx context.Context, actorUID string) {
+	if s.imageProvider == nil {
+		return
+	}
+	s.providerLeaseMu.RLock()
+	defer s.providerLeaseMu.RUnlock()
+	bundlesDir := ateletpath.OCIBundleDir(actorUID)
+	entries, err := os.ReadDir(bundlesDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "Failed to list bundles to release image provider leases",
+			slog.String("actor_uid", actorUID), slog.Any("err", err))
+		return
+	}
+	images := s.imageSource()
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		bundle := filepath.Join(bundlesDir, e.Name())
+		spec, err := imagecache.ReadSpec(bundle)
+		if err != nil {
+			slog.WarnContext(ctx, "Failed to read overlay spec to release image provider leases",
+				slog.String("bundle", bundle), slog.Any("err", err))
+			continue
+		}
+		if spec == nil {
+			continue
+		}
+		if spec.LeaseID != "" {
+			images.release(ctx, spec.LeaseID, spec.ImageDigest)
+		}
+		for _, v := range spec.ImageVolumes {
+			if v.LeaseID != "" {
+				images.release(ctx, v.LeaseID, v.ImageDigest)
+			}
+		}
+		if err := os.Remove(filepath.Join(bundle, imagecache.OverlaySpecFileName)); err != nil {
+			slog.WarnContext(ctx, "Failed to remove overlay spec after releasing its leases",
+				slog.String("bundle", bundle), slog.Any("err", err))
+		}
+	}
+}
+
+func (s *Atelet) imageSource() imageSource {
+	return imageSource{cache: s.imageCache, provider: s.imageProvider, keychain: s.imageKeychain, authModes: &s.providerAuth, instruments: s.instruments}
 }
 
 // dialWorker opens (or reuses) the gRPC connection to the target worker
