@@ -1,0 +1,42 @@
+# Checkpoint report: {{branch}}, {{date}}
+
+- Reason: {{reason}}
+- Status: {{status}}
+- Maintainer: {{maintainer}}
+- Base: {{base}}
+- Preview: {{preview}}
+
+## Validation
+
+- Tree diff vs `dev` after sorting: {{tree_check}}
+- `verify-rebase`: {{verify_rebase}}
+- Build check: {{build_check}}
+- Tests: {{tests}}
+
+## Absorbed by upstream
+
+| Change | Previous fork commit | Changes in upstream | Final verdict |
+| :--- | :--- | :--- | :--- |
+{{absorbed}}
+
+## Dropped by decision
+
+| Change | Previous fork commit | Reason |
+| :--- | :--- | :--- |
+{{dropped}}
+
+## Carried Over
+
+| Change | Previous fork commit | Commit | Maintainer | Action needed | Validation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+{{carried}}
+
+## Active stack
+
+| Commit(s) | Description | Kind | Added Date | Upstream | Depends on | Maintainer | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+{{active_stack}}
+
+## Additional Notes
+
+{{notes}}

@@ -1,3 +1,6 @@
+<!-- FORK-ONLY(substrate-rl): Fork policy pointer; full rules live in .agents/rules/fork-policy.md -->
+> **Note (gke-labs/substrate-rl soft fork):** In addition to the upstream Agent Substrate rules below, you **must** follow [`.agents/rules/fork-policy.md`](.agents/rules/fork-policy.md) and [`_fork/policy.md`](_fork/policy.md). PRs go to `dev`. Use the `fork-checkpoint` and `fork-upstream-pr` skills in `.agents/skills/` for checkpoints and upstream PRs. [`_fork/README.md`](_fork/README.md) explains how the fork works.
+
 # Agent Substrate
 
 ## Rules for contributors

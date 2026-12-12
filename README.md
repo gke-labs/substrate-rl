@@ -1,3 +1,16 @@
+<!-- FORK-ONLY(substrate-rl): Fork overview and workflow diagrams -->
+# substrate-rl
+
+gke-labs/substrate-rl is a soft fork of [agent-substrate/substrate](https://github.com/agent-substrate/substrate) for Reinforcement Learning (RL) workloads. It carries a short list of changes on top of a Substrate release and sends them upstream when it can.
+
+- **To use it**, take a version branch. `substrate-X.Y` is the fork on Substrate X.Y, for example `substrate-1.1`.
+- **To contribute**, open your PR into `dev`.
+- **To learn how the fork works**, read the [fork guide](_fork/README.md). The [ledger](_fork/divergence.md) lists everything that differs from upstream.
+
+This project is licensed under the [Apache 2.0 License](LICENSE). It is not an officially supported Google product, and it is not eligible for the Google Open Source Software Vulnerability Rewards Program.
+
+---
+
 <div align="center">
 
 <picture>
