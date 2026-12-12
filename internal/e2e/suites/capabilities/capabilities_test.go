@@ -137,6 +137,25 @@ func TestActorCapabilities(t *testing.T) {
 				t.Errorf("writing /proc/sys/kernel/domainname: error %q, want %q", got["error"], wantErr)
 			}
 
+			// Both runtimes give every container /dev/net/tun, for rootless
+			// container engines that build their own network namespace.
+			resp, err := rc.Get(ctx, resources.ActorRef{Atespace: namespace, Name: actor}, "/stat?path=/dev/net/tun")
+			if err != nil {
+				t.Fatalf("GET /stat /dev/net/tun: %v", err)
+			}
+			var tun struct {
+				Mode  string `json:"mode"`
+				Error string `json:"error"`
+			}
+			err = json.NewDecoder(resp.Body).Decode(&tun)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatalf("decoding /stat /dev/net/tun: %v", err)
+			}
+			if tun.Mode != "Dcrw-rw-rw-" {
+				t.Errorf("/dev/net/tun mode = %q, error %q, want Dcrw-rw-rw-", tun.Mode, tun.Error)
+			}
+
 			// gVisor's procfs has no /proc/interrupts. On microVM it reads as
 			// empty only if the /dev/null mask is in force.
 			if e2e.IsMicroVM() {

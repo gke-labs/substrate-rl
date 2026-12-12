@@ -305,3 +305,22 @@ func TestShapeMicroVM_SystemMounts(t *testing.T) {
 		}
 	}
 }
+
+// gVisor gives every container /dev/net/tun, so the micro-VM creates the node
+// and allows it in the device cgroup.
+func TestShapeMicroVM_DevNetTun(t *testing.T) {
+	spec := Build(parityOptions)
+	if err := ShapeMicroVM(spec, MicroVMOptions{ActorDirs: parityActorDirs, ContainerName: "app"}); err != nil {
+		t.Fatalf("ShapeMicroVM() = %v", err)
+	}
+	if !slices.ContainsFunc(spec.Linux.Devices, func(d specs.LinuxDevice) bool {
+		return d.Path == "/dev/net/tun" && d.Type == "c" && d.Major == 10 && d.Minor == 200 && d.FileMode != nil && *d.FileMode == 0o666
+	}) {
+		t.Errorf("Linux.Devices = %+v, want /dev/net/tun (c 10:200, 0666)", spec.Linux.Devices)
+	}
+	if !slices.ContainsFunc(spec.Linux.Resources.Devices, func(d specs.LinuxDeviceCgroup) bool {
+		return d.Allow && d.Type == "c" && d.Major != nil && *d.Major == 10 && d.Minor != nil && *d.Minor == 200
+	}) {
+		t.Errorf("Linux.Resources.Devices = %+v, want c 10:200 allowed", spec.Linux.Resources.Devices)
+	}
+}

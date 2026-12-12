@@ -16,6 +16,7 @@ package ocispec
 
 import (
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -106,6 +107,11 @@ func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 	// files and keep most of /proc/sys read-only.
 	spec.Linux.MaskedPaths = guestMaskedFilePaths()
 	spec.Linux.ReadonlyPaths = guestReadonlyPaths()
+	// Every gVisor container has /dev/net/tun. Creating an interface still
+	// needs CAP_NET_ADMIN over the network namespace, so a container can use it
+	// only in a network namespace it owns, such as a rootless container engine's.
+	tunMode := os.FileMode(0o666)
+	spec.Linux.Devices = append(spec.Linux.Devices, specs.LinuxDevice{Path: "/dev/net/tun", Type: "c", Major: 10, Minor: 200, FileMode: &tunMode})
 	// The container's own declared limits survive the merge; StartRootfsContainer
 	// sets CgroupsPath.
 	spec.Linux.Resources = mergeKataResources(spec.Linux.Resources)
@@ -225,6 +231,7 @@ func guestResources() *specs.LinuxResources {
 			dev("c", 5, 1, "rwm"),    // /dev/console
 			dev("c", 136, -1, "rwm"), // pts
 			dev("c", 5, 2, "rwm"),    // /dev/ptmx
+			dev("c", 10, 200, "rwm"), // /dev/net/tun
 		},
 		CPU: &specs.LinuxCPU{Shares: &shares},
 	}

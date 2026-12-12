@@ -99,6 +99,19 @@ func SpecToAgentPB(s *specs.Spec) *agentpb.Spec {
 		// for parity with the OCI spec — Linux.Seccomp here, and
 		// Process.ApparmorProfile / Process.SelinuxLabel above. The MVP runs the
 		// actor with kata's defaults for these.
+		for _, d := range s.Linux.Devices {
+			ld := &agentpb.LinuxDevice{Path: d.Path, Type: d.Type, Major: d.Major, Minor: d.Minor}
+			if d.FileMode != nil {
+				ld.FileMode = uint32(*d.FileMode)
+			}
+			if d.UID != nil {
+				ld.UID = *d.UID
+			}
+			if d.GID != nil {
+				ld.GID = *d.GID
+			}
+			l.Devices = append(l.Devices, ld)
+		}
 		for _, ns := range s.Linux.Namespaces {
 			// Mirror the kata shim (kata_agent.go constrainGRPCSpec): the
 			// network/cgroup/time namespaces are handled on the host / unsupported
