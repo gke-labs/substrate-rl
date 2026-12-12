@@ -60,27 +60,44 @@ else
   NEWEST="$(git -c versionsort.suffix=- for-each-ref --count=1 --sort=-v:refname \
     --format='%(refname:lstrip=2)' "${TAG_PATTERN}")"
   if [ -z "${NEWEST}" ]; then
-    echo "proto-breaking: no release tag found; fetch tags (git fetch upstream --tags)" >&2
-    exit 1
-  fi
-  MERGED="$(git -c versionsort.suffix=- for-each-ref --count=1 --sort=-v:refname \
-    --format='%(refname:lstrip=2)' --merged HEAD "${TAG_PATTERN}")"
-  # X.Y line of each tag: strip the release candidate, then the patch (v1.2.0-rc.1 -> v1.2).
-  MERGED_MINOR="${MERGED%%-*}"
-  MERGED_MINOR="${MERGED_MINOR%.*}"
-  NEWEST_MINOR="${NEWEST%%-*}"
-  NEWEST_MINOR="${NEWEST_MINOR%.*}"
-  if [ -n "${MERGED}" ] && [ "${MERGED_MINOR}" != "${NEWEST_MINOR}" ] && \
-     MB="$(git merge-base HEAD "refs/tags/${NEWEST}" 2>/dev/null)" && \
-     git merge-base --is-ancestor "${MB}" "refs/tags/${MERGED}"; then
-    # Older release branch: HEAD shares no history with NEWEST after MERGED.
-    TAG="${MERGED}"
+    # FORK-ONLY(substrate-rl): this soft fork does not mirror upstream release
+    # tags (pushing v* tags triggers release.yaml). Fall back to the newest
+    # merge base with the upstream-main mirror when no release tag is present.
+    FALLBACK=""
+    for CANDIDATE in origin/upstream-main upstream/main upstream-main; do
+      if ! MB="$(git merge-base HEAD "${CANDIDATE}" 2>/dev/null)"; then
+        continue
+      fi
+      if [ -z "${FALLBACK}" ] || git merge-base --is-ancestor "${FALLBACK}" "${MB}"; then
+        FALLBACK="${MB}"
+      fi
+    done
+    if [ -z "${FALLBACK}" ]; then
+      echo "proto-breaking: no release tag or baseline branch found; fetch tags or upstream-main" >&2
+      exit 1
+    fi
+    echo "proto-breaking: no release tag found; comparing against merge base ${FALLBACK}" >&2
+    BASELINE="ref=${FALLBACK}"
   else
-    # Main, the newest release branch, or a newly cut one.
-    TAG="${NEWEST}"
+    MERGED="$(git -c versionsort.suffix=- for-each-ref --count=1 --sort=-v:refname \
+      --format='%(refname:lstrip=2)' --merged HEAD "${TAG_PATTERN}")"
+    # X.Y line of each tag: strip the release candidate, then the patch (v1.2.0-rc.1 -> v1.2).
+    MERGED_MINOR="${MERGED%%-*}"
+    MERGED_MINOR="${MERGED_MINOR%.*}"
+    NEWEST_MINOR="${NEWEST%%-*}"
+    NEWEST_MINOR="${NEWEST_MINOR%.*}"
+    if [ -n "${MERGED}" ] && [ "${MERGED_MINOR}" != "${NEWEST_MINOR}" ] && \
+       MB="$(git merge-base HEAD "refs/tags/${NEWEST}" 2>/dev/null)" && \
+       git merge-base --is-ancestor "${MB}" "refs/tags/${MERGED}"; then
+      # Older release branch: HEAD shares no history with NEWEST after MERGED.
+      TAG="${MERGED}"
+    else
+      # Main, the newest release branch, or a newly cut one.
+      TAG="${NEWEST}"
+    fi
+    echo "proto-breaking: comparing against ${TAG}" >&2
+    BASELINE="tag=${TAG}"
   fi
-  echo "proto-breaking: comparing against ${TAG}" >&2
-  BASELINE="tag=${TAG}"
 fi
 
 # The input is the working tree, so an incompatible edit is reported before it
