@@ -124,6 +124,10 @@ def main():
         if filepath.startswith("_LICENSES/"):
             continue
 
+        # exclude the modules under _fork/extern/, which check their own headers
+        if filepath.startswith("_fork/extern/"):
+            continue
+
         # exclude github config
         if filepath in [".github/dependabot.yml"]:
             continue

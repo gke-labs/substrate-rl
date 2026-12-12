@@ -112,6 +112,37 @@ jobs:
     # every platform.
     - name: Publish images
       run: go run ./cmd/ate-setup publish release-images
+    # FORK-ONLY(substrate-rl): build and push the Riptide image provider plugin.
+    - name: Publish image-provider-riptide
+      run: |
+        set -euo pipefail
+        docker buildx prune -af || true
+        KO_BIN="$(go -C hack/tools/ko tool -n ko)"
+        REVISION="$(git rev-parse HEAD)"
+        KO_CONFIG_PATH="${PWD}/.ko.yaml"
+        export KO_CONFIG_PATH
+        ref=""
+        for attempt in 1 2 3; do
+          if ref="$(cd _fork/extern/image-provider-plugin-riptide && \
+            KO_DOCKER_REPO="${KO_DOCKER_REPO}/image-provider-riptide" \
+            "${KO_BIN}" build --bare ./cmd/image-provider-riptide \
+              --tags="${VERSION}" \
+              --platform="${KO_DEFAULTPLATFORMS}" \
+              --image-label="org.opencontainers.image.source=https://github.com/gke-labs/substrate-rl" \
+              --image-label="org.opencontainers.image.revision=${REVISION}" \
+              --image-label="org.opencontainers.image.version=${VERSION}")"; then
+            break
+          fi
+          if [[ "${attempt}" -eq 3 ]]; then
+            exit 1
+          fi
+          sleep $((attempt * 10))
+        done
+        echo "Published image-provider-riptide: ${ref}"
+        inspect_out="$(docker buildx imagetools inspect "${KO_DOCKER_REPO}/image-provider-riptide:${VERSION}")"
+        echo "${inspect_out}"
+        grep -q 'Platform:.*linux/amd64' <<<"${inspect_out}"
+        grep -q 'Platform:.*linux/arm64' <<<"${inspect_out}"
     # FORK-ONLY(substrate-rl): build and push the amd64 Firecracker worker.
     - name: Publish ateworker-firecracker
       run: .github/scripts/release/publish-firecracker.sh
@@ -157,6 +188,37 @@ jobs:
             http = true
     - name: Publish images
       run: go run ./cmd/ate-setup publish release-images
+    # FORK-ONLY(substrate-rl): build and push the Riptide image provider plugin.
+    - name: Publish image-provider-riptide
+      run: |
+        set -euo pipefail
+        docker buildx prune -af || true
+        KO_BIN="$(go -C hack/tools/ko tool -n ko)"
+        REVISION="$(git rev-parse HEAD)"
+        KO_CONFIG_PATH="${PWD}/.ko.yaml"
+        export KO_CONFIG_PATH
+        ref=""
+        for attempt in 1 2 3; do
+          if ref="$(cd _fork/extern/image-provider-plugin-riptide && \
+            KO_DOCKER_REPO="${KO_DOCKER_REPO}/image-provider-riptide" \
+            "${KO_BIN}" build --bare ./cmd/image-provider-riptide \
+              --tags="${VERSION}" \
+              --platform="${KO_DEFAULTPLATFORMS}" \
+              --image-label="org.opencontainers.image.source=https://github.com/gke-labs/substrate-rl" \
+              --image-label="org.opencontainers.image.revision=${REVISION}" \
+              --image-label="org.opencontainers.image.version=${VERSION}")"; then
+            break
+          fi
+          if [[ "${attempt}" -eq 3 ]]; then
+            exit 1
+          fi
+          sleep $((attempt * 10))
+        done
+        echo "Published image-provider-riptide: ${ref}"
+        inspect_out="$(docker buildx imagetools inspect "${KO_DOCKER_REPO}/image-provider-riptide:${VERSION}")"
+        echo "${inspect_out}"
+        grep -q 'Platform:.*linux/amd64' <<<"${inspect_out}"
+        grep -q 'Platform:.*linux/arm64' <<<"${inspect_out}"
     # FORK-ONLY(substrate-rl): build and push the amd64 Firecracker worker.
     - name: Publish ateworker-firecracker
       run: .github/scripts/release/publish-firecracker.sh
