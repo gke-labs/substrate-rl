@@ -36,6 +36,7 @@ Only a checkpoint edits Divergences, Base, and Checkpoints. On a version branch,
 
 | PR | Description | Kind | Added Date | Upstream | Depends on | Maintainer | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| #35 | Wait for rounds in egress actor TestNon200IsAnError | soft | 2026-12-11 | N/A | N/A | @diamondburned | Deflakes TestNon200IsAnError; upstream candidate |
 
 ## Base
 
