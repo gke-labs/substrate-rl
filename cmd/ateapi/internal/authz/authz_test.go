@@ -17,13 +17,16 @@ package authz
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
@@ -529,17 +532,18 @@ func TestAuthorizerAndPolicyManager_RuntimeChecks(t *testing.T) {
 		t.Errorf("expected bob's direct tuple removed after DeleteAtespacePolicies, got %v", err)
 	}
 
-	// 7. Every OpenFGA error, including a cancelled or expired context and a
-	// model/tuple validation failure, reaches the caller as Internal.
+	// 7. Context cancellation and deadline expiry propagate as Canceled and
+	// DeadlineExceeded, while OpenFGA model/tuple validation failures reach the
+	// caller as Internal.
 	canceledCtx, cancel := context.WithCancel(aliceCtx)
 	cancel()
-	if err := authorizer.Check(canceledCtx, RelationCanGet, AtespaceObject("team-x")); apierror.Code(err) != codes.Internal {
-		t.Errorf("expected Internal for canceled context, got %v (%v)", apierror.Code(err), err)
+	if err := authorizer.Check(canceledCtx, RelationCanGet, AtespaceObject("team-x")); apierror.Code(err) != codes.Canceled {
+		t.Errorf("expected Canceled for canceled context, got %v (%v)", apierror.Code(err), err)
 	}
 	expiredCtx, cancelDeadline := context.WithDeadline(aliceCtx, time.Now().Add(-time.Second))
 	defer cancelDeadline()
-	if err := authorizer.Check(expiredCtx, RelationCanGet, AtespaceObject("team-x")); apierror.Code(err) != codes.Internal {
-		t.Errorf("expected Internal for expired context, got %v (%v)", apierror.Code(err), err)
+	if err := authorizer.Check(expiredCtx, RelationCanGet, AtespaceObject("team-x")); apierror.Code(err) != codes.DeadlineExceeded {
+		t.Errorf("expected DeadlineExceeded for expired context, got %v (%v)", apierror.Code(err), err)
 	}
 	if err := authorizer.Check(aliceCtx, "unknown_relation", GlobalRootObject); apierror.Code(err) != codes.Internal {
 		t.Errorf("expected Internal for unknown relation, got %v (%v)", apierror.Code(err), err)
@@ -564,5 +568,149 @@ func TestAtespacedObjects_NoCollision(t *testing.T) {
 	}
 	if o1, o2 := ActorObject("a", "b"), ActorTemplateObject("a", "b"); o1 == o2 {
 		t.Errorf("ActorObject and ActorTemplateObject collided on %q", o1)
+	}
+}
+
+// sqlQueryCounter counts SQL queries per caller, not per pool. A query adds
+// to the counter that its context carries (see withSQLCount). OpenFGA keeps
+// goroutines of a Check alive after the Check returns, and their late queries
+// share the pool, so a pool-wide count charges them to whatever runs next.
+type sqlQueryCounter struct{}
+
+type sqlCountKey struct{}
+
+// withSQLCount returns a context whose SQL queries add to the returned counter.
+func withSQLCount(ctx context.Context) (context.Context, *atomic.Int64) {
+	n := &atomic.Int64{}
+	return context.WithValue(ctx, sqlCountKey{}, n), n
+}
+
+func (q *sqlQueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	if n, ok := ctx.Value(sqlCountKey{}).(*atomic.Int64); ok {
+		n.Add(1)
+	}
+	return ctx
+}
+
+func (q *sqlQueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestScopeCheckCache_HitInvalidationExpiryAndIsolation(t *testing.T) {
+	basePool := startPostgres(t)
+	ctx := context.Background()
+
+	if _, _, err := NewOpenFGAServerWithCache(basePool, -time.Second); err == nil {
+		t.Fatal("expected error for negative cache TTL")
+	}
+
+	counter := &sqlQueryCounter{}
+	tracedCfg := basePool.Config()
+	tracedCfg.ConnConfig.Tracer = counter
+	tracedPool, err := pgxpool.NewWithConfig(ctx, tracedCfg)
+	if err != nil {
+		t.Fatalf("creating traced pool: %v", err)
+	}
+	t.Cleanup(tracedPool.Close)
+
+	// Replica 1 with a long 1h TTL to verify deterministic local invalidation
+	// and zero-SQL scope cache hits across distinct actor names.
+	fgaSrv1, cache1, err := NewOpenFGAServerWithCache(tracedPool, time.Hour)
+	if err != nil {
+		t.Fatalf("NewOpenFGAServerWithCache(1h) failed: %v", err)
+	}
+	t.Cleanup(fgaSrv1.Close)
+	auth1, pm1, err := New(ctx, tracedPool, fgaSrv1, nil, testSystemPrincipals(), WithCheckCache(cache1))
+	if err != nil {
+		t.Fatalf("authz.New(1) failed: %v", err)
+	}
+
+	writeTestTuple(t, ctx, basePool, pm1, "alice", RoleEditor, AtespaceObject("team-cache"))
+	pm1.InvalidateCache()
+
+	aliceCtx := principal.InjectContext(ctx, principal.PrincipalInfo{ID: "alice", Kind: principal.KindJWT})
+	bobCtx := principal.InjectContext(ctx, principal.PrincipalInfo{ID: "bob", Kind: principal.KindJWT})
+
+	// Warm scope cache on actor-0. This Check misses the cache, so it must
+	// reach PostgreSQL: that is the control for the zero-query assertion
+	// below, which would pass on anything if the counter did not follow the
+	// Check's context down to the SQL queries.
+	warmCtx, warmQueries := withSQLCount(aliceCtx)
+	if err := auth1.Check(warmCtx, RelationCanUpdate, ActorObject("team-cache", "actor-0")); err != nil {
+		t.Fatalf("initial Check(actor-0) failed: %v", err)
+	}
+	if warmQueries.Load() == 0 {
+		t.Fatalf("control: cache-miss Check(actor-0) counted 0 SQL queries, so the per-context counter does not see the Check's queries")
+	}
+
+	// Checks across 50 distinct new actor names in team-cache must be served
+	// entirely from the scope cache with zero PostgreSQL queries. Goroutines
+	// of the actor-0 Check can still be querying; they count against warmCtx.
+	cachedCtx, cachedQueries := withSQLCount(aliceCtx)
+	for i := 1; i <= 50; i++ {
+		if err := auth1.Check(cachedCtx, RelationCanUpdate, ActorObject("team-cache", fmt.Sprintf("actor-%d", i))); err != nil {
+			t.Fatalf("cached Check(actor-%d) failed: %v", i, err)
+		}
+	}
+	if got := cachedQueries.Load(); got != 0 {
+		t.Errorf("50 cached distinct-actor Checks executed %d SQL queries, want 0", got)
+	}
+
+	// A canceled or expired context must still fail closed with Canceled/DeadlineExceeded even on a warm hit.
+	canceledCtx, cancel := context.WithCancel(aliceCtx)
+	cancel()
+	if err := auth1.Check(canceledCtx, RelationCanUpdate, ActorObject("team-cache", "actor-1")); apierror.Code(err) != codes.Canceled {
+		t.Errorf("canceled context on warm cache = %v, want Canceled", err)
+	}
+	expiredCtx, cancelDeadline := context.WithDeadline(aliceCtx, time.Now().Add(-time.Second))
+	defer cancelDeadline()
+	if err := auth1.Check(expiredCtx, RelationCanUpdate, ActorObject("team-cache", "actor-1")); apierror.Code(err) != codes.DeadlineExceeded {
+		t.Errorf("expired context on warm cache = %v, want DeadlineExceeded", err)
+	}
+
+	// Direct per-actor tuple must NEVER be promoted to an atespace-wide cached allow.
+	writeTestTuple(t, ctx, basePool, pm1, "bob", RelationCanResume, ActorObject("team-cache", "only-bob"))
+	pm1.InvalidateCache()
+	if err := auth1.Check(bobCtx, RelationCanResume, ActorObject("team-cache", "only-bob")); err != nil {
+		t.Fatalf("expected bob allowed on direct actor tuple only-bob, got %v", err)
+	}
+	if err := auth1.Check(bobCtx, RelationCanResume, ActorObject("team-cache", "actor-2")); apierror.Code(err) != codes.PermissionDenied {
+		t.Fatalf("direct actor tuple leaked to sibling actor-2: got %v, want PermissionDenied", err)
+	}
+
+	// Peer replica 2 with a 60ms TTL (split 30ms iterator + 30ms scope) warms
+	// its cache before revocation on replica 1.
+	fgaSrv2, cache2, err := NewOpenFGAServerWithCache(basePool, 60*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewOpenFGAServerWithCache(60ms) failed: %v", err)
+	}
+	t.Cleanup(fgaSrv2.Close)
+	auth2, _, err := New(ctx, basePool, fgaSrv2, nil, testSystemPrincipals(), WithCheckCache(cache2))
+	if err != nil {
+		t.Fatalf("authz.New(2) failed: %v", err)
+	}
+	if err := auth2.Check(aliceCtx, RelationCanUpdate, ActorObject("team-cache", "actor-99")); err != nil {
+		t.Fatalf("peer replica initial Check failed: %v", err)
+	}
+
+	// Revoke alice's atespace policy on replica 1: replica 1 must deny immediately
+	// despite its 1h TTL, and replica 2 must deny once its single 60ms TTL expires.
+	tx, err := basePool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin revoke tx failed: %v", err)
+	}
+	if err := pm1.DeleteAtespacePolicies(ctx, tx, "team-cache"); err != nil {
+		t.Fatalf("DeleteAtespacePolicies failed: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit revoke tx failed: %v", err)
+	}
+	pm1.InvalidateCache()
+
+	if err := auth1.Check(aliceCtx, RelationCanUpdate, ActorObject("team-cache", "actor-1")); apierror.Code(err) != codes.PermissionDenied {
+		t.Errorf("writing replica 1 served stale allow after revocation: got %v, want PermissionDenied", err)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	if err := auth2.Check(aliceCtx, RelationCanUpdate, ActorObject("team-cache", "actor-99")); apierror.Code(err) != codes.PermissionDenied {
+		t.Errorf("peer replica 2 served stale allow past 1x TTL: got %v, want PermissionDenied", err)
 	}
 }
