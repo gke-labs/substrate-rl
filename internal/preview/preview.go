@@ -78,6 +78,12 @@ const (
 	// GateGoldenEgressPolicy controls configuring a golden actor's egress policy on its template.
 	GateGoldenEgressPolicy Gate = "GoldenEgressPolicy"
 
+	// GateImageProviderPlugin controls whether atelet prepares images through
+	// the node's image provider plugin. When disabled, atelet pulls every
+	// image into its image cache and takes no new plugin leases, but still
+	// releases the leases its actors hold.
+	GateImageProviderPlugin Gate = "ImageProviderPlugin"
+
 	// GateIngressCache controls whether the ingress router caches actor to
 	// worker bindings and routes cache hits around ext_proc.
 	GateIngressCache Gate = "IngressCache"
@@ -128,6 +134,13 @@ var realGates = map[Gate]GateInfo{
 		Description:  "Lets an `ActorTemplate` define outbound network rules (`golden_egress_policy`) for the temporary golden actor while building its golden snapshot, without granting that network access to actors at runtime.",
 		Docs: []DocLink{
 			{Title: "Golden Egress Policy", Path: "api-guide.md#golden-egress-policy-goldenegresspolicy"},
+		},
+	},
+	GateImageProviderPlugin: {
+		IntroducedIn: "v1.1",
+		Description:  "Controls whether `atelet` prepares images through the node's image provider plugin.",
+		Docs: []DocLink{
+			{Title: "Image Provider Plugin", Path: "../guides/image-provider.md"},
 		},
 	},
 	GateIngressCache: {

@@ -8,6 +8,7 @@ require (
 	cloud.google.com/go/compute/metadata v0.9.0
 	cloud.google.com/go/storage v1.62.1
 	github.com/Masterminds/squirrel v1.5.4
+	github.com/ai-on-gke/image-provider-plugin v0.1.0
 	github.com/aws/aws-sdk-go-v2 v1.41.7
 	github.com/aws/aws-sdk-go-v2/config v1.32.17
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.16
@@ -248,6 +249,9 @@ require (
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v7 v7.0.1 // indirect
 )
+
+// The plugin API module is not published yet.
+replace github.com/ai-on-gke/image-provider-plugin => ./_fork/extern/image-provider-plugin
 
 // TODO(#3821): drop once controller-runtime tags a Kubernetes 1.38 release,
 // openfga requires v0.25.2 (k8s 1.37) which sorts above our main pseudo-version
