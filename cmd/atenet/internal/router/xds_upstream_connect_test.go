@@ -326,12 +326,13 @@ func TestXdsServer_ActorTunnelRoutes(t *testing.T) {
 	}
 
 	for _, r := range routes {
-		if got := r.GetRequestHeadersToRemove(); len(got) != 1 || got[0] != atenet.TargetActorHeader {
-			t.Errorf("route to %s removes %v, want [%s]: nothing else strips it before the actor", r.GetRoute().GetCluster(), got, atenet.TargetActorHeader)
+		if got, want := r.GetRequestHeadersToRemove(), []string{atenet.TargetActorHeader, ingressCacheReplayHeader}; !slices.Equal(got, want) {
+			t.Errorf("route to %s removes %v, want %v: nothing else strips %s before the actor", r.GetRoute().GetCluster(), got, want, atenet.TargetActorHeader)
 		}
 		if got, want := r.GetResponseHeadersToRemove(), []string{atunnelingress.StaleAssignmentHeader}; !slices.Equal(got, want) {
 			t.Errorf("route to %s removes response headers %v, want %v: atunnel can't strip it from a tunneled response", r.GetRoute().GetCluster(), got, want)
 		}
+		checkReplayBuffer(t, r, 0)
 		if got := r.GetRequestHeadersToAdd(); len(got) != 0 {
 			t.Errorf("route to %s adds headers %v, want none: the CONNECT authority carries the port", r.GetRoute().GetCluster(), got)
 		}
@@ -341,6 +342,15 @@ func TestXdsServer_ActorTunnelRoutes(t *testing.T) {
 		if got := r.GetRoute().GetIdleTimeout().AsDuration(); got != x.routeIdleTimeout() {
 			t.Errorf("route to %s idle timeout = %v, want %v", r.GetRoute().GetCluster(), got, x.routeIdleTimeout())
 		}
+	}
+
+	// With body caching, only the cached routes keep the request body.
+	bodyCfg := defaultIngressCacheConfig
+	bodyCfg.MaxBodyBytes = 4096
+	x.SetIngressCache(true, bodyCfg)
+	routes = x.buildRoutes().GetVirtualHosts()[0].GetRoutes()
+	for i, limit := range []uint64{4096, 0, 4096, 0} {
+		checkReplayBuffer(t, routes[i], limit)
 	}
 }
 
@@ -475,6 +485,12 @@ func TestXdsServer_ActorTunnelClusters(t *testing.T) {
 	}
 	if got := protocolOptions(t, c).GetExplicitHttpConfig().GetHttp2ProtocolOptions(); got == nil {
 		t.Error("actor_connect is not HTTP/2; tunnels to one worker would each need a connection")
+	}
+	if got := protocolOptions(t, c).GetCommonHttpProtocolOptions().GetIdleTimeout().AsDuration(); got != workerClusterIdleTimeout {
+		t.Errorf("actor_connect idle timeout = %v, want %v", got, workerClusterIdleTimeout)
+	}
+	if got := c.GetCleanupInterval().AsDuration(); got != workerClusterCleanupInterval {
+		t.Errorf("actor_connect cleanup interval = %v, want %v", got, workerClusterCleanupInterval)
 	}
 	checkCircuitBreakers(t, c, actorConnectCircuitBreakerLimit)
 }
