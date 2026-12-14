@@ -21,8 +21,9 @@ when all of its rows are met.
 
 ## Phase 0: spike
 
-Phase 0 was not run as a separate step. GPU-0.1 and GPU-0.2 are met by the
-phase 1 cluster run (GPU-1.7). GPU-0.3 to GPU-0.5 are in
+Phase 0 was not run as a separate step. GPU-0.2 is met by the phase 1 cluster
+run. GPU-0.1 is met in part: `v8` lists 580.178.04 (arm64 build), and `v7`
+has no command output. GPU-0.3 to GPU-0.5 are in
 [Future work](#future-work-cuda-state-in-snapshots) and keep their IDs.
 
 | ID | Criterion | Evidence |
@@ -34,13 +35,13 @@ phase 1 cluster run (GPU-1.7). GPU-0.3 to GPU-0.5 are in
 
 | ID | Criterion | Evidence |
 | :--- | :--- | :--- |
-| GPU-1.1 | With gate `ActorGPUs` off, a pool with `nvidia.com/gpu` behaves as on `main` today: no `--nvproxy`, no devices in the OCI spec. | Unit test |
+| GPU-1.1 | With gate `ActorGPUs` off, a `gvisor` pool with `nvidia.com/gpu` has the worker and the pod spec of `dev` today: no `--nvproxy`, no devices in the OCI spec. | Unit test |
 | GPU-1.2 | With the gate on, the OCI spec of an app container on a GPU pool has the NVIDIA device nodes with host major and minor numbers, the driver library mounts and the env. The `_sandbox` container (created with `-no-root-container`) has none. | Unit test on the generated spec |
 | GPU-1.3 | `--nvproxy` is passed on sandbox create and on restore, and on no other command. | Unit test on the argument list |
 | GPU-1.4 | A `microvm` pool that requests `nvidia.com/gpu` is rejected at admission. | Validation test |
 | GPU-1.5 | The worker pod of a GPU pool is not privileged and has the same capability set as other gVisor workers. | Unit test on the pod spec |
 | GPU-1.6 | Each host path that the CDI spec mounts is inside the allowed roots; a spec with a path outside them is rejected. | Existing `cdiinject` tests still pass, plus one test through the new caller |
-| GPU-1.7 | The probe meets GPU-0.2 through the Substrate API, with no manual step. | Cluster run |
+| GPU-1.7 | The probe meets GPU-0.2 through the Substrate API, with no manual step. Not met yet: the 2026-12-11 run had manual steps (see the plan, Results so far). | Cluster run |
 | GPU-1.8 | A GPU worker registers a capacity of one actor, and a second actor on it is refused. | Unit test, plus a cluster run |
 | GPU-1.9 | The atelet DaemonSet tolerates the `nvidia.com/gpu` node taint. | Test on the manifest |
 | GPU-1.10 | A GPU worker reports `nvidia_gpu_count`. A memory snapshot with that attribute does not match a worker with no GPU or with another count. A worker with no GPU support reports no new attribute. | Unit tests |
@@ -52,9 +53,11 @@ phase 1 cluster run (GPU-1.7). GPU-0.3 to GPU-0.5 are in
 | GPU-2.1 | A worker of a GPU pool reports its GPU count in its capacity. A worker of another pool reports none. | Unit test |
 | GPU-2.2 | An actor that asks for a GPU is never placed on a worker with no GPU, including when that worker has free CPU and memory. | Scheduler test |
 | GPU-2.3 | An actor that asks for no GPU is never placed on a GPU worker, including when its worker selector matches the labels of the GPU pool. | Scheduler test |
-| GPU-2.5 | With no GPU worker, placement of an actor that asks for a GPU returns `ErrNoCapacity`. | Scheduler test |
-| GPU-2.6 | A GPU worker injects GPUs only into an actor that asks for them. | Unit test |
 | GPU-2.4 | A GPU worker hosts at most one actor at a time. | Scheduler test |
+| GPU-2.5 | With no GPU worker, placement of an actor that asks for a GPU returns `ErrNoCapacity`, and the API returns `ResourceExhausted`. | Scheduler test |
+| GPU-2.6 | A GPU worker injects GPUs only into an actor that asks for them. | Unit test |
+| GPU-2.7 | An actor whose GPU count is not equal to the count of a GPU worker is not placed on it. | Scheduler test |
+| GPU-2.8 | With the gate off, a template with a GPU count is rejected. | Validation test |
 
 ## Phase 3: suspend and resume without `cuda-checkpoint`
 
@@ -62,9 +65,9 @@ phase 1 cluster run (GPU-1.7). GPU-0.3 to GPU-0.5 are in
 | :--- | :--- | :--- |
 | GPU-3.9 | A GPU actor with `ROOTFS` fidelity suspends and resumes through the Substrate API. After the resume the probe reports the GPU, a new `boot_nonce` and `counter` 0, a bump works, and a file that the actor wrote before the suspend is present. | Cluster run |
 | GPU-3.10 | A second suspend and resume of the same actor gives the same result. | Cluster run |
-| GPU-3.11 | Admission rejects a template that asks for a GPU and for memory fidelity, for suspends and for the golden snapshot. A GPU template with `ROOTFS` or `VOLUMES` fidelity, or with golden snapshots disabled, is accepted. | Validation test |
+| GPU-3.11 | Admission rejects a template that asks for a GPU and for memory fidelity, for suspends and for the golden snapshot. A GPU template with no `snapshotConfig` is rejected, because the default is `MEMORY`. A GPU template with `ROOTFS` or `VOLUMES` fidelity for its suspends, and the same for its golden snapshot or golden snapshots disabled, is accepted. | Validation test |
 | GPU-3.12 | A golden snapshot of a GPU template at `ROOTFS` fidelity is created, and an actor from it starts with a working GPU. | Cluster run |
-| GPU-3.13 | A suspend of an actor with no GPU has the same behavior as on `main` today. | Unit test |
+| GPU-3.13 | A suspend of an actor with no GPU has the same behavior as on `dev` today. | Unit test |
 
 ## Phase 4: restore compatibility
 
@@ -72,13 +75,13 @@ phase 1 cluster run (GPU-1.7). GPU-0.3 to GPU-0.5 are in
 | :--- | :--- | :--- |
 | GPU-4.5 | A memory snapshot from a GPU worker does not restore on a worker with no GPU (`nvidia_gpu_count`, phase 1). With the gate on, a memory snapshot from a gVisor worker with no GPU does not restore on a GPU worker (`nvidia_gpu_count=0`). Two pools that share one SandboxConfig are in the test. | Test on the compatibility attributes |
 | GPU-4.6 | A snapshot with `nvidia_gpu_count=0` cold-boots with its files on a worker that does not report the key. | Scheduler test |
-| GPU-4.7 | With no GPU worker at all, a resume of a GPU actor returns `ErrNoCapacity`. The actor does not start on a worker with no GPU. | Scheduler test |
+| GPU-4.7 | With no GPU worker at all, a resume of a GPU actor returns `ErrNoCapacity`, and the API returns `ResourceExhausted`. The actor does not start on a worker with no GPU. | Scheduler test |
 
 ## Phase 5: verification
 
 | ID | Criterion | Evidence |
 | :--- | :--- | :--- |
-| GPU-5.1 | The e2e suite `internal/e2e/suites/gpu` passes on a cluster with a GPU node, with `E2E_GPU_REQUIRED=true` and the CUDA step on. | One passing run |
+| GPU-5.1 | The e2e suite `internal/e2e/suites/gpu` passes on a cluster with a GPU node, with `E2E_GPU_REQUIRED=true` and the CUDA step on. The CUDA step includes the `ROOTFS` suspend and resume of GPU-3.9. | One passing run |
 | GPU-5.2 | Suspend time, resume time, and the time until the probe has its GPU buffer again, are recorded at `ROOTFS` fidelity for the default 256 MiB buffer. | Results file |
 
 ## Phase 6: documentation
@@ -87,7 +90,7 @@ phase 1 cluster run (GPU-1.7). GPU-0.3 to GPU-0.5 are in
 | :--- | :--- | :--- |
 | GPU-6.1 | `docs/reference/sandbox-classes.md` has a device row. | Diff |
 | GPU-6.2 | The guide states the supported GPU and driver matrix, the fidelity rule for GPU templates, and the limits (no CUDA state across a suspend, no MIG, no time-sharing). | Diff |
-| GPU-6.3 | The threat model has an entry for the host driver exposure through nvproxy. | Diff |
+| GPU-6.3 | The threat model has an entry for the wider host surface that `ActorGPUs` adds (nvproxy passes ioctls to the host NVIDIA driver), with the invariants that limit it. | Diff |
 
 ## Future work: CUDA state in snapshots
 
@@ -101,7 +104,7 @@ implementation; see the plan.
 | GPU-0.5 | Checkpoint time, restore time and image size are recorded. | A results file in this directory |
 | GPU-3.1 | A memory checkpoint of a GPU actor passes `--cuda-checkpoint-path` with a path that exists in the container. The same bind exists before `runsc restore`. | Unit test on the argument list and the mounts of run and restore |
 | GPU-3.2 | A memory suspend of an actor on a GPU worker with no `cuda-checkpoint` asset returns `FailedPrecondition` before the actor leaves `RUNNING`. | Control plane test, plus a cluster run |
-| GPU-3.3 | A memory checkpoint of an actor with no GPU has the same argument list as on `main` today. | Unit test |
+| GPU-3.3 | A memory checkpoint of an actor with no GPU has the same argument list as on `dev` today. | Unit test |
 | GPU-3.4 | Suspend and resume through the Substrate API keeps `boot_nonce`, `counter` and `checksum` of the probe. | Cluster run |
 | GPU-3.5 | A second suspend and resume of the same actor keeps them again. | Cluster run |
 | GPU-3.6 | A GPU checkpoint on arm64 is refused with an error. | Unit test |
