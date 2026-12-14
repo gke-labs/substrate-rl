@@ -891,8 +891,8 @@ type ContainerSpec struct {
 	User *ProcessUser `protobuf:"bytes,5,opt,name=user,proto3" json:"user,omitempty"`
 	// cwd is the process working directory, the image's WORKDIR. Empty is "/".
 	Cwd string `protobuf:"bytes,6,opt,name=cwd,proto3" json:"cwd,omitempty"`
-	// unmasked_proc_mount drops the masked and read-only paths from /proc and
-	// /sys. Only the microVM worker applies them.
+	// unmasked_proc_mount leaves out the masked and read-only paths on microVM
+	// while keeping /sys read-only. Only the microVM worker applies them.
 	UnmaskedProcMount bool `protobuf:"varint,7,opt,name=unmasked_proc_mount,json=unmaskedProcMount,proto3" json:"unmasked_proc_mount,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache

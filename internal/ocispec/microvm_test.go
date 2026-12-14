@@ -17,6 +17,7 @@ package ocispec
 import (
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -281,13 +282,20 @@ func TestShapeMicroVM_UnmaskedProcMount(t *testing.T) {
 	if len(spec.Linux.MaskedPaths) != 0 || len(spec.Linux.ReadonlyPaths) != 0 {
 		t.Errorf("MaskedPaths = %v, ReadonlyPaths = %v, want both empty", spec.Linux.MaskedPaths, spec.Linux.ReadonlyPaths)
 	}
+	sawSys := false
 	for _, m := range spec.Mounts {
-		if slices.Contains(guestMaskedDirPaths("amd64"), m.Destination) {
+		if slices.Contains(guestMaskedDirPaths(runtime.GOARCH), m.Destination) {
 			t.Errorf("mount over masked directory %s = %+v, want none", m.Destination, m)
 		}
-		if m.Destination == "/sys" && !slices.Contains(m.Options, "ro") {
-			t.Errorf("/sys options = %v, want ro", m.Options)
+		if m.Destination == "/sys" {
+			sawSys = true
+			if !slices.Contains(m.Options, "ro") {
+				t.Errorf("/sys options = %v, want ro", m.Options)
+			}
 		}
+	}
+	if !sawSys {
+		t.Error("missing /sys mount")
 	}
 }
 

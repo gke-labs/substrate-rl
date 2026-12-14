@@ -14,10 +14,10 @@
 
 # The capabilities fixture's ActorTemplates: protojson-shaped
 # ateapi.ActorTemplate documents (NOT the ate.dev/v1 CRD), created
-# through the ate API by e2e.DeploySubstrateFixture. Three templates run the
-# same probe image and differ only in securityContext.capabilities, so the
-# suite can compare what the kernel reports inside the sandbox against what
-# the template asked for.
+# through the ate API by e2e.DeploySubstrateFixture. Four templates run the
+# same probe image and differ only in securityContext, so the suite can
+# compare what the kernel reports inside the sandbox against what the template
+# asked for.
 
 # No securityContext: pins the default capability set, so a change to the
 # default is caught here and not only in atelet's unit tests.
@@ -85,6 +85,31 @@ containers:
   securityContext:
     capabilities:
       drop: ["ALL"]
+  wakeupProbe:
+    httpGet:
+      path: /healthz
+      port: 80
+    timeoutSeconds: 60
+resources:
+  limits:
+    cpuMillicores: 1000
+    memoryBytes: 536870912 # 512Mi
+---
+
+# Unmasked procMount: drops microVM masked and read-only paths while keeping
+# the default capability set and read-only /sys. Nothing changes on gVisor.
+metadata:
+  atespace: ate-e2e${FIXTURE_SUFFIX}
+  name: caps-proc-unmasked
+workerSelector:
+  matchLabels:
+    workload: caps
+containers:
+- name: probe
+  image: ko://go.ate.dev/substrate/internal/e2e/fixtures/probe
+  command: ["/ko-app/probe"]
+  securityContext:
+    procMount: PROC_MOUNT_TYPE_UNMASKED
   wakeupProbe:
     httpGet:
       path: /healthz

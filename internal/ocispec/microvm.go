@@ -62,9 +62,9 @@ type MicroVMOptions struct {
 // ShapeMicroVM repoints volume bind mounts to guest share paths, applies
 // containerd's default read-only paths and the subset of its default masked
 // paths that exists in the guest unless UnmaskedProcMount is set, fills in
-// kata's default resources, and lifts
-// the guest's privileged-port limit. It must run on an unshaped spec, and
-// errors on a bind it cannot place in the guest.
+// kata's default resources, and lifts the guest's privileged-port limit. It
+// must run on an unshaped spec, and errors on a bind it cannot place in the
+// guest.
 func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 	for i := range spec.Mounts {
 		m := &spec.Mounts[i]

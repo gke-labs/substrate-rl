@@ -482,9 +482,10 @@ const (
 	ProcMountType_PROC_MOUNT_TYPE_DEFAULT ProcMountType = 1
 	// No masked or read-only paths. /sys stays read-only. The actor's own
 	// kernel is the only kernel exposed: the guest kernel on microVM, the
-	// Sentry on gVisor, where this changes nothing. A root process can then
-	// write the microVM guest's sysctls, which affects the actor's other
-	// containers.
+	// Sentry on gVisor, where this changes nothing. On microVM, uid 0 can write
+	// the guest's sysctls, including kernel.core_pattern. A pipe handler in
+	// core_pattern runs as root in the guest outside the container's namespaces
+	// and affects every container in the actor.
 	ProcMountType_PROC_MOUNT_TYPE_UNMASKED ProcMountType = 2 // Keep this in sync with the maximums on fields of this type.
 )
 

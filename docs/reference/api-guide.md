@@ -413,7 +413,9 @@ The sandbox — gVisor or microVM — remains the isolation boundary; capabiliti
 
 `PROC_MOUNT_TYPE_UNMASKED` is for tools that create a user namespace and mount their own procfs, such as rootless Docker or Podman. The kernel refuses that mount while anything is mounted over the container's `/proc`. It adds no capabilities and no devices.
 
-Kubernetes allows `Unmasked` only in a user namespace, because there the container shares the node's kernel. In Substrate the exposed kernel is the actor's own: the guest kernel on microVM, the Sentry on gVisor. On microVM a root process with `PROC_MOUNT_TYPE_UNMASKED` can still write the guest's sysctls, which affects every container in the actor. Run such containers as a non-root user where possible.
+Kubernetes allows `Unmasked` only in a user namespace, because there the container shares the node's kernel. In Substrate the exposed kernel is the actor's own: the guest kernel on microVM, the Sentry on gVisor. On microVM, uid 0 with `PROC_MOUNT_TYPE_UNMASKED` can write the guest's sysctls, including `kernel.core_pattern`. A pipe handler in `core_pattern` runs as root in the guest outside the container's namespaces and affects every container in the actor (as noted in [Security Overview](../security/security.md#defensible-multi-tenancy), there is no security boundary inside an actor).
+
+Today, running a rootless container engine with `PROC_MOUNT_TYPE_UNMASKED` works only as uid 0 with `SETUID`, `SETGID` and `SETFCAP` entering a user namespace directly (for example via `unshare --user --map-users=...`). Image file capabilities (`security.capability`) do not survive into the sandbox, so `newuidmap` does not work for a non-root user.
 
 ```yaml
 securityContext:

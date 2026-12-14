@@ -45,13 +45,20 @@ type capabilitiesResponse struct {
 	Error       string   `json:"error"`
 }
 
-// TestActorCapabilities asserts that an ActorTemplate's
-// securityContext.capabilities is actually in force inside the sandbox, as the
-// kernel reports it — not merely present in the OCI spec atelet writes. atelet
-// does not spawn containers, so the spec being right and the sandbox applying
-// it are separate claims; only this test covers the second. It also checks
-// that uid 0 cannot write /proc/sys and, on microVM, that masked files read
-// empty and masked directories hide their contents and are read-only.
+// statResponse mirrors the probe's /stat payload.
+type statResponse struct {
+	Path  string `json:"path"`
+	Mode  string `json:"mode"`
+	Error string `json:"error"`
+}
+
+// TestActorCapabilities asserts that an ActorTemplate's securityContext is
+// actually in force inside the sandbox, as the kernel reports it, not merely
+// present in the OCI spec atelet writes. atelet does not spawn containers, so
+// the spec being right and the sandbox applying it are separate claims; only
+// this test covers the second. It checks capability sets, default /proc and
+// /sys masking on microVM, and securityContext.procMount: PROC_MOUNT_TYPE_UNMASKED
+// on both runtimes.
 //
 // It runs against whichever sandbox class E2E_SANDBOX_CLASS selects, so CI
 // covers both gvisor and micro-VM from one suite.
@@ -70,6 +77,9 @@ func TestActorCapabilities(t *testing.T) {
 		// want is the exact bounding set, in kernel bit order as the probe
 		// reports it.
 		want []string
+		// unmasked is true when the template sets securityContext.procMount to
+		// PROC_MOUNT_TYPE_UNMASKED.
+		unmasked bool
 	}{{
 		name:     "no securityContext keeps the default set",
 		template: "caps-default",
@@ -87,6 +97,11 @@ func TestActorCapabilities(t *testing.T) {
 		name:     "drop ALL still binds port 80",
 		template: "caps-none",
 		want:     nil,
+	}, {
+		name:     "procMount UNMASKED unmasks /proc and /sys on microVM without changing capabilities",
+		template: "caps-proc-unmasked",
+		want:     defaultCapabilities,
+		unmasked: true,
 	}}
 
 	for _, tt := range tests {
@@ -126,6 +141,40 @@ func TestActorCapabilities(t *testing.T) {
 				t.Error("no_new_privs = 1, want 0")
 			}
 
+			const enoent = "no such file or directory"
+			if tt.unmasked && e2e.IsMicroVM() {
+				// With procMount UNMASKED on microVM, uid 0 can write /proc/sys
+				// and none of the masked or read-only paths are mounted, while
+				// /sys stays read-only.
+				if got := probeFile(t, ctx, rc, namespace, actor, "/writefile", "/proc/sys/kernel/domainname"); got["error"] != "" || got["ok"] != "true" {
+					t.Errorf("writing /proc/sys/kernel/domainname: got %v, want ok with no error", got)
+				}
+				if got := probeFile(t, ctx, rc, namespace, actor, "/readfile", "/proc/interrupts"); got["error"] != "" || got["content"] == "" {
+					t.Errorf("reading /proc/interrupts = %q, error %q, want non-empty content", got["content"], got["error"])
+				}
+				kcore := probeStat(t, ctx, rc, namespace, actor, "/proc/kcore")
+				if kcore.Error == "" {
+					if !strings.HasPrefix(kcore.Mode, "-") {
+						t.Errorf("stat /proc/kcore: mode %q, want regular file", kcore.Mode)
+					}
+				} else if !strings.Contains(kcore.Error, enoent) {
+					t.Errorf("stat /proc/kcore: error %q, want empty or %q", kcore.Error, enoent)
+				}
+				mountinfo := probeFile(t, ctx, rc, namespace, actor, "/readfile", "/proc/self/mountinfo")
+				if mountinfo["error"] != "" {
+					t.Fatalf("reading /proc/self/mountinfo: %s", mountinfo["error"])
+				}
+				for _, masked := range []string{"/proc/kcore", "/proc/interrupts", "/proc/sys", "/proc/acpi", "/sys/firmware"} {
+					if hasMountPoint(mountinfo["content"], masked) {
+						t.Errorf("/proc/self/mountinfo contains mask mount on %s", masked)
+					}
+				}
+				if got := probeFile(t, ctx, rc, namespace, actor, "/writefile", "/sys/firmware/x"); !strings.Contains(got["error"], "read-only file system") {
+					t.Errorf("writing /sys/firmware/x: error %q, want read-only file system", got["error"])
+				}
+				return
+			}
+
 			// uid 0 must not write /proc/sys. gVisor's procfs makes this file
 			// 0444. On microVM the container is root in the guest kernel, so
 			// this relies on the read-only path.
@@ -137,39 +186,54 @@ func TestActorCapabilities(t *testing.T) {
 				t.Errorf("writing /proc/sys/kernel/domainname: error %q, want %q", got["error"], wantErr)
 			}
 
-			// gVisor's procfs has no /proc/interrupts. On microVM it reads as
-			// empty only if the /dev/null mask is in force.
-			if e2e.IsMicroVM() {
-				got := probeFile(t, ctx, rc, namespace, actor, "/readfile", "/proc/interrupts")
-				if got["error"] != "" || got["content"] != "" {
-					t.Errorf("reading /proc/interrupts = %q, error %q, want empty content", got["content"], got["error"])
+			if !e2e.IsMicroVM() {
+				// gVisor applies none of the microVM masked or read-only paths,
+				// so PROC_MOUNT_TYPE_UNMASKED produces the same results as default.
+				if got := probeFile(t, ctx, rc, namespace, actor, "/readfile", "/proc/interrupts"); !strings.Contains(got["error"], enoent) {
+					t.Errorf("reading /proc/interrupts: error %q, want %q", got["error"], enoent)
 				}
+				if kcore := probeStat(t, ctx, rc, namespace, actor, "/proc/kcore"); !strings.Contains(kcore.Error, enoent) {
+					t.Errorf("stat /proc/kcore: mode %q error %q, want %q", kcore.Mode, kcore.Error, enoent)
+				}
+				if got := probeFile(t, ctx, rc, namespace, actor, "/writefile", "/sys/x"); !strings.Contains(got["error"], "read-only file system") {
+					t.Errorf("writing /sys/x: error %q, want read-only file system", got["error"])
+				}
+				return
+			}
 
-				// The mask hides /sys/firmware's contents: acpi on amd64,
-				// devicetree on arm64.
-				const enoent = "no such file or directory"
-				for _, p := range []string{"/sys/firmware/acpi", "/sys/firmware/devicetree"} {
-					if got := probeFile(t, ctx, rc, namespace, actor, "/readfile", p); !strings.Contains(got["error"], enoent) {
-						t.Errorf("reading %s: error %q, want %q", p, got["error"], enoent)
-					}
+			// On microVM, /proc/interrupts reads as empty only if the /dev/null
+			// mask is in force, and /proc/kcore (when present in the guest
+			// kernel) is masked by the /dev/null character device.
+			if got := probeFile(t, ctx, rc, namespace, actor, "/readfile", "/proc/interrupts"); got["error"] != "" || got["content"] != "" {
+				t.Errorf("reading /proc/interrupts = %q, error %q, want empty content", got["content"], got["error"])
+			}
+			if kcore := probeStat(t, ctx, rc, namespace, actor, "/proc/kcore"); kcore.Error == "" && !strings.Contains(kcore.Mode, "c") {
+				t.Errorf("stat /proc/kcore: mode %q, want character device (/dev/null mask)", kcore.Mode)
+			}
+
+			// The mask hides /sys/firmware's contents: acpi on amd64,
+			// devicetree on arm64.
+			for _, p := range []string{"/sys/firmware/acpi", "/sys/firmware/devicetree"} {
+				if got := probeFile(t, ctx, rc, namespace, actor, "/readfile", p); !strings.Contains(got["error"], enoent) {
+					t.Errorf("reading %s: error %q, want %q", p, got["error"], enoent)
 				}
-				// The mask is read-only. Without ro, nr_inodes=1 gives ENOSPC.
-				// Unmasked /sys also gives EROFS, which the check above rules
-				// out.
-				if got := probeFile(t, ctx, rc, namespace, actor, "/writefile", "/sys/firmware/x"); !strings.Contains(got["error"], "read-only file system") {
-					t.Errorf("writing /sys/firmware/x: error %q, want read-only file system", got["error"])
-				}
-				// /proc/acpi is a read-only mask on amd64, and missing on arm64,
-				// which has no ACPI. Unmasked, procfs gives permission denied.
-				if got := probeFile(t, ctx, rc, namespace, actor, "/writefile", "/proc/acpi/x"); !strings.Contains(got["error"], "read-only file system") && !strings.Contains(got["error"], enoent) {
-					t.Errorf("writing /proc/acpi/x: error %q, want read-only file system or %q", got["error"], enoent)
-				}
-				// These have no mask because the guest kernel lacks them. A
-				// kernel that adds them must fail here.
-				for _, dir := range []string{"/proc/asound", "/proc/scsi", "/sys/devices/virtual/powercap"} {
-					if got := probeFile(t, ctx, rc, namespace, actor, "/readfile", dir); !strings.Contains(got["error"], enoent) {
-						t.Errorf("reading %s: error %q, want %q", dir, got["error"], enoent)
-					}
+			}
+			// The mask is read-only. Without ro, nr_inodes=1 gives ENOSPC.
+			// Unmasked /sys also gives EROFS, which the check above rules
+			// out.
+			if got := probeFile(t, ctx, rc, namespace, actor, "/writefile", "/sys/firmware/x"); !strings.Contains(got["error"], "read-only file system") {
+				t.Errorf("writing /sys/firmware/x: error %q, want read-only file system", got["error"])
+			}
+			// /proc/acpi is a read-only mask on amd64, and missing on arm64,
+			// which has no ACPI. Unmasked, procfs gives permission denied.
+			if got := probeFile(t, ctx, rc, namespace, actor, "/writefile", "/proc/acpi/x"); !strings.Contains(got["error"], "read-only file system") && !strings.Contains(got["error"], enoent) {
+				t.Errorf("writing /proc/acpi/x: error %q, want read-only file system or %q", got["error"], enoent)
+			}
+			// These have no mask because the guest kernel lacks them. A
+			// kernel that adds them must fail here.
+			for _, dir := range []string{"/proc/asound", "/proc/scsi", "/sys/devices/virtual/powercap"} {
+				if got := probeFile(t, ctx, rc, namespace, actor, "/readfile", dir); !strings.Contains(got["error"], enoent) {
+					t.Errorf("reading %s: error %q, want %q", dir, got["error"], enoent)
 				}
 			}
 		})
@@ -261,4 +325,35 @@ func probeFile(t *testing.T, ctx context.Context, rc *e2e.RouterClient, namespac
 		t.Fatalf("decoding %s for %q: %v", endpoint, id, err)
 	}
 	return out
+}
+
+// probeStat runs the probe's /stat on path and returns its response.
+func probeStat(t *testing.T, ctx context.Context, rc *e2e.RouterClient, namespace, id, path string) statResponse {
+	t.Helper()
+	resp, err := rc.Get(ctx, resources.ActorRef{Atespace: namespace, Name: id}, "/stat?path="+url.QueryEscape(path))
+	if err != nil {
+		t.Fatalf("GET /stat for %q: %v", id, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("GET /stat for %q: status %d, body %q", id, resp.StatusCode, body)
+	}
+	var out statResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decoding /stat for %q: %v", id, err)
+	}
+	return out
+}
+
+// hasMountPoint reports whether a Linux /proc/self/mountinfo document contains
+// a mount at target (field 5 of each line).
+func hasMountPoint(mountinfo, target string) bool {
+	for line := range strings.SplitSeq(mountinfo, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 5 && fields[4] == target {
+			return true
+		}
+	}
+	return false
 }
