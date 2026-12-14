@@ -29,6 +29,7 @@ import (
 	"go.ate.dev/substrate/internal/ateapiauth"
 	"go.ate.dev/substrate/internal/cachesync"
 	"go.ate.dev/substrate/internal/egresspolicy"
+	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/installdefaults"
 	"go.ate.dev/substrate/internal/k8sresolver"
 	"go.ate.dev/substrate/internal/preview"
@@ -103,6 +104,9 @@ var (
 
 	workerPprof = pflag.Bool("worker-pprof", false,
 		"Enable net/http/pprof on :6060 and gRPC method goroutine labels on worker pods. Defaults to ATE_WORKER_PPROF. Never enable pprof on a cluster that serves real actors.")
+
+	workerNvidiaDriverRoot = pflag.String("worker-nvidia-driver-root", "",
+		"Directory where the GPU device plugin mounts the NVIDIA driver into a worker pod. It is passed to GPU workers when the ActorGPUs preview gate is on. Empty keeps the worker default, /usr/local/nvidia. Defaults to ATE_NVIDIA_DRIVER_ROOT.")
 
 	workerPprofMutexFraction = pflag.Int("worker-pprof-mutex-fraction", 0,
 		"Mutex contention sampling rate (ATE_PPROF_MUTEX_FRACTION) set on worker pods when --worker-pprof is enabled. Defaults to ATE_WORKER_PPROF_MUTEX_FRACTION.")
@@ -188,10 +192,13 @@ func main() {
 		setupLog.Error(err, "invalid flag", "flag", "--dns-egress-policy", "value", *dnsEgressPolicy)
 		os.Exit(1)
 	}
-	workerGPU, err := controllers.WorkerGPUSettingsFromEnv(os.Getenv)
-	if err != nil {
-		setupLog.Error(err, "invalid NVIDIA environment variable")
-		os.Exit(1)
+	if *workerNvidiaDriverRoot != "" {
+		clean, err := hardware.CleanHostDir(*workerNvidiaDriverRoot)
+		if err != nil {
+			setupLog.Error(err, "invalid flag", "flag", "--worker-nvidia-driver-root", "value", *workerNvidiaDriverRoot)
+			os.Exit(1)
+		}
+		*workerNvidiaDriverRoot = clean
 	}
 
 	// Both providers must be registered before the ateapi client below:
@@ -286,7 +293,7 @@ func main() {
 			MutexFraction: *workerPprofMutexFraction,
 			BlockRate:     *workerPprofBlockRate,
 		},
-		WorkerGPU:            workerGPU,
+		NvidiaDriverRoot:     *workerNvidiaDriverRoot,
 		SystemNamespace:      systemNamespace,
 		AteletServiceAccount: *ateletServiceAccount,
 		RouterServiceAccount: *routerServiceAccount,
@@ -378,6 +385,7 @@ func loadFlagsFromEnv() error {
 		{Flag: "worker-pprof", Env: "ATE_WORKER_PPROF"},
 		{Flag: "worker-pprof-mutex-fraction", Env: "ATE_WORKER_PPROF_MUTEX_FRACTION"},
 		{Flag: "worker-pprof-block-rate", Env: "ATE_WORKER_PPROF_BLOCK_RATE"},
+		{Flag: "worker-nvidia-driver-root", Env: "ATE_NVIDIA_DRIVER_ROOT"},
 	}); err != nil {
 		return err
 	}

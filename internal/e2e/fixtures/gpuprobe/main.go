@@ -59,6 +59,10 @@ const listenAddr = ":80"
 const logIntervalEnv = "GPUPROBE_LOG_INTERVAL"
 
 // smiQuery is the nvidia-smi query of the probe: one CSV line per GPU.
+// smiTimeout bounds one nvidia-smi run. It is less than the timeout of a
+// request through the router, so GET /gpu answers with the error.
+const smiTimeout = 20 * time.Second
+
 var smiQuery = []string{"--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"}
 
 // Device is one NVIDIA device node in /dev.
@@ -108,22 +112,46 @@ type Report struct {
 	SMI        SMI               `json:"nvidia_smi"`
 }
 
-// listDevices returns the NVIDIA device nodes in dir, sorted by path.
+// listDevicesIn returns each entry of dir, a directory of NVIDIA device nodes.
+func listDevicesIn(dir string) []Device {
+	entries, _ := os.ReadDir(dir)
+	var out []Device
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		out = append(out, statDevice(filepath.Join(dir, e.Name())))
+	}
+	return out
+}
+
+// statDevice returns the device at path.
+func statDevice(path string) Device {
+	d := Device{Path: path}
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err == nil {
+		d.Char = st.Mode&syscall.S_IFMT == syscall.S_IFCHR
+		d.Major = unix.Major(uint64(st.Rdev))
+		d.Minor = unix.Minor(uint64(st.Rdev))
+	}
+	return d
+}
+
+// listDevices returns the NVIDIA device nodes in dir, and in the directories
+// of dir whose name starts with "nvidia", sorted by path.
 func listDevices(dir string) []Device {
 	entries, _ := os.ReadDir(dir)
 	var out []Device
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), "nvidia") || e.IsDir() {
+		if !strings.HasPrefix(e.Name(), "nvidia") {
 			continue
 		}
-		d := Device{Path: filepath.Join(dir, e.Name())}
-		var st syscall.Stat_t
-		if err := syscall.Stat(d.Path, &st); err == nil {
-			d.Char = st.Mode&syscall.S_IFMT == syscall.S_IFCHR
-			d.Major = unix.Major(uint64(st.Rdev))
-			d.Minor = unix.Minor(uint64(st.Rdev))
+		// A directory such as /dev/nvidia-caps holds device nodes too.
+		if e.IsDir() {
+			out = append(out, listDevicesIn(filepath.Join(dir, e.Name()))...)
+			continue
 		}
-		out = append(out, d)
+		out = append(out, statDevice(filepath.Join(dir, e.Name())))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out
@@ -159,9 +187,11 @@ func runSMI(ctx context.Context) SMI {
 		return s
 	}
 	s.Path = path
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	// Less than the timeout of a request through the router.
+	ctx, cancel := context.WithTimeout(ctx, smiTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "nvidia-smi", smiQuery...).CombinedOutput()
+	// Standard output only: a warning on standard error is not a CSV line.
+	out, err := exec.CommandContext(ctx, "nvidia-smi", smiQuery...).Output()
 	s.Output = strings.TrimSpace(string(out))
 	if err != nil {
 		s.ExitCode = -1
@@ -221,7 +251,9 @@ func main() {
 			log.Printf("gpuprobe %s %s", event, b)
 		}
 	}
-	logReport("start")
+	// In the background: the first nvidia-smi on a GPU can be slow, and the
+	// wakeup probe needs the server.
+	go logReport("start")
 	if v := os.Getenv(logIntervalEnv); v != "" {
 		interval, err := time.ParseDuration(v)
 		if err != nil || interval <= 0 {

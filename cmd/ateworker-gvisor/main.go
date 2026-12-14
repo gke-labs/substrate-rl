@@ -742,7 +742,17 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	if err != nil {
 		return nil, err
 	}
-	rcmd := s.newRunsc(req)
+	rcmd := &runsc{
+		path:           req.GetRunscPath(),
+		actorUID:       req.GetActorUid(),
+		actorDirs:      req.GetActorDirs(),
+		size:           sizing.FromResources(req.GetResources()),
+		durableVolumes: durableVolumeNames(req.GetSpec()),
+		containers:     req.GetSpec().GetContainers(),
+		flags:          s.flags,
+		enableCoreTags: s.enableCoreTags,
+		gpu:            s.gpu,
+	}
 	var containersToDelete []string
 	defer func() {
 		if retErr != nil {
@@ -1206,7 +1216,17 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	if err != nil {
 		return nil, err
 	}
-	rcmd := s.newRunsc(req)
+	rcmd := &runsc{
+		path:           req.GetRunscPath(),
+		actorUID:       req.GetActorUid(),
+		actorDirs:      req.GetActorDirs(),
+		size:           sizing.FromResources(req.GetResources()),
+		durableVolumes: durableVolumeNames(req.GetSpec()),
+		containers:     req.GetSpec().GetContainers(),
+		flags:          s.flags,
+		enableCoreTags: s.enableCoreTags,
+		gpu:            s.gpu,
+	}
 	var containersToDelete []string
 	defer func() {
 		if retErr != nil {
@@ -1483,29 +1503,4 @@ func releaseContainers(actorDirs *ateworkerpb.ActorDirs) error {
 		errs = append(errs, fmt.Errorf("while unmounting bundle rootfs overlays: %w", err))
 	}
 	return errors.Join(errs...)
-}
-
-// workloadRequest is what RunWorkload and RestoreWorkload requests share.
-type workloadRequest interface {
-	GetRunscPath() string
-	GetActorUid() string
-	GetActorDirs() *ateworkerpb.ActorDirs
-	GetResources() *ateworkerpb.ResourceRequirements
-	GetSpec() *ateworkerpb.WorkloadSpec
-}
-
-// newRunsc returns the runsc driver for the actor of a run or restore request,
-// with the GPU support of this worker, if any.
-func (s *AteWorkerService) newRunsc(req workloadRequest) *runsc {
-	return &runsc{
-		path:           req.GetRunscPath(),
-		actorUID:       req.GetActorUid(),
-		actorDirs:      req.GetActorDirs(),
-		size:           sizing.FromResources(req.GetResources()),
-		durableVolumes: durableVolumeNames(req.GetSpec()),
-		containers:     req.GetSpec().GetContainers(),
-		flags:          s.flags,
-		enableCoreTags: s.enableCoreTags,
-		gpu:            s.gpu,
-	}
 }

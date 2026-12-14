@@ -100,15 +100,15 @@ type report struct {
 // allocatable NVIDIA GPU. With E2E_GPU_REQUIRED=true it fails instead.
 func requireGPUCluster(t *testing.T, ctx context.Context, clients *e2e.Clients) {
 	t.Helper()
-	if e2e.IsMicroVM() {
-		t.Skip("GPUs are passed to gVisor actors only")
-	}
 	missing := func(format string, args ...any) {
 		t.Helper()
 		if os.Getenv(gpuRequiredEnv) == "true" {
 			t.Fatalf(format+" ("+gpuRequiredEnv+"=true)", args...)
 		}
 		t.Skipf(format, args...)
+	}
+	if e2e.IsMicroVM() {
+		missing("GPUs are passed to gVisor actors only, and this is the microVM lane")
 	}
 	if !e2e.PreviewEnabled(preview.GateActorGPUs) {
 		missing("preview gate %q is not enabled (pass --preview)", preview.GateActorGPUs)
@@ -169,6 +169,7 @@ func TestGPUActor(t *testing.T) {
 	// the worker image and stages the sandbox assets first.
 	resumeWhenWorkerReady(t, ctx, clients, first)
 
+	parent := t
 	var before report
 	if !t.Run("actor sees the GPU", func(t *testing.T) {
 		before = getReport(t, ctx, rc, first)
@@ -203,6 +204,7 @@ func TestGPUActor(t *testing.T) {
 	})
 
 	t.Run("GPU works after suspend and resume", func(t *testing.T) {
+		needsEarlierSteps(t, parent)
 		suspended, err := clients.SubstrateAPI.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: actorRef(first)})
 		if err != nil {
 			t.Fatalf("SuspendActor %q: %v", first, err)
@@ -210,23 +212,23 @@ func TestGPUActor(t *testing.T) {
 		if got := suspended.GetActor().GetStatus().GetState(); got != ateapi.ActorState_ACTOR_STATE_SUSPENDED {
 			t.Fatalf("SuspendActor %q: state %v, want %v", first, got, ateapi.ActorState_ACTOR_STATE_SUSPENDED)
 		}
-		snapshots := suspended.GetActor().GetStatus().GetSnapshots()
-		if len(snapshots) == 0 {
-			t.Fatalf("suspended actor %q has no snapshot", first)
+		snapshot := latestSnapshot(suspended.GetActor().GetStatus())
+		if snapshot == nil {
+			t.Fatalf("suspended actor %q has no snapshot at its latest generation: %v", first, suspended.GetActor().GetStatus().GetSnapshots())
 		}
-		fidelity := snapshots[0].GetFidelity()
+		fidelity := snapshot.GetFidelity()
 		t.Logf("snapshot fidelity: %v", fidelity)
 		// The snapshot records the GPU count of the worker, so that it
 		// restores only on a worker with the same count.
 		var gpuCount string
-		for _, a := range snapshots[0].GetSandboxRuntime().GetVersion().GetAttributes() {
+		for _, a := range snapshot.GetSandboxRuntime().GetVersion().GetAttributes() {
 			if a.GetKey() == hardware.AttrNvidiaGPUCount {
 				gpuCount = a.GetValue()
 			}
 		}
 		if want := strconv.Itoa(len(before.SMI.GPUs)); gpuCount != want {
 			t.Errorf("snapshot %s = %q, want %q; attributes: %v", hardware.AttrNvidiaGPUCount, gpuCount, want,
-				snapshots[0].GetSandboxRuntime().GetVersion().GetAttributes())
+				snapshot.GetSandboxRuntime().GetVersion().GetAttributes())
 		}
 
 		if _, err := e2e.ResumeActorAwaitCapacity(t, ctx, clients, &ateapi.ResumeActorRequest{Actor: actorRef(first)}); err != nil {
@@ -246,6 +248,7 @@ func TestGPUActor(t *testing.T) {
 	})
 
 	t.Run("suspended actor frees the GPU", func(t *testing.T) {
+		needsEarlierSteps(t, parent)
 		if _, err := clients.SubstrateAPI.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: actorRef(first)}); err != nil {
 			t.Fatalf("SuspendActor %q: %v", first, err)
 		}
@@ -260,11 +263,32 @@ func TestGPUActor(t *testing.T) {
 	})
 
 	t.Run("CUDA workload computes on the GPU", func(t *testing.T) {
+		needsEarlierSteps(t, parent)
 		if _, err := clients.SubstrateAPI.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: actorRef(second)}); err != nil {
 			t.Fatalf("SuspendActor %q: %v", second, err)
 		}
 		testCUDAWorkload(t, ctx, clients, rc)
 	})
+}
+
+// latestSnapshot returns the snapshot of the newest generation of the actor,
+// or nil.
+func latestSnapshot(st *ateapi.ActorStatus) *ateapi.Snapshot {
+	for _, snap := range st.GetSnapshots() {
+		if snap.GetGeneration() == st.GetLastAssignedGeneration() {
+			return snap
+		}
+	}
+	return nil
+}
+
+// needsEarlierSteps skips a step when a step before it failed: the steps
+// share state, and a failure that follows from an earlier one hides it.
+func needsEarlierSteps(t *testing.T, parent *testing.T) {
+	t.Helper()
+	if parent.Failed() {
+		t.Skip("an earlier step failed")
+	}
 }
 
 // assertGPUReport checks what an actor on a GPU worker must see.
@@ -375,7 +399,10 @@ func resumeWhenWorkerReady(t *testing.T, ctx context.Context, clients *e2e.Clien
 		if err == nil {
 			return
 		}
-		if c := status.Code(err); (c != codes.ResourceExhausted && c != codes.FailedPrecondition && c != codes.Unavailable) || time.Now().After(deadline) {
+		// ResourceExhausted is "no worker yet". FailedPrecondition is not
+		// retried: it means the actor does not fit or has crashed, and
+		// neither changes with time.
+		if c := status.Code(err); (c != codes.ResourceExhausted && c != codes.Unavailable) || time.Now().After(deadline) {
 			t.Fatalf("ResumeActor %q: %v", name, err)
 		}
 		t.Logf("ResumeActor %q: %v; waiting for the GPU worker", name, err)

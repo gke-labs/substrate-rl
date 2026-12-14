@@ -39,6 +39,8 @@ containers:
     httpGet:
       path: /healthz
       port: 80
+    # A GPU node can be slow to start the first actor.
+    timeoutSeconds: 120
 resources:
   limits:
     cpuMillicores: 1000

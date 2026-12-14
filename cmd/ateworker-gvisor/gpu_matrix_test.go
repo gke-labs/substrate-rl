@@ -21,9 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/opencontainers/runtime-spec/specs-go"
@@ -112,7 +110,7 @@ func TestPodGPUDevices(t *testing.T) {
 // relative path or with the filesystem root, with which each host path would
 // be inside the driver root.
 func TestGPUDriverRootFromEnv(t *testing.T) {
-	f := newGPUFixture(t, testCDISpec)
+	f := newGPUFixture(t)
 	gates := preview.NewForTest(t, string(preview.GateActorGPUs))
 	for _, tc := range []struct{ env, want string }{
 		{env: "", want: defaultNvidiaDriverRoot},
@@ -128,9 +126,6 @@ func TestGPUDriverRootFromEnv(t *testing.T) {
 		if g.driverRoot != tc.want {
 			t.Errorf("%s=%q: driver root = %q, want %q", nvidiaDriverRootEnv, tc.env, g.driverRoot, tc.want)
 		}
-		if g.toolkitDir != nvidiaToolkitDir || g.specDir != cdiSpecDir {
-			t.Errorf("toolkit dir %q, spec dir %q; want %q, %q", g.toolkitDir, g.specDir, nvidiaToolkitDir, cdiSpecDir)
-		}
 	}
 	for _, bad := range []string{"/", "//", "/opt/..", "nvidia", "./nvidia", "../usr/local/nvidia"} {
 		t.Setenv(nvidiaDriverRootEnv, bad)
@@ -145,71 +140,10 @@ func TestGPUDriverRootFromEnv(t *testing.T) {
 	}
 }
 
-// In toolkit mode the search paths of a container come from the container
-// paths of the CDI mounts: the directory of each library, and the directory
-// of each program from bin of the driver root. Other mounts add nothing.
-func TestGPUToolkitSearchPathsFollowContainerPaths(t *testing.T) {
-	f := newGPUFixture(t, strings.ReplaceAll(testCDISpec, `"mounts": [`, `"mounts": [
-      {"hostPath": "DRIVER_ROOT/lib64/libnvidia-ml.so.1", "containerPath": "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"},
-      {"hostPath": "DRIVER_ROOT/lib64/libcuda.so", "containerPath": "/usr/lib/x86_64-linux-gnu/libcuda.so"},
-      {"hostPath": "DRIVER_ROOT/bin/nvidia-debugdump", "containerPath": "/usr/bin/nvidia-debugdump"},
-      {"hostPath": "DRIVER_ROOT/share/nvidia/application-profiles", "containerPath": "/usr/share/nvidia/application-profiles"},`))
-	for _, rel := range []string{"lib64/libnvidia-ml.so.1", "lib64/libcuda.so", "bin/nvidia-debugdump", "share/nvidia/application-profiles"} {
-		path := filepath.Join(f.driverRoot, rel)
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte("not an ELF file"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	r := gpuTestRunsc(t, f.mustGPUSupport(t))
-	if err := r.prepareBundle(t.Context(), "app"); err != nil {
-		t.Fatalf("prepareBundle(app) = %v", err)
-	}
-	_, app := readBundleSpec(t, r, "app")
-	want := []string{
-		"LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/local/nvidia/lib64",
-		// /usr/bin is on PATH of the image already.
-		"PATH=/usr/bin:/usr/local/nvidia/bin",
-	}
-	for _, w := range want {
-		if !slices.Contains(app.Process.Env, w) {
-			t.Errorf("app env = %v, want %q in it", app.Process.Env, w)
-		}
-	}
-	for _, e := range app.Process.Env {
-		if strings.Contains(e, f.driverRoot) {
-			t.Errorf("app env has %q: a path of the worker pod, not of the container", e)
-		}
-	}
-}
-
-// The toolkit lists each NVIDIA device node of the node. An actor gets only
-// the ones that nvproxy supports, the same as in driver-root mode.
-func TestGPUToolkitDevicesAreTheNvproxySet(t *testing.T) {
-	f := newGPUFixture(t, strings.ReplaceAll(testCDISpec,
-		`{"name": "all", "containerEdits": {"deviceNodes": [{"path": "/dev/nvidia0"}]}}`,
-		`{"name": "all", "containerEdits": {"deviceNodes": [{"path": "/dev/nvidia0"}, {"path": "/dev/nvidia-caps/nvidia-cap1"}, {"path": "/dev/nvidia-caps-imex-channels/channel0"}]}}`))
-	gpu := f.mustGPUSupport(t)
-	r := gpuTestRunsc(t, gpu)
-	if err := r.prepareBundle(t.Context(), "app"); err != nil {
-		t.Fatalf("prepareBundle(app) = %v", err)
-	}
-	_, app := readBundleSpec(t, r, "app")
-	if got, want := devicePaths(app), []string{"/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia0"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("app devices = %v, want %v", got, want)
-	}
-	if n := len(app.Linux.Resources.Devices); n != 3 {
-		t.Errorf("app has %d device cgroup rules, want 3", n)
-	}
-}
-
 // A worker with several GPUs passes each of them on, after the two control
 // nodes, with the host numbers of each.
 func TestGPUDriverRootSeveralGPUs(t *testing.T) {
-	f := newGPUFixture(t, "")
-	f.removeToolkit(t)
+	f := newGPUFixture(t)
 	f.addDevices(t, "nvidia0", "nvidia1", "nvidia3")
 	r := gpuTestRunsc(t, f.mustGPUSupport(t))
 	if err := r.prepareBundle(t.Context(), "app"); err != nil {
@@ -232,60 +166,44 @@ func TestGPUDriverRootSeveralGPUs(t *testing.T) {
 }
 
 // Each application container of an actor gets the GPUs. The sandbox container
-// gets none, in either mode.
+// gets none.
 func TestGPUEachAppContainerGetsTheGPUs(t *testing.T) {
-	for _, mode := range []string{"driver root", "toolkit"} {
-		t.Run(mode, func(t *testing.T) {
-			f := newGPUFixture(t, testCDISpec)
-			if mode == "driver root" {
-				f.removeToolkit(t)
-			}
-			r := gpuTestRunsc(t, f.mustGPUSupport(t))
-			r.containers = append(r.containers, &ateworkerpb.Container{Name: "sidecar", ContainerSpec: &ateworkerpb.ContainerSpec{
-				Args: []string{"/sidecar"},
-			}})
-			if err := os.MkdirAll(filepath.Join(ociBundlePath(r.actorDirs, "sidecar"), "rootfs"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(filepath.Join(ociBundlePath(r.actorDirs, ocispec.SandboxID), "rootfs"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			for _, name := range []string{ocispec.SandboxID, "app", "sidecar"} {
-				if err := r.prepareBundle(t.Context(), name); err != nil {
-					t.Fatalf("prepareBundle(%s) = %v", name, err)
-				}
-			}
-			_, app := readBundleSpec(t, r, "app")
-			_, sidecar := readBundleSpec(t, r, "sidecar")
-			_, sandbox := readBundleSpec(t, r, ocispec.SandboxID)
-			if !hasGPUEdits(app) || !hasGPUEdits(sidecar) {
-				t.Errorf("GPU edits: app %v, sidecar %v; want both", hasGPUEdits(app), hasGPUEdits(sidecar))
-			}
-			if !reflect.DeepEqual(devicePaths(app), devicePaths(sidecar)) {
-				t.Errorf("devices differ: app %v, sidecar %v", devicePaths(app), devicePaths(sidecar))
-			}
-			if hasGPUEdits(sandbox) {
-				t.Errorf("the sandbox container has GPU edits: %+v", sandbox.Linux)
-			}
-			// A container whose image sets no LD_LIBRARY_PATH still finds the
-			// driver libraries, where they are in the container: at the
-			// driver root, or where the toolkit spec mounts them.
-			wantLib := filepath.Join(f.driverRoot, "lib64")
-			if mode == "toolkit" {
-				wantLib = "/usr/local/nvidia/lib64"
-			}
-			if v, _ := envValue(sidecar.Process.Env, "LD_LIBRARY_PATH"); v != wantLib {
-				t.Errorf("sidecar LD_LIBRARY_PATH = %q, want %q", v, wantLib)
-			}
-		})
+	f := newGPUFixture(t)
+	r := gpuTestRunsc(t, f.mustGPUSupport(t))
+	r.containers = append(r.containers, &ateworkerpb.Container{Name: "sidecar", ContainerSpec: &ateworkerpb.ContainerSpec{
+		Args: []string{"/sidecar"},
+	}})
+	if err := os.MkdirAll(filepath.Join(ociBundlePath(r.actorDirs, "sidecar"), "rootfs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{ocispec.SandboxID, "app", "sidecar"} {
+		if err := r.prepareBundle(t.Context(), name); err != nil {
+			t.Fatalf("prepareBundle(%s) = %v", name, err)
+		}
+	}
+	_, app := readBundleSpec(t, r, "app")
+	_, sidecar := readBundleSpec(t, r, "sidecar")
+	_, sandbox := readBundleSpec(t, r, ocispec.SandboxID)
+	if !hasGPUEdits(app) || !hasGPUEdits(sidecar) {
+		t.Errorf("GPU edits: app %v, sidecar %v; want both", hasGPUEdits(app), hasGPUEdits(sidecar))
+	}
+	if !reflect.DeepEqual(devicePaths(app), devicePaths(sidecar)) {
+		t.Errorf("devices differ: app %v, sidecar %v", devicePaths(app), devicePaths(sidecar))
+	}
+	if hasGPUEdits(sandbox) {
+		t.Errorf("the sandbox container has GPU edits: %+v", sandbox.Linux)
+	}
+	// A container whose image sets no LD_LIBRARY_PATH still finds the driver
+	// libraries.
+	if v, _ := envValue(sidecar.Process.Env, "LD_LIBRARY_PATH"); v != filepath.Join(f.driverRoot, "lib64") {
+		t.Errorf("sidecar LD_LIBRARY_PATH = %q, want the driver lib64", v)
 	}
 }
 
 // A device node that cannot be read fails the container: an actor must not
 // start with a part of the GPU devices.
 func TestGPUStatFailureFailsTheContainer(t *testing.T) {
-	f := newGPUFixture(t, "")
-	f.removeToolkit(t)
+	f := newGPUFixture(t)
 	gpu := f.mustGPUSupport(t)
 	gpu.statDevice = func(path string) (int64, int64, error) {
 		if path == "/dev/nvidia-uvm" {
@@ -306,8 +224,7 @@ func TestGPUStatFailureFailsTheContainer(t *testing.T) {
 
 // A driver root with no bin directory changes no PATH.
 func TestGPUDriverRootWithoutBin(t *testing.T) {
-	f := newGPUFixture(t, "")
-	f.removeToolkit(t)
+	f := newGPUFixture(t)
 	if err := os.RemoveAll(filepath.Join(f.driverRoot, "bin")); err != nil {
 		t.Fatal(err)
 	}
@@ -324,8 +241,7 @@ func TestGPUDriverRootWithoutBin(t *testing.T) {
 // The image's own LD_LIBRARY_PATH and PATH entries are kept: the driver
 // libraries go in front, the driver programs go last.
 func TestGPUKeepsImagePaths(t *testing.T) {
-	f := newGPUFixture(t, "")
-	f.removeToolkit(t)
+	f := newGPUFixture(t)
 	r := gpuTestRunsc(t, f.mustGPUSupport(t))
 	r.containers[0].ContainerSpec.Env = []string{
 		"PATH=/opt/app/bin:/usr/bin",
@@ -348,76 +264,6 @@ func TestGPUKeepsImagePaths(t *testing.T) {
 	}
 	if v, _ := envValue(app.Process.Env, "NVIDIA_DRIVER_CAPABILITIES"); v != "compute,utility" {
 		t.Errorf("app NVIDIA_DRIVER_CAPABILITIES = %q, want it kept", v)
-	}
-}
-
-// The CDI spec is made once per worker and shared by all actors, also when
-// their containers start at the same time.
-func TestGPUSpecIsMadeOnce(t *testing.T) {
-	for _, mode := range []string{"driver root", "toolkit"} {
-		t.Run(mode, func(t *testing.T) {
-			f := newGPUFixture(t, testCDISpec)
-			if mode == "driver root" {
-				f.removeToolkit(t)
-			}
-			gpu := f.mustGPUSupport(t)
-
-			const actors = 8
-			runscs := make([]*runsc, actors)
-			for i := range runscs {
-				runscs[i] = gpuTestRunsc(t, gpu)
-			}
-			var wg sync.WaitGroup
-			errs := make([]error, actors)
-			for i, r := range runscs {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					errs[i] = r.prepareBundle(t.Context(), "app")
-				}()
-			}
-			wg.Wait()
-			var first []string
-			for i, r := range runscs {
-				if errs[i] != nil {
-					t.Fatalf("actor %d: prepareBundle(app) = %v", i, errs[i])
-				}
-				_, app := readBundleSpec(t, r, "app")
-				if i == 0 {
-					first = devicePaths(app)
-					if len(first) == 0 {
-						t.Fatal("actor 0 has no devices")
-					}
-				} else if got := devicePaths(app); !reflect.DeepEqual(got, first) {
-					t.Errorf("actor %d devices = %v, want %v as actor 0", i, got, first)
-				}
-			}
-
-			spec1, toolkit, err := gpu.cdiSpec(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			spec2, _, _ := gpu.cdiSpec(t.Context())
-			if spec1 != spec2 {
-				t.Error("cdiSpec() returned two different specs, want the cached one")
-			}
-			if toolkit != (mode == "toolkit") {
-				t.Errorf("cdiSpec() toolkit = %v in %s mode", toolkit, mode)
-			}
-			runs, err := os.ReadFile(f.ctkArgs)
-			if mode == "driver root" {
-				if !os.IsNotExist(err) {
-					t.Errorf("nvidia-ctk ran in driver root mode: %q, %v", runs, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if n := len(slices.DeleteFunc(strings.Split(string(runs), "\n"), func(l string) bool { return l == "" })); n != 1 {
-				t.Errorf("nvidia-ctk ran %d times, want 1:\n%s", n, runs)
-			}
-		})
 	}
 }
 
@@ -463,7 +309,7 @@ func TestGPURuntimeAttributes(t *testing.T) {
 		t.Errorf("runtimeAttributes() with no GPU support = %v, want nil", got)
 	}
 
-	f := newGPUFixture(t, "")
+	f := newGPUFixture(t)
 	if got := f.gpuSupport(t).runtimeAttributes(); got != nil {
 		t.Errorf("runtimeAttributes() with the gate off = %v, want nil", got)
 	}

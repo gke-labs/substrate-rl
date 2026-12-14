@@ -80,9 +80,10 @@ type WorkerPoolReconciler struct {
 	OTelMetricsExporter string
 	// WorkerPprof is the pprof configuration propagated to worker pods.
 	WorkerPprof WorkerPprofSettings
-	// WorkerGPU is the NVIDIA configuration of GPU worker pods. It only has
-	// an effect with the ActorGPUs preview gate.
-	WorkerGPU WorkerGPUSettings
+	// NvidiaDriverRoot is where the GPU device plugin mounts the NVIDIA
+	// driver into a worker pod. Empty keeps the default of ateworker-gvisor.
+	// It only has an effect with the ActorGPUs preview gate.
+	NvidiaDriverRoot string
 	// SystemNamespace is the namespace substrate's control plane runs in, and
 	// AteletServiceAccount / RouterServiceAccount are the ServiceAccounts those
 	// components run as. Together they name the SPIFFE identities that atunnel
@@ -348,7 +349,8 @@ func (r *WorkerPoolReconciler) applyDeployment(ctx context.Context, wp *atev1.Wo
 		LogsExporter:         r.OTelLogsExporter,
 		TracesExporter:       r.OTelTracesExporter,
 		MetricsExporter:      r.OTelMetricsExporter,
-	}, r.WorkerPprof, r.SystemNamespace, r.AteletServiceAccount, r.RouterServiceAccount, r.DNSEgressPolicy, r.PreviewGates, r.WorkerGPU)
+	}, r.WorkerPprof, r.SystemNamespace, r.AteletServiceAccount, r.RouterServiceAccount, r.DNSEgressPolicy, r.PreviewGates)
+	applyGPUWorkerSettings(depAC, wp, r.PreviewGates, r.NvidiaDriverRoot)
 	if err := r.Apply(ctx, depAC, client.FieldOwner(workerPoolFieldOwner), client.ForceOwnership); err != nil {
 		return fmt.Errorf("failed to apply Deployment: %w", err)
 	}

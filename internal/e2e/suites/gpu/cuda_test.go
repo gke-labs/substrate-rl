@@ -23,6 +23,7 @@ import (
 	"os"
 	"strconv"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -43,6 +44,10 @@ const (
 	cudaPort = 8888
 
 	cudaTemplate = "gpu-cuda"
+
+	// cudaRequestTimeout bounds one request to the image. The first request
+	// allocates the GPU buffer.
+	cudaRequestTimeout = 2 * time.Minute
 
 	// cudaBufferElements is the number of float32 elements in the 256 MiB GPU
 	// buffer of the image. Each bump adds 1 to each element.
@@ -100,7 +105,9 @@ func testCUDAWorkload(t *testing.T, ctx context.Context, clients *e2e.Clients, r
 		t.Fatalf("CreateActorTemplate %q: %v", cudaTemplate, err)
 	}
 	t.Cleanup(func() {
-		_, _ = clients.SubstrateAPI.DeleteActorTemplate(context.Background(), &ateapi.DeleteActorTemplateRequest{ActorTemplate: actorTemplateRef(cudaTemplate)})
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_, _ = clients.SubstrateAPI.DeleteActorTemplate(cleanupCtx, &ateapi.DeleteActorTemplateRequest{ActorTemplate: actorTemplateRef(cudaTemplate)})
 	})
 
 	const name = "gpu-cuda-actor"
@@ -112,7 +119,9 @@ func testCUDAWorkload(t *testing.T, ctx context.Context, clients *e2e.Clients, r
 	// The image serves on a port other than the primary one, so each request
 	// goes through a CONNECT to that port.
 	ref := resources.ActorRef{Atespace: gpuAtespace, Name: name}
-	client := &http.Client{Transport: &http.Transport{
+	// The timeout keeps a request that hangs in the GPU driver from holding
+	// the test to the timeout of the test binary, which runs no cleanup.
+	client := &http.Client{Timeout: cudaRequestTimeout, Transport: &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return rc.Connect(ctx, ref, cudaPort)
@@ -153,6 +162,9 @@ func testCUDAWorkload(t *testing.T, ctx context.Context, clients *e2e.Clients, r
 	if start.GPU == "" {
 		t.Errorf("/state reports no GPU name: %+v", start)
 	}
+	if start.BootNonce == "" {
+		t.Fatalf("/state reports no boot_nonce: %+v", start)
+	}
 	if start.Counter != 0 {
 		t.Errorf("/state counter of a new actor = %d, want 0", start.Counter)
 	}
@@ -174,6 +186,35 @@ func testCUDAWorkload(t *testing.T, ctx context.Context, clients *e2e.Clients, r
 	}
 	if end := call(http.MethodGet, "/state"); end != prev {
 		t.Errorf("/state after the bumps = %+v, want %+v", end, prev)
+	}
+
+	// A suspend at ROOTFS fidelity ends the process and its CUDA context. On
+	// resume the process starts again: a new boot_nonce, the counter back at
+	// zero, and a GPU that computes.
+	suspended, err := clients.SubstrateAPI.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: actorRef(name)})
+	if err != nil {
+		t.Fatalf("SuspendActor %q with a live CUDA context: %v", name, err)
+	}
+	if snap := latestSnapshot(suspended.GetActor().GetStatus()); snap.GetFidelity() != ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS {
+		t.Errorf("snapshot fidelity = %v, want %v", snap.GetFidelity(), ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS)
+	}
+	if _, err := e2e.ResumeActorAwaitCapacity(t, ctx, clients, &ateapi.ResumeActorRequest{Actor: actorRef(name)}); err != nil {
+		t.Fatalf("ResumeActor %q after the suspend: %v", name, err)
+	}
+	resumed := call(http.MethodGet, "/state")
+	if resumed.BootNonce == "" || resumed.BootNonce == start.BootNonce {
+		t.Errorf("boot_nonce after a ROOTFS resume = %q, want a new one (before: %q)", resumed.BootNonce, start.BootNonce)
+	}
+	if resumed.Counter != 0 {
+		t.Errorf("counter after a ROOTFS resume = %d, want 0", resumed.Counter)
+	}
+	if resumed.GPU != start.GPU {
+		t.Errorf("GPU after the resume = %q, want %q", resumed.GPU, start.GPU)
+	}
+	if got := call(http.MethodPost, "/bump"); got.Counter != 1 {
+		t.Errorf("counter after a bump on the resumed actor = %d, want 1", got.Counter)
+	} else if diff := checksum(got) - checksum(resumed); diff < cudaBufferElements*0.99 || diff > cudaBufferElements*1.01 {
+		t.Errorf("checksum grew by %.0f on the resumed actor, want about %d", diff, cudaBufferElements)
 	}
 }
 

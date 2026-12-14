@@ -125,7 +125,9 @@ pool limit is an ordinary extended resource: it places the worker pod on a GPU
 node and reserves the device, and nothing else reads it.
 
 A `microvm` pool that requests `nvidia.com/gpu` is rejected: a micro-VM worker
-has no way to hand the device to a guest.
+has no way to hand the device to a guest. This rule does not depend on a
+preview gate. Remove the limit from such a pool before the CRD update: after
+it, each change to the spec of the pool is rejected until the limit is gone.
 
 #### NVIDIA GPUs for gVisor actors (preview)
 
@@ -172,13 +174,11 @@ What happens:
   one actor, whatever `--max-actors` says, and a second actor is refused.
 - `NVIDIA_VISIBLE_DEVICES` is removed from the env of each container.
 
-The worker takes the GPUs from one of two sources.
-
-**Driver root (default).** The device plugin puts the device nodes in the
-worker pod and mounts the driver into it at `/usr/local/nvidia` (`lib64`,
-`bin`). GKE's device plugin does this. The worker passes that on and runs no
-other program, so the default worker image works and the node needs no NVIDIA
-container toolkit. Each application container gets:
+The device plugin puts the device nodes in the worker pod and mounts the
+driver into it at the driver root, `/usr/local/nvidia` (`lib64`, `bin`). GKE's
+device plugin does this. The worker passes that on and runs no other program,
+so the default worker image works and the node needs no NVIDIA container
+toolkit. Each application container gets:
 
 - the device nodes `/dev/nvidiactl`, `/dev/nvidia-uvm` and each `/dev/nvidiaN`
   of the pod. Other NVIDIA nodes of the pod (`nvidia-uvm-tools`,
@@ -188,46 +188,17 @@ container toolkit. Each application container gets:
 - `/usr/local/nvidia/bin` at the end of `PATH`, so `nvidia-smi` runs by name
   and shadows no program of the image.
 
-Set `ATE_NVIDIA_DRIVER_ROOT` on `atecontroller` when the device plugin mounts
-the driver elsewhere. The value must be an absolute path and not `/`:
-`atecontroller` does not start with another value, and neither does a GPU
-worker. An actor fails to start when the driver root has no `lib64` directory.
+Set `--worker-nvidia-driver-root` (or `ATE_NVIDIA_DRIVER_ROOT`) on
+`atecontroller` when the device plugin mounts the driver elsewhere. The value
+must be an absolute path and not `/`: `atecontroller` does not start with
+another value, and neither does a GPU worker. An actor fails to start when:
 
-**NVIDIA container toolkit (optional).** The worker generates a CDI spec with
-the node's `nvidia-ctk` instead of the fixed list above. Set
-`ATE_NVIDIA_TOOLKIT_HOST_PATH` on `atecontroller` to the toolkit directory on
-the node (gpu-operator: `/usr/local/nvidia/toolkit`), an absolute path and not
-`/`. The controller then mounts it read-only into GPU worker pods, and the
-worker uses it when `nvidia-ctk` exists in the pod.
+- the driver root has no `lib64` directory;
+- one of its containers has a mount at the driver root or under it.
 
-This mode does not remove the need for the driver root. The driver must still
-be in the worker pod under `ATE_NVIDIA_DRIVER_ROOT` (default
-`/usr/local/nvidia`): `nvidia-ctk` searches `lib64` there, and a CDI mount from
-a host path outside the driver root is rejected. A cluster that puts the
-driver in the pod at another path only is not supported.
+A cluster whose device plugin mounts no driver into the pod is not supported.
 
-What differs from the driver root mode:
-
-- each driver file is mounted where the CDI spec says, which can be another
-  path than in the worker pod. `LD_LIBRARY_PATH` and `PATH` get the container
-  directories of the mounted libraries and of the programs from `bin`;
-- the hooks `create-symlinks` and `enable-cuda-compat` of the CDI spec run. No
-  other hook runs.
-
-The device nodes are the same: nodes of the CDI spec other than
-`/dev/nvidiactl`, `/dev/nvidia-uvm` and `/dev/nvidiaN` are dropped.
-
-This mode needs:
-
-- a glibc `ateworker-gvisor` image, set as `spec.workerImage`. The default
-  distroless image cannot execute `nvidia-ctk`;
-- the toolkit directory on each GPU node. The worker pod does not start when it
-  is absent.
-
-An actor fails to start when the CDI spec mounts a host path from outside the
-driver root.
-
-Requirements for both:
+Requirements:
 
 - **The gate on `atecontroller`.** It forwards its gates to the workers. Turning
   the gate on or off rolls the worker pods.
@@ -259,7 +230,9 @@ Limits:
   (`nvidia_gpu_count`) and restores only on a worker with the same number. On
   another worker, or after the gate is turned off, the actor cold boots with
   its files. A memory snapshot taken on a worker with no GPU records no such
-  value, so nothing but the worker selector keeps it off a GPU worker.
+  value, so nothing but the worker selector keeps it off a GPU worker, and a
+  memory restore there is not supported. The label rule above is thus a
+  requirement when GPU pools and other gVisor pools share a cluster.
 - No Multi-Instance GPU (MIG), no GPU time-sharing, no non-NVIDIA devices.
 
 

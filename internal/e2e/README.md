@@ -113,7 +113,7 @@ misconfigured as S3 cannot pass by running nothing.
 * `TestGPUActor` needs the gate on in the install (`--preview`) and a node
   with an allocatable `nvidia.com/gpu`. It skips otherwise, and on the microVM
   lane. A lane that is meant to cover GPUs sets `E2E_GPU_REQUIRED=true`, which
-  turns the skip into a failure.
+  turns each of those skips into a failure.
 
 `TestGPUActor` deploys a WorkerPool of one worker with one GPU and the
 `gpuprobe` fixture, and checks from inside the actor: the device nodes, the
@@ -132,14 +132,17 @@ Knobs:
   by digest, with the HTTP surface of the `gpu-snapshot-probe` of the
   agent-sandbox
   [gpu-l4-snapshot-sandbox](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/gpu-l4-snapshot-sandbox)
-  example (`GET /state`, `POST /bump` on port 8888). Unset, the step skips:
-  the image is large and not built from this repository.
+  example (`GET /healthz`, `GET /state`, `POST /bump` on port 8888). The step
+  also suspends the actor at `ROOTFS` fidelity with its CUDA context open, and
+  checks that the process starts again with a working GPU. Unset, the step
+  skips: the image is large and not built from this repository.
 * `E2E_GPU_WORKER_READY_TIMEOUT` replaces the 10 minute wait for the GPU
   worker to take its first actor.
 
 The cluster must have a GPU node pool with the NVIDIA driver and device plugin
 installed, and a driver version that the pinned `runsc` supports. The suite
-needs one free GPU.
+needs one free GPU. It expects the driver at the default driver root,
+`/usr/local/nvidia`.
 
 ## After a failure
 
