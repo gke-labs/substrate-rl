@@ -1,0 +1,182 @@
+# Firecracker microVM Worker on GKE (PoC)
+
+Standalone `amd64` Firecracker worker (`cmd/ateworker-firecracker`) alongside Cloud Hypervisor (`cmd/ateworker-microvm`, untouched).
+
+## Prerequisites
+
+- **Tools**: `git`, Go `1.27+`, `kubectl`, `gcloud` (with `gke-gcloud-auth-plugin`), and Docker (with `buildx`)
+- **GCP auth**: a billing-enabled GCP project with `gcloud auth login`, `gcloud auth application-default login`, and `gcloud auth configure-docker <registry-host>` (e.g. `us-central1-docker.pkg.dev` or `gcr.io`)
+
+## Setup
+
+### 1. Clone the repository
+
+```sh
+git clone https://github.com/gke-labs/substrate-rl.git ~/substrate-rl
+cd ~/substrate-rl
+```
+
+### 2. Build Firecracker (`main`)
+
+```sh
+git clone --depth 1 https://github.com/firecracker-microvm/firecracker.git /tmp/firecracker-main
+(cd /tmp/firecracker-main && ./tools/devtool -y build --release)
+```
+
+### 3. Provision GKE and GCP resources
+
+Set your environment variables (used by all commands below):
+
+```sh
+export PROJECT_ID=<your-gcp-project>
+export GCE_REGION=us-west1
+export CLUSTER_LOCATION=us-west1-c
+export CLUSTER_NAME=substrate-fc-poc
+export BUCKET_NAME=ate-snapshots-${PROJECT_ID}   # <= 56 chars
+export SNAPSHOT_TRANSFER_GSA_NAME=ate-snapshot-transfer
+export KO_DOCKER_REPO=${GCE_REGION}-docker.pkg.dev/${PROJECT_ID}/ate-images
+export KO_DEFAULTPLATFORMS=linux/amd64
+```
+
+Skip the `setup-gcp bootstrap` command below if you already have a Substrate-bootstrapped GKE `1.37+` cluster (Workload Identity, `<BUCKET_NAME>` + `<BUCKET_NAME>-assets`, `ate-snapshot-transfer` IAM, and an `amd64` KVM node pool). Otherwise, run [`substrate-gke`](https://github.com/ai-on-gke/substrate-gke)'s CLI bootstrapper (creates a GKE `1.37` cluster with a nested-virt `c3-standard-4` KVM worker pool, separate system/postgres pools, GCS buckets, IAM bindings, and the Artifact Registry repo):
+
+```sh
+git clone https://github.com/ai-on-gke/substrate-gke.git ~/substrate-gke
+go -C ~/substrate-gke/tools/setup-gcp run . bootstrap \
+  --create-repository \
+  --cluster-version=1.37 \
+  --release-channel=rapid
+```
+
+### 4. Deploy `ate-system`
+
+From `~/substrate-rl`:
+
+```sh
+CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_ENABLED=False \
+go run ./cmd/ate-setup deploy ate-system \
+  --gcp-project-id="${PROJECT_ID}" \
+  --gcp-cluster-location="${CLUSTER_LOCATION}" \
+  --gcp-cluster-name="${CLUSTER_NAME}" \
+  --ko-docker-repo="${KO_DOCKER_REPO}" \
+  --ko-default-platforms=linux/amd64 \
+  --storage-bucket-name="${BUCKET_NAME}" \
+  --snapshot-location="gs://${BUCKET_NAME}/" \
+  --snapshot-transfer-gsa-name="${SNAPSHOT_TRANSFER_GSA_NAME}" \
+  --credential-provider='{"name":"k8s.io"}' \
+  --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ate-system/sa/atenet-client \
+  --cordon-system-infra-components \
+  --rollout-timeout=10m
+```
+
+Drop `--cordon-system-infra-components` if using an existing cluster without separate `ate-system-infra` / `ate-postgres` pools. Cloud Hypervisor (`SandboxConfig/microvm`) remains the default for `sandboxClass: microvm`.
+
+### 5. Stage assets and apply `SandboxConfig/firecracker`
+
+```sh
+CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_ENABLED=False \
+go run ./cmd/ate-setup deploy firecracker-sandboxconfig \
+  --gcp-project-id="${PROJECT_ID}" \
+  --gcp-cluster-location="${CLUSTER_LOCATION}" \
+  --gcp-cluster-name="${CLUSTER_NAME}" \
+  --storage-bucket-name="${BUCKET_NAME}" \
+  --firecracker-binary /tmp/firecracker-main/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker
+```
+
+## Quick smoke test (`counter`)
+
+1. Install `kubectl-ate` from this branch:
+
+```sh
+go install ./cmd/kubectl-ate
+export PATH="$(go env GOPATH)/bin:$PATH"
+```
+
+2. Deploy the `WorkerPool` and `ActorTemplate`:
+
+```sh
+./hack/run-tool.sh ko resolve --base-import-paths -f demos/counter/counter-firecracker.yaml.tmpl \
+  | kubectl apply -f -
+
+kubectl ate create atespace ate-demo-counter-firecracker
+./hack/run-tool.sh ko resolve --base-import-paths -f demos/counter/counter-firecracker-template.yaml.tmpl \
+  | kubectl ate create actor-template -f -
+```
+
+3. Wait for the pool (`2/2` ready) and `GOLDEN TAG`:
+
+```sh
+kubectl get workerpools -n ate-demo-counter-firecracker
+kubectl ate get actor-templates -a ate-demo-counter-firecracker
+```
+
+4. Run a `MEMORY` suspend/resume check:
+
+```sh
+kubectl ate create actor my-counter-1 -a ate-demo-counter-firecracker --template counter-firecracker
+kubectl ate proxy actor my-counter-1 -a ate-demo-counter-firecracker
+```
+
+In a second terminal:
+
+```sh
+curl -X POST http://localhost:8000
+# preserved memory count: 1 | preserved file counter: 1 | preserved rootfs counter: 1
+
+kubectl ate suspend actor my-counter-1 -a ate-demo-counter-firecracker
+
+curl -X POST http://localhost:8000
+# preserved memory count: 2 | preserved file counter: 2 | preserved rootfs counter: 2
+```
+
+5. Clean up:
+
+```sh
+kubectl ate delete actor my-counter-1 -a ate-demo-counter-firecracker
+kubectl ate delete actor-template counter-firecracker -a ate-demo-counter-firecracker
+kubectl ate delete atespace ate-demo-counter-firecracker
+kubectl delete workerpool counter-firecracker -n ate-demo-counter-firecracker
+kubectl delete namespace ate-demo-counter-firecracker
+```
+
+## Running other workloads
+
+Point a `WorkerPool` at `ateworker-firecracker` and `configRef: firecracker`. Existing `ActorTemplate`s work unchanged:
+
+```yaml
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: my-pool
+  namespace: my-namespace
+  labels:
+    workload: my-workload
+spec:
+  replicas: 2
+  sandboxClasses:
+  - name: microvm
+    configRef:
+      name: firecracker
+  workerImage: ko://go.ate.dev/substrate/cmd/ateworker-firecracker
+  template:
+    nodeSelector:
+      kubernetes.io/arch: amd64
+```
+
+## Limitations
+
+- `amd64` only (`arm64` is not wired).
+- External CSI volumes return `Unimplemented`.
+- No `jailer` (uses a capability-dropped netns helper + default Firecracker seccomp).
+
+## Bare-metal A/B summary
+
+5-round alternating benchmark on `swebench-astropy-7336` (GKE `c3-highcpu-192-metal`, p50):
+
+| Metric | Cloud Hypervisor | Firecracker | Delta |
+|---|---:|---:|---:|
+| Cached cold start (`ResumeActor`) | 263.6 ms | 54.6 ms | -79.3% |
+| Warm `ResumeActor` | 312.0 ms | 53.1 ms | -83.0% |
+| Exec wall (per chunk) | 1,902 ms | 1,196 ms | -37.1% |
+| Per-actor peak PSS | 246.3 MiB | 196.1 MiB | -20.4% |
+| Cycle 4 GCS snapshot | 93.0 MiB | 65.5 MiB | -29.6% |

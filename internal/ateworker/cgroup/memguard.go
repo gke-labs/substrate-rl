@@ -46,6 +46,18 @@ type MemoryGuard struct {
 	watch MemoryWatch
 }
 
+// NewMemoryGuard returns a MemoryGuard configured with cfg.
+func NewMemoryGuard(cfg MemoryWatchConfig) *MemoryGuard {
+	return &MemoryGuard{watch: NewMemoryWatch(cfg)}
+}
+
+// SetWatchConfig updates the watch configuration while clearing prior stall samples.
+func (g *MemoryGuard) SetWatchConfig(cfg MemoryWatchConfig) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.watch = NewMemoryWatch(cfg)
+}
+
 // Kill is a kill a MemoryGuard started.
 type Kill struct {
 	Limit, Current uint64
@@ -101,7 +113,7 @@ func (g *MemoryGuard) Pause() uint64 {
 func (g *MemoryGuard) Resume(limit uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.watch = MemoryWatch{}
+	g.watch.Reset()
 	g.limit.Store(limit)
 }
 

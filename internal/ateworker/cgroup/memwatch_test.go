@@ -205,9 +205,48 @@ func TestMemoryWatchStaleStat(t *testing.T) {
 func TestMemoryUsed(t *testing.T) {
 	dir := t.TempDir()
 	writeCgroupFiles(t, dir, map[string]string{
-		"memory.stat": "anon 1\nfile 104\nkernel 2\nsock 4\nshmem 8\nfile_dirty 16\ninactive_file 32\nactive_file 64\n",
+		"memory.stat": "anon 1\nfile 104\nfile_mapped 40\nkernel 2\nsock 4\nshmem 8\nfile_dirty 16\ninactive_file 32\nactive_file 64\n",
 	})
 	if got, err := memoryUsed(dir); err != nil || got != 1+2+4+8 {
 		t.Errorf("memoryUsed() = %d, %v, want 15", got, err)
+	}
+	if got, err := memoryUsedFor(dir, MemoryWatchConfig{IncludeMappedFilePages: true}); err != nil || got != 1+40+2+4 {
+		t.Errorf("memoryUsedFor(IncludeMappedFilePages=true) = %d, %v, want 47", got, err)
+	}
+}
+
+func TestMemoryWatchIncludeMappedFilePages(t *testing.T) {
+	const limit uint64 = 256 << 20
+	dir := t.TempDir()
+	current := limit + limit/16 + 1
+	// Unmapped buffered page cache (e.g. virtio-blk Sync I/O) sits in file but not file_mapped:
+	// must NOT trigger an overshoot kill even with IncludeMappedFilePages=true.
+	writeCgroupFiles(t, dir, map[string]string{
+		"memory.current":      fmt.Sprint(current),
+		"memory.stat":         fmt.Sprintf("anon %d\nfile %d\nfile_mapped %d\nkernel 0\nsock 0\nshmem 0\n", 16<<20, current-16<<20, 8<<20),
+		"memory.pressure":     "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+		"memory.events.local": "high 0\n",
+	})
+	mappedWatch := NewMemoryWatch(MemoryWatchConfig{IncludeMappedFilePages: true})
+	if got, _, err := mappedWatch.Check(dir, limit, time.Now()); err != nil || got {
+		t.Errorf("IncludeMappedFilePages Check() on unmapped file cache = %v, %v, want false", got, err)
+	}
+
+	// Mapped file-backed guest RAM (MAP_PRIVATE snapshot) sits in file_mapped:
+	// defaultWatch ignores it, while IncludeMappedFilePages catches the overshoot.
+	writeCgroupFiles(t, dir, map[string]string{
+		"memory.current":      fmt.Sprint(current),
+		"memory.stat":         fmt.Sprintf("anon %d\nfile %d\nfile_mapped %d\nkernel 0\nsock 0\nshmem 0\n", 16<<20, current-16<<20, current-16<<20),
+		"memory.pressure":     "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+		"memory.events.local": "high 0\n",
+	})
+
+	var defaultWatch MemoryWatch
+	if got, _, err := defaultWatch.Check(dir, limit, time.Now()); err != nil || got {
+		t.Errorf("default Check() = %v, %v, want false (file_mapped excluded)", got, err)
+	}
+
+	if got, _, err := mappedWatch.Check(dir, limit, time.Now()); err != nil || !got {
+		t.Errorf("IncludeMappedFilePages Check() = %v, %v, want true", got, err)
 	}
 }
