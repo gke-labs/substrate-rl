@@ -3202,8 +3202,10 @@ type SecurityContext struct {
 	// +k8s:listType=set
 	// +k8s:eachVal=+k8s:minimum=0
 	SupplementalGroups []int32 `protobuf:"varint,4,rep,packed,name=supplemental_groups,json=supplementalGroups,proto3" json:"supplemental_groups,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// privileged is the template's privileged.
+	Privileged    bool `protobuf:"varint,6,opt,name=privileged,proto3" json:"privileged,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SecurityContext) Reset() {
@@ -3262,6 +3264,13 @@ func (x *SecurityContext) GetSupplementalGroups() []int32 {
 		return x.SupplementalGroups
 	}
 	return nil
+}
+
+func (x *SecurityContext) GetPrivileged() bool {
+	if x != nil {
+		return x.Privileged
+	}
+	return false
 }
 
 // Capabilities adjusts a container's Linux capabilities relative to the default
@@ -4841,13 +4850,16 @@ const file_internal_proto_ateletpb_atelet_proto_rawDesc = "" +
 	"\fwakeup_probe\x18\x05 \x01(\v2\x13.atelet.WakeupProbeR\vwakeupProbe\x128\n" +
 	"\rvolume_mounts\x18\x06 \x03(\v2\x13.atelet.VolumeMountR\fvolumeMounts\x12B\n" +
 	"\x10security_context\x18\b \x01(\v2\x17.atelet.SecurityContextR\x0fsecurityContext\x12:\n" +
-	"\tresources\x18\t \x01(\v2\x1c.atelet.ResourceRequirementsR\tresources\"\xe9\x01\n" +
+	"\tresources\x18\t \x01(\v2\x1c.atelet.ResourceRequirementsR\tresources\"\x89\x02\n" +
 	"\x0fSecurityContext\x128\n" +
 	"\fcapabilities\x18\x01 \x01(\v2\x14.atelet.CapabilitiesR\fcapabilities\x12#\n" +
 	"\vrun_as_user\x18\x02 \x01(\x05H\x00R\trunAsUser\x88\x01\x01\x12%\n" +
 	"\frun_as_group\x18\x03 \x01(\x05H\x01R\n" +
 	"runAsGroup\x88\x01\x01\x12/\n" +
-	"\x13supplemental_groups\x18\x04 \x03(\x05R\x12supplementalGroupsB\x0e\n" +
+	"\x13supplemental_groups\x18\x04 \x03(\x05R\x12supplementalGroups\x12\x1e\n" +
+	"\n" +
+	"privileged\x18\x06 \x01(\bR\n" +
+	"privilegedB\x0e\n" +
 	"\f_run_as_userB\x0f\n" +
 	"\r_run_as_group\"4\n" +
 	"\fCapabilities\x12\x10\n" +

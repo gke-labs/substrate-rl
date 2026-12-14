@@ -3592,6 +3592,7 @@ func Validate_SecurityContext(
 		errs = append(errs, fn(fldPath.Child("supplemental_groups"), obj.SupplementalGroups, oldVal, oldObj != nil)...)
 	}
 
+	// field ateletpb.SecurityContext.Privileged has no validation
 	return errs
 }
 

@@ -55,12 +55,15 @@ type MicroVMOptions struct {
 	// staged into the share.
 	ActorDirs     *ateworkerpb.ActorDirs
 	ContainerName string
+	// Privileged gives the container the whole guest; see ShapePrivileged.
+	Privileged bool
 }
 
 // ShapeMicroVM repoints volume bind mounts to guest share paths, applies
 // containerd's default read-only paths and the subset of its default masked
 // paths that exists in the guest, fills in kata's default resources, and lifts
-// the guest's privileged-port limit. It must run on an unshaped spec, and
+// the guest's privileged-port limit. With Privileged it shapes the spec with
+// ShapePrivileged instead of the masks. It must run on an unshaped spec, and
 // errors on a bind it cannot place in the guest.
 func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 	for i := range spec.Mounts {
@@ -83,8 +86,10 @@ func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 	}
 	// Mask each directory with a read-only tmpfs, as runc's maskDir does.
 	// https://github.com/opencontainers/runc/blob/7d36b05953ebb377900a0a565d8b0754e464be0b/libcontainer/rootfs_linux.go#L1338-L1350
-	for _, dir := range guestMaskedDirPaths(runtime.GOARCH) {
-		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dir, Type: "tmpfs", Source: "tmpfs", Options: []string{"ro", "nr_blocks=1", "nr_inodes=1"}})
+	if !o.Privileged {
+		for _, dir := range guestMaskedDirPaths(runtime.GOARCH) {
+			spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dir, Type: "tmpfs", Source: "tmpfs", Options: []string{"ro", "nr_blocks=1", "nr_inodes=1"}})
+		}
 	}
 
 	if spec.Linux == nil {
@@ -109,6 +114,9 @@ func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 	// The container's own declared limits survive the merge; StartRootfsContainer
 	// sets CgroupsPath.
 	spec.Linux.Resources = mergeKataResources(spec.Linux.Resources)
+	if o.Privileged {
+		shapePrivileged(spec)
+	}
 	return nil
 }
 

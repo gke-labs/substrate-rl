@@ -696,6 +696,9 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	if err := ateworkervalidation.ValidateRunWorkloadRequest(ctx, req); err != nil {
 		return nil, err
 	}
+	if err := ocispec.RejectPrivileged(req.GetSpec().GetContainers()); err != nil {
+		return nil, err
+	}
 	epoch, err := s.epoch.Require()
 	if err != nil {
 		return nil, err
@@ -1144,6 +1147,9 @@ func cleanupContainers(ctx context.Context, rcmd containerRuntime, containers []
 
 func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb.RestoreWorkloadRequest) (resp *ateworkerpb.RestoreWorkloadResponse, retErr error) {
 	if err := ateworkervalidation.ValidateRestoreWorkloadRequest(ctx, req); err != nil {
+		return nil, err
+	}
+	if err := ocispec.RejectPrivileged(req.GetSpec().GetContainers()); err != nil {
 		return nil, err
 	}
 	epoch, err := s.epoch.Require()

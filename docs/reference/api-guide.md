@@ -453,7 +453,7 @@ Each entry in `containers` describes one process to run in the actor's sandbox.
 | `env` | `[]EnvVar` | Optional. Literal `value` entries. |
 | `wakeupProbe` | `WakeupProbe` | Optional. HTTP wakeup probe — see [Container Wakeup Probe](#container-wakeup-probe-wakeupprobe). |
 | `volumeMounts` | `[]VolumeMount` | Optional. Mounts a `volumes` entry (e.g. `durableDir`) into this container. |
-| `securityContext` | `SecurityContext` | Optional. Security settings for the container process — see [Container User](#container-user-securitycontextrunasuser) and [Container Capabilities](#container-capabilities-securitycontextcapabilities). |
+| `securityContext` | `SecurityContext` | Optional. Security settings for the container process — see [Container User](#container-user-securitycontextrunasuser), [Container Capabilities](#container-capabilities-securitycontextcapabilities) and [Privileged Containers](#privileged-containers-securitycontextprivileged). |
 | `resources` | `ResourceRequirements` | Optional. Compute limits for this container (`limits.cpuMillicores` and `limits.memoryBytes`), enforced inside the actor's sandbox. `requests` is rejected on containers. See [Per-container limits](#per-container-limits). |
 
 `command` and `args` resolve against the container image's `ENTRYPOINT`/`CMD` the same way [Kubernetes Pod `command`/`args`](https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/) resolve against `ENTRYPOINT`/`CMD`. If the resolved argv is empty — the image sets neither `ENTRYPOINT` nor `CMD`, and the container sets neither `command` nor `args` — `Run`/`Restore` fails.
@@ -512,6 +512,26 @@ A container running as root has that set as its effective capabilities. A contai
 - **Image files owned by other users.** Image files keep the owner their image's layers record, as under containerd. A container running as its image's `USER` can use what the image gave that user, for example after `RUN chown -R app:app /app` and `USER app`. A container running as root, because its image sets no `USER` or `USER root`, has no `DAC_OVERRIDE` by default. On a file or directory another user owns, it gets only what the permission bits grant to others. Add `DAC_OVERRIDE` if it reads or writes such files.
 
 The sandbox — gVisor or microVM — remains the isolation boundary; capabilities constrain the workload *inside* it.
+
+### Privileged Containers (`securityContext.privileged`)
+
+`privileged: true` gives the container the whole micro-VM, as if the workload ran directly in the guest. It is for workloads that run their own containers, such as Docker Compose projects:
+
+- every capability, and access to every device;
+- no masked or read-only paths, a writable `/sys`, and a writable cgroup2 mount of the container's cgroup, so a nested engine can set per-container limits;
+- `/dev/net/tun` and `/dev/fuse`.
+
+A stock `docker:dind` image then runs unchanged, with bridge networks and `--memory`/`--cpus`. Nested containers reach the network through the actor's own interface, so the actor's egress policy applies to them. For `https` (intercepting) rules, nested containers must trust the egress gateway's CA; see [MITM Trust Bundle](../guides/egress-trust-bundle.md).
+
+The micro-VM stays the isolation boundary. Root in a privileged container is root in the guest kernel, so a privileged container must be the actor's only container: a micro-VM worker fails an actor that has other containers with `INVALID_ARGUMENT`. gVisor workers can't give a container a whole guest and fail the actor with `FAILED_PRECONDITION`.
+
+```yaml
+containers:
+- name: dind
+  image: docker:dind@sha256:...
+  securityContext:
+    privileged: true
+```
 
 ### Per-container limits
 

@@ -89,6 +89,19 @@ func linuxToAgentPB(src *specs.Linux) *agentpb.Linux {
 		ReadonlyPaths: src.ReadonlyPaths,
 		Sysctl:        src.Sysctl,
 	}
+	for _, d := range src.Devices {
+		ld := &agentpb.LinuxDevice{Path: d.Path, Type: d.Type, Major: d.Major, Minor: d.Minor}
+		if d.FileMode != nil {
+			ld.FileMode = uint32(*d.FileMode)
+		}
+		if d.UID != nil {
+			ld.UID = *d.UID
+		}
+		if d.GID != nil {
+			ld.GID = *d.GID
+		}
+		l.Devices = append(l.Devices, ld)
+	}
 	for _, ns := range src.Namespaces {
 		// Drop host-managed or guest-unsupported namespaces; clear host Path so kata-agent creates them in-guest.
 		switch ns.Type {
