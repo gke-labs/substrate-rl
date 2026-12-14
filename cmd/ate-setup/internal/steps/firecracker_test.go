@@ -799,3 +799,32 @@ func TestPrepareFirecrackerDepsErrors(t *testing.T) {
 		t.Errorf("applyFirecrackerSandboxConfig canceled err = %v, want context.Canceled", err)
 	}
 }
+
+func TestAddFirecrackerJailerAsset(t *testing.T) {
+	in := []byte(`apiVersion: ate.dev/v1
+kind: SandboxConfig
+metadata:
+  name: firecracker
+spec:
+  sandboxClass: microvm
+  versions:
+  - name: v1
+    assets:
+      amd64:
+        firecracker:
+          url: gs://b/microvm-assets/amd64/aaa
+          sha256: aaa
+`)
+	out, err := addFirecrackerJailerAsset(in, "gs://b/microvm-assets/amd64/bbb", "bbb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"jailer:", "url: gs://b/microvm-assets/amd64/bbb", "sha256: bbb", "url: gs://b/microvm-assets/amd64/aaa"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if _, err := addFirecrackerJailerAsset([]byte("spec: {versions: []}"), "u", "s"); err == nil {
+		t.Error("no error for a config without versions")
+	}
+}

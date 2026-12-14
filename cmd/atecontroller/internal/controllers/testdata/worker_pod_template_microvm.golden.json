@@ -224,7 +224,10 @@
               "CHOWN",
               "SETFCAP",
               "FSETID",
-              "SETPCAP"
+              "SETPCAP",
+              "MKNOD",
+              "SYS_CHROOT",
+              "KILL"
             ],
             "drop": [
               "ALL"

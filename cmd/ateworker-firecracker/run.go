@@ -47,6 +47,7 @@ const (
 	assetFC                 = "firecracker"
 	assetKernel             = "kata-kernel"
 	assetImage              = "kata-image"
+	assetJailer             = "jailer"
 	minGuestMemMiB          = 128
 	coldBootAttempts        = 2
 	agentDialAttemptTimeout = 300 * time.Millisecond
@@ -275,14 +276,16 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	}
 
 	ra := &runningActor{
-		executionUID: p.executionUID,
-		fcProc:       fcProc,
-		apiSocket:    apiSocket,
-		disks:        disks,
-		layout:       fcLayout{DriveIDs: disks.driveIDs(), PmemIDs: []string{fc.GuestImagePmemID}},
-		memoryBytes:  p.bookedMemoryBytes,
-		guestAgent:   ac,
-		workloadIDs:  workloadIDs(ctrs),
+		snapshotStage: p.jailSnapshotStage(),
+		jailUID:       int(jailUID(p.actorUID)),
+		executionUID:  p.executionUID,
+		fcProc:        fcProc,
+		apiSocket:     apiSocket,
+		disks:         disks,
+		layout:        fcLayout{DriveIDs: disks.driveIDs(), PmemIDs: []string{fc.GuestImagePmemID}},
+		memoryBytes:   p.bookedMemoryBytes,
+		guestAgent:    ac,
+		workloadIDs:   workloadIDs(ctrs),
 	}
 	return s.publishRunningActor(ctx, p, ra, ctrs, syncer)
 }
@@ -299,11 +302,13 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 		return nil, "", nil, err
 	}
 	defer leaf.Close()
-	if err := setupActorTap(ctx, s.sandboxNetNS(p.actorUID)); err != nil {
+	jail := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), rootfsUpperDir(p.actorDirs), kernel, image, "", disks.drivePaths())
+	tapUID, tapGID := jail.owner(p.actorUID)
+	if err := setupActorTap(ctx, s.sandboxNetNS(p.actorUID), tapUID, tapGID); err != nil {
 		return nil, "", nil, fmt.Errorf("while building tap: %w", err)
 	}
 
-	fcProc, client, apiSocket, err := launchFirecracker(ctx, s.selfExe, fcBin, p.actorUID, s.sandboxNetNS(p.actorUID), leaf.SysProcAttr())
+	fcProc, client, apiSocket, err := launchFirecracker(ctx, s.selfExe, fcBin, p.actorUID, s.sandboxNetNS(p.actorUID), leaf.SysProcAttr(), jail)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("while launching firecracker: %w", err)
 	}

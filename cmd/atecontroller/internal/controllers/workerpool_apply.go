@@ -432,10 +432,10 @@ var workerGvisorCapabilities = []corev1.Capability{
 // (virtiofsdArgs in cmd/ateworker-microvm/internal/kata drops MKNOD with
 // --modcaps=-mknod and turns file handles off so DAC_READ_SEARCH is not
 // requested), plus NET_ADMIN and SYS_ADMIN for worker networking and mounts.
-// FSETID preserves setgid files. MKNOD is not granted: guest containers cannot
-// add MKNOD, the virtio-fs share is mounted nodev, and 0:0 overlay whiteouts
-// have not required CAP_MKNOD since Linux 5.8. Unlike gVisor, this runtime
-// does not need NET_RAW.
+// FSETID preserves setgid files. Cloud Hypervisor needs no MKNOD: guest
+// containers cannot add MKNOD, the virtio-fs share is mounted nodev, and 0:0
+// overlay whiteouts have not required CAP_MKNOD since Linux 5.8. Unlike gVisor,
+// this runtime does not need NET_RAW.
 //
 // SETPCAP stays because virtiofsd's serving child drops its bounding set with
 // PR_CAPBSET_DROP, which libcap-ng only issues while CAP_SETPCAP is effective.
@@ -444,11 +444,16 @@ var workerGvisorCapabilities = []corev1.Capability{
 // adds nothing reachable: the worker's permitted set already equals its
 // bounding set.
 //
+// MKNOD and SYS_CHROOT are for the Firecracker jailer, which creates /dev/kvm
+// and /dev/net/tun inside each VMM's chroot and pivots into it. The jailed VMM
+// itself runs as an unprivileged uid with no capabilities, so the worker needs
+// KILL to stop it.
+//
 // The hypervisor devices are not capabilities: they come from atelet's device
 // plugin (see maybeApplyMicroVMPodShape).
 var workerMicroVMCapabilities = []corev1.Capability{
 	"NET_ADMIN", "SYS_ADMIN", "SETUID", "SETGID", "DAC_OVERRIDE",
-	"FOWNER", "CHOWN", "SETFCAP", "FSETID", "SETPCAP",
+	"FOWNER", "CHOWN", "SETFCAP", "FSETID", "SETPCAP", "MKNOD", "SYS_CHROOT", "KILL",
 }
 
 // workerSecurityContext returns the worker container security context for a sandbox

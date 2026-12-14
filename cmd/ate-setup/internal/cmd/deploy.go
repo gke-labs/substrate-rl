@@ -207,6 +207,7 @@ var deployFirecrackerSandboxConfigCmd = &cobra.Command{
 			BinaryPath: r.String("firecracker.binary"),
 			BinaryURL:  r.String("firecracker.url"),
 			SHA256:     r.String("firecracker.sha256"),
+			JailerPath: r.String("firecracker.jailer"),
 		})
 	},
 }
@@ -270,6 +271,12 @@ func init() {
 			Kind: config.KindString, Default: "",
 			Commands: []string{deployFirecrackerSandboxConfigPath},
 			Usage:    "Optional expected SHA-256 hex digest of the Firecracker binary",
+		},
+		config.Setting{
+			Key: "firecracker.jailer", Env: "ATE_FIRECRACKER_JAILER", Flag: "jailer-binary",
+			Kind: config.KindString, Default: "",
+			Commands: []string{deployFirecrackerSandboxConfigPath},
+			Usage:    "Optional path to a local amd64 Firecracker jailer binary. When set, the worker runs each Firecracker VMM under it",
 		},
 	)
 	config.BindCommandFlags(deployAteSystemPath, deployAteSystemCmd.Flags())
