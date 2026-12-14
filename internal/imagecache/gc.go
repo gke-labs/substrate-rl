@@ -85,6 +85,8 @@ type RootSet struct {
 	// subset image (e.g. a running actor's base image) would quietly
 	// weaken --image-cache-max-bytes under heavy layer sharing.
 	LayerSets map[string]bool
+	// VMDKKeys are rooted VMDK cache keys referenced by active bundles.
+	VMDKKeys map[string]bool
 }
 
 // layerSetSignature canonicalizes a set of layer hexes for comparison.
@@ -120,7 +122,12 @@ func (s *Store) InUse() (RootSet, error) {
 	// hundreds of them, and ungated slog calls build their attr args even
 	// when suppressed.
 	dbg := slog.Default().Enabled(context.Background(), slog.LevelDebug)
-	rs := RootSet{ImageDigests: map[string]bool{}, LayerHexes: map[string]bool{}, LayerSets: map[string]bool{}}
+	rs := RootSet{
+		ImageDigests: map[string]bool{},
+		LayerHexes:   map[string]bool{},
+		LayerSets:    map[string]bool{},
+		VMDKKeys:     map[string]bool{},
+	}
 	if s.actorsDir == "" {
 		return rs, nil
 	}
@@ -170,8 +177,14 @@ func (s *Store) InUse() (RootSet, error) {
 // images), Store layers, and exact layer-set signatures.
 func addSpecRoots(rs *RootSet, spec *OverlaySpec, bundle string, dbg bool) {
 	addImageRoots(rs, spec.ImageDigest, spec.StoreLayers, bundle, dbg)
+	if spec.VMDK != nil && spec.VMDK.Key != "" {
+		rs.VMDKKeys[spec.VMDK.Key] = true
+	}
 	for _, vol := range spec.ImageVolumes {
 		addImageRoots(rs, vol.ImageDigest, vol.StoreLayers, bundle+"/volumes/"+vol.Name, dbg)
+		if vol.VMDK != nil && vol.VMDK.Key != "" {
+			rs.VMDKKeys[vol.VMDK.Key] = true
+		}
 	}
 }
 
@@ -345,6 +358,12 @@ func (s *Store) EvictUnused(ctx context.Context, targetBytes int64, dryRun bool)
 		stats.EvictedImages++
 	}
 
+	if targetBytes > 0 {
+		vmdkRetired, vmdkErrs := s.sweepVMDKs(ctx, roots, refcount, cutoff, dryRun, &stats)
+		errs = append(errs, vmdkErrs...)
+		retired = append(retired, vmdkRetired...)
+	}
+
 	if len(retired) > 0 {
 		tRemove := time.Now()
 		errs = append(errs, removeRetiredDirs(retired)...)
@@ -509,6 +528,9 @@ func (s *Store) RecoverOrphans(ctx context.Context) (EvictStats, error) {
 	}
 
 	retired, errs := s.sweepOrphanLayers(ctx, roots, refcount, cutoff, false, &stats)
+	vmdkRetired, vmdkErrs := s.sweepVMDKs(ctx, roots, refcount, cutoff, false, &stats)
+	retired = append(retired, vmdkRetired...)
+	errs = append(errs, vmdkErrs...)
 	errs = append(errs, removeRetiredDirs(retired)...)
 	if stats.OrphanLayers > 0 {
 		slog.InfoContext(ctx, "Image cache startup scan reclaimed orphan layers",

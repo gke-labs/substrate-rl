@@ -36,6 +36,7 @@ Only a checkpoint edits Divergences, Base, and Checkpoints. On a version branch,
 
 | PR | Description | Kind | Added Date | Upstream | Depends on | Maintainer | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| #30 | Firecracker microVM worker and scale fixes | soft | 2026-12-10 | N/A | `5999e8cc`, `e5738ba9` | @jybao, @vicentefb | Standalone amd64 Firecracker worker, pure-Go EROFS/VMDK builder, and tap/netns concurrency fixes. Not in released list |
 
 ## Base
 

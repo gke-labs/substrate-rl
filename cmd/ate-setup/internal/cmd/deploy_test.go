@@ -34,6 +34,7 @@ func TestComponentDeploySubcommands(t *testing.T) {
 		{"podcertificate-controller", "podcertificate-controller"},
 		{"podcert", "podcertificate-controller"},
 		{"sandboxconfig", "sandboxconfig"},
+		{"firecracker-sandboxconfig", "firecracker-sandboxconfig"},
 	} {
 		t.Run(tc.arg, func(t *testing.T) {
 			sub, _, err := deployCmd.Find([]string{tc.arg})

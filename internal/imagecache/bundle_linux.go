@@ -301,11 +301,49 @@ func FinalizeLayer(layerDir string) error {
 	return nil
 }
 
+// deepestExistingDir returns the deepest directory along rel that already exists
+// inside root, together with its atime/mtime so callers can restore the parent
+// mtime after materializing overlayfs whiteout entries or implicit parent dirs.
+func snapshotDeepestExistingDirTime(root *os.Root, dir string) (string, [2]unix.Timespec, bool) {
+	cur := filepath.Clean(dir)
+	for {
+		f, err := root.Open(cur)
+		if err == nil {
+			var st unix.Stat_t
+			ferr := unix.Fstat(int(f.Fd()), &st)
+			_ = f.Close()
+			if ferr == nil {
+				return cur, [2]unix.Timespec{st.Atim, st.Mtim}, true
+			}
+			return "", [2]unix.Timespec{}, false
+		}
+		if cur == "." || cur == "" {
+			return "", [2]unix.Timespec{}, false
+		}
+		cur = filepath.Dir(cur)
+	}
+}
+
+func restoreDirTime(root *os.Root, dir string, ts [2]unix.Timespec) {
+	f, err := root.Open(dir)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_ = unix.UtimesNanoAt(int(f.Fd()), ".", ts[:], 0)
+}
+
 // mknodWhiteout creates the overlayfs whiteout (a 0:0 char device) at rel
 // inside root, creating parent directories as needed (the whited-out path's
-// parent may only exist in a lower layer).
+// parent may only exist in a lower layer). Any pre-existing parent directory's
+// mtime is restored so FinalizeLayer does not introduce cross-node mtime drift
+// for deterministic EROFS/VMDK layer builds.
 func mknodWhiteout(root *os.Root, rel string) error {
 	dir, base := filepath.Dir(rel), filepath.Base(rel)
+	savedDir, savedTS, hasSaved := snapshotDeepestExistingDirTime(root, dir)
+	if hasSaved {
+		defer restoreDirTime(root, savedDir, savedTS)
+	}
 	if dir != "." {
 		if err := root.MkdirAll(dir, 0o755); err != nil {
 			return err
@@ -324,6 +362,10 @@ func mknodWhiteout(root *os.Root, rel string) error {
 
 // setOpaque marks the directory rel inside root as overlayfs-opaque.
 func setOpaque(root *os.Root, rel string) error {
+	savedDir, savedTS, hasSaved := snapshotDeepestExistingDirTime(root, rel)
+	if hasSaved {
+		defer restoreDirTime(root, savedDir, savedTS)
+	}
 	if err := root.MkdirAll(rel, 0o755); err != nil {
 		return err
 	}

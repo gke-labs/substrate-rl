@@ -162,6 +162,29 @@ func cacheModeFor(sandboxClass string) cacheMode {
 	}
 }
 
+const firecrackerAssetName = "firecracker"
+
+func isFirecrackerRuntime(rec *sandboxAssetsRecord) bool {
+	if rec == nil || atev1.SandboxClass(rec.SandboxClass) != atev1.SandboxClassMicroVM {
+		return false
+	}
+	_, ok := rec.Assets[firecrackerAssetName]
+	return ok
+}
+
+// cacheModeForRuntime hard-links shared Firecracker snapshots so MAP_PRIVATE
+// restores share one memory-ranges inode across golden clones, while CHV keeps
+// private copies for in-place config.json rewrites.
+func cacheModeForRuntime(rec *sandboxAssetsRecord) cacheMode {
+	if isFirecrackerRuntime(rec) {
+		return cacheModeLink
+	}
+	if rec == nil {
+		return cacheModeOff
+	}
+	return cacheModeFor(rec.SandboxClass)
+}
+
 // snapshotCacheMode returns the cache mode for a restore's durable
 // snapshot: classMode when the control plane declared the snapshot shared,
 // cacheModeOff otherwise, which covers private snapshots and a caller that

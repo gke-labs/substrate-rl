@@ -96,6 +96,8 @@ type OverlaySpec struct {
 	// each at the volume's bundle-local mount point, which the OCI spec binds
 	// into the container.
 	ImageVolumes []ImageVolumeOverlay `json:"imageVolumes,omitempty"`
+	// VMDK describes the flattened read-only EROFS VMDK image for Firecracker.
+	VMDK *VMDKSpec `json:"vmdk,omitempty"`
 }
 
 // ImageVolumeOverlay is one image volume's contents.
@@ -112,6 +114,24 @@ type ImageVolumeOverlay struct {
 	LeaseID     string   `json:"leaseID,omitempty"`
 	LowerDirs   []string `json:"lowerDirs,omitempty"`
 	StoreLayers []string `json:"layers,omitempty"`
+	// VMDK describes the flattened read-only EROFS VMDK image for Firecracker.
+	VMDK *VMDKSpec `json:"vmdk,omitempty"`
+}
+
+// VMDKSpec describes a flattened read-only EROFS VMDK assembled from cached layers.
+type VMDKSpec struct {
+	// Key is the cache key under <cacheRoot>/vmdk/<Key>/, rooted by GC.
+	Key string `json:"key"`
+	// Path is the absolute path to image.vmdk in a flat directory of direct-child extents.
+	Path string `json:"path"`
+	// ManifestDigest is "sha256:<hex>" over fsmeta.erofs and ordered layer extents.
+	ManifestDigest string `json:"manifestDigest"`
+	// FSMetaDigest is "sha256:<hex>" of fsmeta.erofs.
+	FSMetaDigest string `json:"fsMetaDigest"`
+	// LayerDigests are ordered "sha256:<hex>" digests of each layer-<hex>.erofs extent.
+	LayerDigests []string `json:"layerDigests,omitempty"`
+	// TotalSectors is the virtual disk size in 512-byte sectors.
+	TotalSectors uint64 `json:"totalSectors"`
 }
 
 // Spec versions. On disk, an image records either its Store layers or, when

@@ -38,16 +38,20 @@ spec:
         has(v.assets) && size(v.assets) > 0 &&
         v.assets.all(arch, 'gvisor' in v.assets[arch]))
     message: "a gvisor SandboxConfig must define a 'gvisor' (release tarball) asset for every architecture of every version under spec.versions[].assets"
-  # The micro-VM (cloud-hypervisor) runtime needs its asset set for every
-  # architecture it advertises.
+  # A microvm version uses either the Cloud Hypervisor or Firecracker asset set.
   - expression: >-
       object.spec.sandboxClass != 'microvm' ||
       object.spec.versions.all(v,
         has(v.assets) && size(v.assets) > 0 &&
         v.assets.all(arch,
-          ['cloud-hypervisor', 'virtiofsd', 'kata-kernel', 'kata-image']
-            .all(name, name in v.assets[arch])))
-    message: "a microvm SandboxConfig must define cloud-hypervisor, virtiofsd, kata-kernel, and kata-image assets for every architecture of every version under spec.versions[].assets"
+          (['cloud-hypervisor', 'virtiofsd', 'kata-kernel', 'kata-image']
+              .all(name, name in v.assets[arch]) &&
+            !('firecracker' in v.assets[arch])) ||
+          (['firecracker', 'kata-kernel', 'kata-image']
+              .all(name, name in v.assets[arch]) &&
+            !('cloud-hypervisor' in v.assets[arch]) &&
+            !('virtiofsd' in v.assets[arch]))))
+    message: "a microvm SandboxConfig must define either (cloud-hypervisor, virtiofsd, kata-kernel, kata-image) or (firecracker, kata-kernel, kata-image) assets without mixing runtimes for every architecture of every version under spec.versions[].assets"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

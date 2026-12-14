@@ -220,8 +220,10 @@ type Store struct {
 	// which recordRequest treats as a no-op.
 	requests metric.Int64Counter
 
-	imageSF singleflight.Group
-	layerSF singleflight.Group
+	imageSF      singleflight.Group
+	layerSF      singleflight.Group
+	erofsLayerSF singleflight.Group
+	vmdkSF       singleflight.Group
 
 	// evictMu serializes EvictUnused passes (concurrent passes would fight
 	// over the same candidates for no benefit).
@@ -425,15 +427,20 @@ func (s *Store) sweepTempDirs() error {
 		// ".tmp-": an unpack in flight at crash. ".rm-": a layer retirement
 		// renamed aside but not yet removed. Either way, unreferenced
 		// garbage.
-		if !strings.HasPrefix(e.Name(), ".tmp-") && !strings.HasPrefix(e.Name(), retiredPrefix) {
+		if strings.HasPrefix(e.Name(), ".tmp-") || strings.HasPrefix(e.Name(), retiredPrefix) {
+			p := filepath.Join(s.layersDir(), e.Name())
+			slog.Info("Image cache sweeping orphaned layer dir", slog.String("dir", e.Name()))
+			if err := RemoveAllWritable(p); err != nil {
+				return fmt.Errorf("while sweeping orphaned layer dir %q: %w", p, err)
+			}
+			swept++
 			continue
 		}
-		p := filepath.Join(s.layersDir(), e.Name())
-		slog.Info("Image cache sweeping orphaned layer dir", slog.String("dir", e.Name()))
-		if err := RemoveAllWritable(p); err != nil {
-			return fmt.Errorf("while sweeping orphaned layer dir %q: %w", p, err)
+		if e.IsDir() && isLayerDirName(e.Name()) {
+			if err := sweepLayerEROFSTempFiles(filepath.Join(s.layersDir(), e.Name())); err != nil {
+				return err
+			}
 		}
-		swept++
 	}
 	if swept > 0 {
 		slog.Info("Image cache startup sweep removed orphaned layer dirs", slog.Int("count", swept))
@@ -453,6 +460,9 @@ func (s *Store) sweepTempDirs() error {
 		if err := os.Remove(p); err != nil {
 			return fmt.Errorf("while sweeping orphaned manifest temp file %q: %w", p, err)
 		}
+	}
+	if err := s.sweepVMDKTempDirs(); err != nil {
+		return err
 	}
 	return nil
 }
