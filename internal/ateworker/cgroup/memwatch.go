@@ -54,6 +54,11 @@ type MemoryWatchConfig struct {
 	// (page cache tree nodes, buffer heads), and reclaim frees it the same way,
 	// so counting it can kill a guest whose RAM is full while it writes to disk.
 	ExcludeReclaimableSlab bool
+	// SkipStallKill kills only for going over the limit, never for stalling
+	// near it. For VMMs whose guest RAM is fixed: a guest that has filled its
+	// RAM sits at the limit, and its disk writes stall on reclaiming the
+	// VMM's own host page cache, which is not memory the guest can grow.
+	SkipStallKill bool
 }
 
 // MemoryWatch decides when a cgroup with memory.high at its limit is stuck
@@ -112,7 +117,7 @@ func (w *MemoryWatch) Check(dir string, limit uint64, now time.Time) (bool, uint
 	if used > limit+min(limit/16, memoryOvershootMax) {
 		return true, current, nil
 	}
-	if used < limit-limit/16 {
+	if used < limit-limit/16 || w.cfg.SkipStallKill {
 		w.samples = w.samples[:0]
 		return false, current, nil
 	}

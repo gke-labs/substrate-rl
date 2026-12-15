@@ -293,3 +293,35 @@ func TestMemoryWatchExcludeReclaimableSlab(t *testing.T) {
 }
 
 var fcLikeConfig = MemoryWatchConfig{IncludeMappedFilePages: true, ExcludeReclaimableSlab: true}
+
+// A guest that has filled its fixed RAM stalls at the limit while its disk
+// writes reclaim the VMM's host page cache. SkipStallKill keeps it alive, and
+// still kills it for going over.
+func TestMemoryWatchSkipStallKill(t *testing.T) {
+	const limit = 256 << 20
+	dir := t.TempDir()
+	start := time.Now()
+	write := func(current, stallMs uint64) {
+		writeCgroupFiles(t, dir, map[string]string{
+			"memory.events.local": fmt.Sprintf("low 0\nhigh %d\nmax 0\noom 0\noom_kill 0\n", stallMs),
+			"memory.current":      fmt.Sprint(current),
+			"memory.stat":         memoryStat(current, 0),
+			"memory.pressure":     fmt.Sprintf("some avg10=0.00 avg60=0.00 avg300=0.00 total=%d\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n", stallMs*1000),
+		})
+	}
+	stalling, skipping := NewMemoryWatch(MemoryWatchConfig{}), NewMemoryWatch(MemoryWatchConfig{SkipStallKill: true})
+	var stalledKill, skippedKill bool
+	for i, ms := range []uint64{0, 400, 900} {
+		write(limit-1<<20, ms)
+		now := start.Add(time.Duration(i) * 500 * time.Millisecond)
+		stalledKill, _, _ = stalling.Check(dir, limit, now)
+		skippedKill, _, _ = skipping.Check(dir, limit, now)
+	}
+	if !stalledKill || skippedKill {
+		t.Errorf("stalled at the limit: default kill = %v, SkipStallKill kill = %v, want true, false", stalledKill, skippedKill)
+	}
+	write(limit+limit/16+1, 900)
+	if got, _, err := skipping.Check(dir, limit, start.Add(2*time.Second)); err != nil || !got {
+		t.Errorf("SkipStallKill over the limit: Check() = %v, %v, want true", got, err)
+	}
+}
