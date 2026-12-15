@@ -605,6 +605,7 @@ REPORT_PROSE_COLS = {
     "Absorbed by upstream": (2, 3),
     "Dropped by decision": (2,),
     "Carried Over": (4, 5),
+    "API Changes": (1, 4),
 }
 REPORT_MAX_CELL = 120
 REPORT_MAX_NOTE = 240
@@ -2379,8 +2380,12 @@ def cmd_report(args):
     5. Carried Over: table covering every commit in Active stack in order
        (Change, Previous fork commit, Commit, Maintainer, Action needed,
        Validation).
-    6. Active stack: verbatim snapshot of the ledger's Divergences table.
-    7. Additional Notes: free-form notes, helper flags, and overflow
+    6. API Changes: table of state, schema, and API divergences vs the new
+       base (Type, Summary, Target, Origin, Final verdict), sorted breaking ->
+       addition -> trivial. Unchanged addition verdicts carry forward from the
+       previous checkpoint report; new and breaking items get **FILL IN**.
+    7. Active stack: verbatim snapshot of the ledger's Divergences table.
+    8. Additional Notes: free-form notes, helper flags, and overflow
        detail linked from above.
 
     Quirks:
@@ -2514,7 +2519,49 @@ def cmd_report(args):
 
     stack_block = p["stack_lines"] + ([""] + p["stack_notes"] if p["stack_notes"] else [])
 
-    note_lines = []
+    api_change_lines, carried_api_notes, api_changes_digests = [], [], ""
+    api_upstream_line = "not run (empty stack)"
+    if args.no_upstream_main and args.upstream_main is not None:
+        die("pass either --upstream-main or --no-upstream-main, not both")
+    upstream_arg = None if args.no_upstream_main else (args.upstream_main or "AUTO")
+    if p["actual"]:
+        tools_dir = os.path.dirname(os.path.abspath(__file__))
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from api_audit import __main__ as api_audit_cli, audit as api_audit_mod
+
+        prev_verdicts, prev_manual, prev_notes = {}, [], {}
+        prev_ref = plan.get("version")
+        if prev_ref:
+            prev_ledger = git("show", f"{prev_ref}:{plan['ledger']}", check=False)
+            prev_rows = ledger_tables(prev_ledger).get(CHECKPOINTS_TABLE, (None, []))[1] if prev_ledger else []
+            if prev_rows and len(prev_rows[0][0]) >= 5:
+                m_link = REPORT_LINK.fullmatch(prev_rows[0][0][4].strip())
+                if m_link:
+                    prev_rel = os.path.join(os.path.dirname(plan["ledger"]), m_link.group(1))
+                    prev_rep = git("show", f"{prev_ref}:{prev_rel}", check=False)
+                    if prev_rep:
+                        prev_verdicts, prev_manual, prev_notes = api_audit_mod.parse_checkpoint_api_changes(prev_rep)
+
+        audit_data = api_audit_cli.run_scan(
+            base=plan["new_base"],
+            target=p["actual"][-1],
+            upstream_main=upstream_arg,
+            ledger_text=p["text"],
+        )
+        api_change_lines, carried_api_notes = api_audit_mod.render_checkpoint_api_rows(
+            audit_data, prev_verdicts, prev_manual, prev_notes, commit_url=p["commit_url"]
+        )
+        api_changes_digests = api_audit_mod.render_digest_comment(audit_data["findings"])
+        if audit_data["upstream_sha"]:
+            api_upstream_line = (
+                f"checked against `{audit_data['upstream_ref']}` "
+                + f"({commit_link(audit_data['upstream_sha'], api_audit_mod.UPSTREAM_COMMIT_URL)})"
+            )
+        else:
+            api_upstream_line = "not checked (`--no-upstream-main`)"
+
+    note_lines = list(carried_api_notes)
     for line in flags:
         note_lines.append(f"- Ledger {line}: soft for over a month. {FILL_IN}")
     for entry in plan["new"]:
@@ -2551,13 +2598,16 @@ def cmd_report(args):
         "verify_rebase": verify_line,
         "build_check": build_line,
         "tests": FILL_IN,
+        "api_upstream_check": api_upstream_line,
         "absorbed": "\n".join(absorbed_lines),
         "dropped": "\n".join(dropped_lines),
         "carried": "\n".join(carried_lines),
+        "api_changes_digests": api_changes_digests,
+        "api_changes": "\n".join(api_change_lines),
         "active_stack": "\n".join(stack_block),
         "notes": "\n".join(note_lines) or "- None.",
     }
-    for key in ("absorbed", "dropped", "carried", "active_stack"):
+    for key in ("absorbed", "dropped", "carried", "api_changes_digests", "api_changes", "active_stack"):
         value = fields.pop(key)
         rendered = rendered.replace("{{" + key + "}}\n", (value + "\n") if value else "")
     for key, value in fields.items():
@@ -2938,6 +2988,14 @@ def main():
     p = add("report", cmd_report)
     p.add_argument("--date", help="the checkpoint's date, YYYY-MM-DD; default today")
     p.add_argument("--overwrite", action="store_true", help="write the report again, losing edits made to it")
+    p.add_argument(
+        "--upstream-main", nargs="?", const="AUTO", default=None, metavar="REF",
+        help="upstream main ref for ## API Changes collision checks (default: auto-detect; fails if missing)",
+    )
+    p.add_argument(
+        "--no-upstream-main", action="store_true",
+        help="skip upstream main collision checks in ## API Changes (records 'not checked' in Validation)",
+    )
     p.set_defaults(func=cmd_report)
 
     p = add("seal", cmd_seal)

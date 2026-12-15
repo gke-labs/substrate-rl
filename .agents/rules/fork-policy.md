@@ -15,6 +15,7 @@ gke-labs/substrate-rl is a soft fork of [agent-substrate/substrate](https://gith
 - Never edit [`_fork/divergence.md`](../../_fork/divergence.md) on regular PRs. Only checkpoints write `Divergences`, `Base`, and `Checkpoints`.
 - Fill out `## Fork Ledger Metadata (Required)` (`Kind`, `Upstream`, `Depends on`, `Notes`, and optional `Maintainer` / `Description`) in the PR description. CI validates it via `python3 _fork/tools/checkpoint.py parse-pr-meta`, mirrors `Kind` to a `kind/*` label, and applies `checkpoint/pending`.
 - To fix or update a change already in `Divergences` or an earlier pending PR on `dev`, set `Kind: follow-up` and name that single target (8-char commit hash or `#N`) in `Depends on`. To add an upstream PR link for a merged PR that has not been checkpointed yet, edit `- **Upstream:**` directly in that PR's GitHub description.
+- CI fails if a PR has Postgres migration or `pkg/postgressetup/setup.sql` findings without ``- [x] `fork-pg-migration`: <reason>``, or any other `breaking`/`addition` API or schema findings (protobufs, CRDs/CEL, `model.fga`, snapshot formats, preview gates, CLI flags, or dataplane/router/validation headers or flags) without ``- [x] `api-schema-divergence`: <changelog summary>``. `trivial` edits stay silent. Run `python3 _fork/tools/api_audit scan --pr` locally to check a PR's change type.
 - Keep each PR to one Kind. `fork ops` is what the fork needs in order to exist, and `soft` and `hard` are features. A fork ops change must not depend on a feature.
 - Never add AI co-author trailers, and never sign off the DCO for a human.
 - In fork Markdown files (`_fork/`), format every commit hash mention as an 8-character backticked link to the full commit URL (``[`2dc9ec5b`](https://github.com/gke-labs/substrate-rl/commit/<full>)``), except `Depends on` cells which use bare backticked 8-character hashes matching `Commit(s)`, and link every `substrate#N` reference as `[substrate#N](https://github.com/agent-substrate/substrate/pull/N)`.
@@ -38,4 +39,5 @@ gke-labs/substrate-rl is a soft fork of [agent-substrate/substrate](https://gith
 ## Skills
 
 - [`fork-checkpoint`](../skills/fork-checkpoint/SKILL.md): the agent's side of a checkpoint.
+- [`fork-api-audit`](../skills/fork-api-audit/SKILL.md): auditing PR or checkpoint state, schema, and API divergences (`api_audit` + independent diff review) and vetting the checkpoint report's `## API Changes` table.
 - [`fork-upstream-pr`](../skills/fork-upstream-pr/SKILL.md): preparing a local branch for an upstream PR.

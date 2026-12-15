@@ -416,7 +416,7 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(len(carried_rows), len(active_rows))
         self.assertEqual(active, ledger_div)
         for heading in ("Validation", "Absorbed by upstream", "Dropped by decision",
-                        "Carried Over", "Active stack", "Additional Notes"):
+                        "Carried Over", "API Changes", "Active stack", "Additional Notes"):
             self.assertIn(f"\n## {heading}\n", report)
 
         # Unlinked substrate#N mentions inside a linked report fail verify-ledger.
@@ -1472,6 +1472,111 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertIn("SUSPICIOUS", out)
         self.assertIn("_fork/checkpoints/README.md", out)
+
+    def test_api_changes_carry_forward_and_footnotes(self):
+        repo = self.repo
+        # Add an API-touching PR on dev (preview gate + trivial router file).
+        repo.git("checkout", "-q", "dev")
+        ledger_txt = repo.read(LEDGER)
+        q_hdr = f"| PR | {COLUMNS} |\n{SEPARATOR}\n"
+        row_20 = f"| #20 | Preview alpha | soft | {TODAY} | N/A | N/A | @ann | Adds alpha gate |\n"
+        repo.dev = repo.commit("feat: add alpha gate (#20)", {
+            "internal/preview/preview.go": 'package preview\ntype Gate string\nconst (\n\tGateAlpha Gate = "Alpha"\n)\n',
+            "cmd/atenet/internal/router/xds.go": "package router\n// internal tweak\n",
+            LEDGER: ledger_txt.replace(q_hdr, q_hdr + row_20, 1),
+        })
+
+        # Checkpoint 1: generates ## API Changes, confirms gate:Alpha with [2], adds manual rows + footnotes.
+        path, plan, _ = repo.plan()
+        repo.place_bump(path, plan)
+        self.assertEqual(repo.regroup()[0], 0)
+        self.assertEqual(repo.helper("report", "--date", "2026-06-08")[0], 0)
+        rep1_path = "_fork/checkpoints/2026-06-08-substrate-1.0.md"
+        rep1 = repo.read(rep1_path)
+        self.assertIn("`gate:Alpha`", rep1)
+        self.assertIn("`contract:cmd/atenet/internal/router`", rep1)
+        self.assertIn("- API upstream check: checked against `upstream-main`", rep1)
+        self.assertIn("<!-- api-audit-digests:", rep1)
+
+        # --no-upstream-main records 'not checked' explicitly, and missing upstream ref fails closed.
+        self.assertEqual(repo.helper("report", "--date", "2026-06-08", "--overwrite", "--no-upstream-main")[0], 0)
+        self.assertIn("- API upstream check: not checked (`--no-upstream-main`)", repo.read(rep1_path))
+        up_sha = repo.git("rev-parse", "upstream-main")
+        repo.git("branch", "-D", "upstream-main")
+        fail_status, fail_out = repo.helper("report", "--date", "2026-06-08", "--overwrite")
+        self.assertNotEqual(fail_status, 0)
+        self.assertIn("could not detect an upstream main ref", fail_out)
+        repo.git("branch", "upstream-main", up_sha)
+        self.assertEqual(repo.helper("report", "--date", "2026-06-08", "--overwrite")[0], 0)
+        rep1 = repo.read(rep1_path)
+
+        rep1 = rep1.replace("- Status: draft", "- Status: finalized", 1)
+        rep1 = re.sub(
+            r"(\| addition \| Added preview gate `Alpha` \| `gate:Alpha` \| [^|]+ \| )\*\*FILL IN\*\* \|",
+            r"\1Accepted for 1.0 [2]. |",
+            rep1,
+        )
+        rep1 = rep1.replace(
+            "\n## Active stack",
+            "| breaking | Legacy breaking manual item | `manual:old-break` | @ann | Accepted once. |\n"
+            + "| addition | Manual behavioral divergence | `manual:body-replay` | @ann | Accepted manually [1]. |\n"
+            + "| trivial | Benign manual note | `manual:benign` | @ann | Trivial. |\n\n## Active stack",
+            1,
+        )
+        rep1 = rep1.replace(
+            "## Additional Notes\n\n",
+            "## Additional Notes\n\n- [1]: Manual note carried across checkpoints.\n- [2]: Alpha note carried across checkpoints.\n",
+            1,
+        )
+        rep1 = rep1.replace("**FILL IN**", "Checked.")
+        repo.write(rep1_path, rep1)
+        status, out = repo.helper("seal")
+        self.assertEqual(status, 0, out)
+        cp1_tip = repo.git("rev-parse", "HEAD")
+        repo.git("branch", "-f", "substrate-1.0", cp1_tip)
+        repo.git("branch", "-f", "dev", cp1_tip)
+
+        # Add a second PR on dev introducing GateBeta while keeping GateAlpha.
+        repo.git("checkout", "-q", "dev")
+        ledger_cp1 = repo.read(LEDGER)
+        row_21 = f"| #21 | Preview beta | soft | {TODAY} | N/A | N/A | @ann | Adds beta gate |\n"
+        repo.dev = repo.commit("feat: add beta gate (#21)", {
+            "internal/preview/preview.go": 'package preview\ntype Gate string\nconst (\n\tGateAlpha Gate = "Alpha"\n\tGateBeta Gate = "Beta"\n)\n',
+            LEDGER: ledger_cp1.replace(q_hdr, q_hdr + row_21, 1),
+        })
+
+        # Checkpoint 2: carries forward gate:Alpha + manual:body-replay verdicts and renumbers footnotes [1], [2].
+        repo.plan()
+        status, out = repo.helper("regroup", "--branch", "preview2")
+        self.assertEqual(status, 0, out)
+        status, out = repo.helper("report", "--date", "2026-06-09")
+        self.assertEqual(status, 0, out)
+        rep2_path = "_fork/checkpoints/2026-06-09-substrate-1.0.md"
+        rep2 = repo.read(rep2_path)
+        api_sec = rep2.split("## API Changes")[1].split("## Active stack")[0]
+        api_rows = [l for l in api_sec.splitlines() if l.startswith("| ")][2:]
+        self.assertEqual(
+            [r.split("|")[1].strip() for r in api_rows],
+            ["breaking", "addition", "addition", "addition", "trivial", "trivial"],
+        )
+        by_target = {r.split("|")[3].strip().strip("`"): [c.strip() for c in r.split("|")[1:-1]] for r in api_rows}
+        self.assertEqual(by_target["manual:old-break"][4], "**FILL IN**")
+        self.assertEqual(by_target["gate:Alpha"][4], "Accepted for 1.0 [1].")
+        self.assertEqual(by_target["gate:Beta"][4], "**FILL IN**")
+        self.assertEqual(by_target["manual:body-replay"][4], "Accepted manually [2].")
+        self.assertEqual(by_target["contract:cmd/atenet/internal/router"][4], "Trivial.")
+        self.assertEqual(by_target["manual:benign"][4], "Trivial.")
+        notes_sec = rep2.split("## Additional Notes")[1]
+        self.assertIn("- [1]: Alpha note carried across checkpoints.", notes_sec)
+        self.assertIn("- [2]: Manual note carried across checkpoints.", notes_sec)
+
+        # Filling remaining placeholders and sealing passes verify-ledger --tidy with zero footnote errors.
+        rep2 = rep2.replace("- Status: draft", "- Status: finalized", 1).replace("**FILL IN**", "Checked.")
+        repo.write(rep2_path, rep2)
+        status, out = repo.helper("seal")
+        self.assertEqual(status, 0, out)
+        status, out = repo.helper("verify-ledger", "--tidy", "--base", "v1.0")
+        self.assertEqual(status, 0, out)
 
 
 if __name__ == "__main__":

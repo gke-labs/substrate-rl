@@ -48,6 +48,7 @@ export async function runScript(script, { github, context, cwd, env }) {
   const summary = {
     addHeading: () => summary,
     addTable: () => summary,
+    addRaw: () => summary,
     write: async () => summary,
   };
   const core = {

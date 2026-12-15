@@ -138,16 +138,16 @@ Check the result:
 
 - When it fails: fix the commit it names, in that commit, and run `check` again until it passes. `report` records the failure under `Carried Over` (in that row's `Validation` column), where you add the fix and confirmation.
 - Run the arm64 build too: `check --command 'GOARCH=arm64 go build ./...'`.
-- Then run the unit tests of the touched packages, `hack/verify/boilerplate.sh`, and `hack/verify/proto-breaking.sh`.
+- Then run the unit tests of the touched packages, `hack/verify/boilerplate.sh`, and `hack/verify/proto-breaking.sh`. `report` also populates `## API Changes` via `api_audit`; follow the `fork-api-audit` skill's independent diff review to catch behavioral breakages static scanning misses before sealing.
 - A full build is slow. For a dry run you may skip this step. Say so in the report.
 
 ### 5. Write the report
 
 ```bash
-python3 _fork/tools/checkpoint.py report
+python3 _fork/tools/checkpoint.py report [--upstream-main <ref> | --no-upstream-main]
 ```
 
-See `python3 _fork/tools/checkpoint.py report --help`, [`_fork/checkpoints/TEMPLATE.md`](../../../_fork/checkpoints/TEMPLATE.md), and [`_fork/checkpoints/README.md`](../../../_fork/checkpoints/README.md) for output path, schema, brevity targets, and `--overwrite`. Keep the report rigid and terse — it is an audit record, not a file-by-file changelog; surface full context and tradeoffs in conversation with the maintainer. Keep prose table cells to one short phrase or sentence (target 120 visible chars; do not repeat repo-wide build/test details from `Validation`). Move row overflow into flat, single-level `- [n]: ...` lines (1–2 sentences, target 240 visible chars) in `Additional Notes` referenced via `[n]` from `Absorbed by upstream`, `Dropped by decision`, or `Carried Over` — no `###` subheadings, nested bullets, or `<a id>` / `[details](#...)` anchors. Unnumbered bullets in `Additional Notes` are only for report-wide items tied to no single row. Format commit hashes as 8-character backticked links to the full commit URL (``[`<8-char>`](.../commit/<full>)``), and link every `substrate#N` mention as `[substrate#N](https://github.com/agent-substrate/substrate/pull/N)`. Never assert the maintainer confirmed an item until they actually have.
+`report` checks `## API Changes` against upstream `main` by default (auto-detecting `upstream/main`, `origin/upstream-main`, or `upstream-main` and recording the checked ref under `## Validation`; it fails closed if no ref is found unless `--no-upstream-main` is passed for an offline dry run). See `python3 _fork/tools/checkpoint.py report --help`, [`_fork/checkpoints/TEMPLATE.md`](../../../_fork/checkpoints/TEMPLATE.md), and [`_fork/checkpoints/README.md`](../../../_fork/checkpoints/README.md) for output path, schema, brevity targets, and `--overwrite`. Keep the report rigid and terse: it is an audit record, not a file-by-file changelog; surface full context and tradeoffs in conversation with the maintainer. Keep prose table cells to one short phrase or sentence (target 120 visible chars; do not repeat repo-wide build/test details from `Validation`). Move row overflow into flat, single-level `- [n]: ...` lines (1 to 2 sentences, target 240 visible chars) in `Additional Notes` referenced via `[n]` from `Absorbed by upstream`, `Dropped by decision`, `Carried Over`, or `API Changes`; no `###` subheadings, nested bullets, or `<a id>` / `[details](#...)` anchors. Unnumbered bullets in `Additional Notes` are only for report-wide items tied to no single row. Format commit hashes as 8-character backticked links to the full commit URL (``[`<8-char>`](.../commit/<full>)``), and link every `substrate#N` mention as `[substrate#N](https://github.com/agent-substrate/substrate/pull/N)`. Never assert the maintainer confirmed an item until they actually have.
 
 Check the result, and fill in every place marked `**FILL IN**`:
 
@@ -156,8 +156,9 @@ Check the result, and fill in every place marked `**FILL IN**`:
 - Absorbed by upstream: tighten `Changes in upstream` to one short line (cite a `[n]` note in `Additional Notes` if longer), and set `Final verdict`.
 - Dropped by decision: verify each item has the maintainer's `Reason`. If one has none, stop and ask.
 - Carried Over: lists every commit in `Active stack` in order with its `Maintainer`. Leave `Action needed` as `None.` when nothing was required; keep conflict resolutions and build fixes to one short line citing a `[n]` note only for logic changes, follow-up risks, or adjusted checks.
+- API Changes: sorted `breaking` -> `addition` -> `trivial`. Prior `addition` verdicts carry forward only when the finding's content digest is unchanged; new, modified, and `breaking` items start as `**FILL IN**`. Follow `fork-api-audit` step 2 to add any behavioral divergences static scanning missed (`manual:<slug>`) and confirm verdicts with the maintainer (leave `**FILL IN**` until confirmed).
 - Active stack: leave as the verbatim snapshot of the ledger's `Divergences` table (do not add columns; keep its own table notes right under `Active stack`).
-- Additional Notes: flat `- [n]: ...` footnotes referenced from the three tables above, plus unnumbered bullets strictly for report-wide notes and helper flags (`UNPLACED`, `SUSPICIOUS`, soft rows over a month, unapplied ledger-only follow-ups, dropped dependencies, `verify-rebase` failures). Use `- None.` if empty.
+- Additional Notes: flat `- [n]: ...` footnotes referenced from the four tables above, plus unnumbered bullets strictly for report-wide notes and helper flags (`UNPLACED`, `SUSPICIOUS`, soft rows over a month, unapplied ledger-only follow-ups, dropped dependencies, `verify-rebase` failures). Use `- None.` if empty.
 
 Do not run `report` again after you filled it in. It refuses, because it would lose your text.
 
@@ -188,7 +189,7 @@ Check the result. This is the longest check, and the helper's own `verify-ledger
 
 When the ledger or the report is wrong, edit it, run `git commit -a --amend --no-edit`, and run `verify-ledger --tidy --base <new base>` until it passes. That changes no hash below the checkpoint commit. If you amended a commit below it, run `seal` again: it puts the new hashes in the ledger and in the report.
 
-Tell the maintainer the preview branch and its hash, where the report is, and each item that needs them: every absorbed change to confirm, every drop, and every flag. Give them the exact command to run once verdicts are confirmed and CI looks good: `python3 _fork/tools/checkpoint.py sign-off <preview-branch>` (when `dev` shares a version branch's tip, sign only the version branch and reset `dev` to match). Then stop. The maintainer pushes the preview branch so CI runs on it, and decides.
+Tell the maintainer the preview branch and its hash, where the report is, and each item that needs them: every absorbed change to confirm, every drop, every flag, and every `**FILL IN**` or `breaking` row under `## API Changes`. Give them the exact command to run once verdicts are confirmed and CI looks good: `python3 _fork/tools/checkpoint.py sign-off <preview-branch>` (when `dev` shares a version branch's tip, sign only the version branch and reset `dev` to match). Then stop. The maintainer pushes the preview branch so CI runs on it, and decides.
 
 ## Commit cases
 
