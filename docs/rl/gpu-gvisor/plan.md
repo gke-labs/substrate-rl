@@ -259,10 +259,11 @@ its files across a suspend, not its CUDA state.
 
 - A GPU actor suspends at `ROOTFS` (or `VOLUMES`) fidelity. On resume the
   process starts again and the workload loads its GPU state again. Phase 1
-  needs no more code for this. It is expected to work and is not run yet with
-  a live CUDA context (GPU-3.9).
+  needs no more code for this. The 2026-12-14 run on L4 proves it with a live
+  CUDA context (GPU-3.9).
 - A memory suspend of a process with a live CUDA context fails and the actor
-  crashes. The control plane cannot see if a context is open. Phase 2 gives
+  crashes. The 2026-12-14 run shows this: the actor is `CRASHED`, the worker
+  pod stays up, and the next actor gets a clean GPU. The control plane cannot see if a context is open. Phase 2 gives
   the template a GPU count. Phase 3 adds the admission rule: a GPU template
   that asks for memory fidelity is rejected, for its suspends and for its
   golden snapshot. A GPU template sets `preferredFidelity: ROOTFS` or
@@ -334,9 +335,36 @@ Phase 1, 2026-12-11, PR [#33](https://github.com/gke-labs/substrate-rl/pull/33):
   test cluster runs an upstream control plane), the `nvidia.com/gpu` taint was
   removed from the node by hand, and `/state` was called from inside the
   actor.
-- Not run on a cluster: the gate plumbing from the controller, suspend and
-  resume of a live CUDA context, more than one GPU in a pod, and L4 (out of
-  stock in us-central1 on that day).
+- Not run on that day: the gate plumbing from the controller, suspend and
+  resume of a live CUDA context, and L4 (out of stock in us-central1). The
+  second run below covers them.
+
+Phase 1, 2026-12-14, head `005e14589` of #33, run by @sunnylovestiramisu
+([report](https://github.com/gke-labs/substrate-rl/pull/33#issuecomment-7724786644)):
+
+| Item | Value |
+| :--- | :--- |
+| Node | GKE, g2-standard-8, 1x NVIDIA L4, `nvidia.com/gpu` taint in place |
+| NVIDIA driver | 580.178.04 |
+| `runsc` | `v8` of `gvisor-default` (nightly 2026-12-02) |
+| Control plane | This branch, unmodified. `atecontroller` runs with `--preview=ActorGPUs` |
+
+- The e2e suite passes as Go tests through the router, with
+  `E2E_GPU_REQUIRED=true` and the CUDA step: `TestWorkerPoolGPUAdmission` and
+  `TestGPUActor`. The only manual step is an allow list entry on
+  `atenet-router` for the test client.
+- The controller passes the gate to the worker, and `atelet` runs on the
+  tainted node.
+- `ROOTFS` suspend and resume with a live CUDA context works: new
+  `boot_nonce`, files intact, the GPU works after the resume.
+- A memory suspend with a live CUDA context fails. The actor is `CRASHED` and
+  the worker pod stays up.
+- A container mount at the driver root fails the actor start.
+- Two RL evaluation loops run through the `env-rl` Python SDK (RSI-bench and
+  MLE-bench images) with PyTorch, TensorFlow, XGBoost and CuPy.
+- Not run on a cluster: more than one GPU in a pod, a pool with more than one
+  replica, a driver root other than the default, a restore on another worker,
+  and a restore after the gate is turned off.
 
 ## Future work: CUDA state in snapshots
 
@@ -510,6 +538,15 @@ manual run of GPU-0.3 to GPU-0.5 to get numbers.
 - **Gate turned off with suspended GPU actors.** Their memory snapshots have
   `nvidia_gpu_count` and no worker reports it, so they cold boot with their
   files on a worker with no GPU. Not run.
+- **Gate turned on with old worker images.** `atecontroller` passes the gate
+  to the workers of each pool. A worker image that does not know the gate
+  stops at startup. The guide tells the operator to update each pool first.
+- **Memory restore on another GPU worker.** The snapshot records the GPU
+  count only, not the driver version, the GPU model or the device minor. A
+  memory restore of an actor with no open CUDA context on another worker, or
+  after a driver upgrade, is not run. Upstream plans to record the model and
+  the driver version (#752 design). Until then, such a restore is not
+  supported.
 - **Idle GPU workers.** A GPU worker holds its GPU with no actor on it. The
   pool size is the cost; scale-down of a GPU pool is not in this plan.
 - **Upstream direction.** The final API will differ from the interim one.
@@ -517,8 +554,8 @@ manual run of GPU-0.3 to GPU-0.5 to get numbers.
 ## Open decisions
 
 1. Interim API as described, or wait for upstream #752.
-2. First target GPU. The first run is on T4. L4 on G2, as in the example, is
-   still open.
+2. First target GPU. Decided by the runs: T4 (2026-12-11) and L4 on G2
+   (2026-12-14) both work.
 3. Whether a GPU template can opt in to memory fidelity when it holds no CUDA
    context at suspend (option C in
    [`cuda-checkpoint`: pros and cons](#cuda-checkpoint-pros-and-cons)), or

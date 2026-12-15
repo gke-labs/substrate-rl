@@ -22,8 +22,8 @@ when all of its rows are met.
 ## Phase 0: spike
 
 Phase 0 was not run as a separate step. GPU-0.2 is met by the phase 1 cluster
-run. GPU-0.1 is met in part: `v8` lists 580.178.04 (arm64 build), and `v7`
-has no command output. GPU-0.3 to GPU-0.5 are in
+runs. GPU-0.1 is met for `v8`: its bundle lists 580.178.04 (arm64 build), and
+the 2026-12-14 run uses that driver on `v8`. `v7` has no command output. GPU-0.3 to GPU-0.5 are in
 [Future work](#future-work-cuda-state-in-snapshots) and keep their IDs.
 
 | ID | Criterion | Evidence |
@@ -41,7 +41,7 @@ has no command output. GPU-0.3 to GPU-0.5 are in
 | GPU-1.4 | A `microvm` pool that requests `nvidia.com/gpu` is rejected at admission. | Validation test |
 | GPU-1.5 | The worker pod of a GPU pool is not privileged and has the same capability set as other gVisor workers. | Unit test on the pod spec |
 | GPU-1.6 | Each host path that the CDI spec mounts is inside the allowed roots; a spec with a path outside them is rejected. | Existing `cdiinject` tests still pass, plus one test through the new caller |
-| GPU-1.7 | The probe meets GPU-0.2 through the Substrate API, with no manual step. Not met yet: the 2026-12-11 run had manual steps (see the plan, Results so far). | Cluster run |
+| GPU-1.7 | The probe meets GPU-0.2 through the Substrate API, with no manual step. Met by the 2026-12-14 run (see the plan, Results so far); the 2026-12-11 run had manual steps. | Cluster run |
 | GPU-1.8 | A GPU worker registers a capacity of one actor, and a second actor on it is refused. | Unit test, plus a cluster run |
 | GPU-1.9 | The atelet DaemonSet tolerates the `nvidia.com/gpu` node taint. | Test on the manifest |
 | GPU-1.10 | A GPU worker reports `nvidia_gpu_count`. A memory snapshot with that attribute does not match a worker with no GPU or with another count. A worker with no GPU support reports no new attribute. | Unit tests |
@@ -63,7 +63,7 @@ has no command output. GPU-0.3 to GPU-0.5 are in
 
 | ID | Criterion | Evidence |
 | :--- | :--- | :--- |
-| GPU-3.9 | A GPU actor with `ROOTFS` fidelity suspends and resumes through the Substrate API. After the resume the probe reports the GPU, a new `boot_nonce` and `counter` 0, a bump works, and a file that the actor wrote before the suspend is present. | Cluster run |
+| GPU-3.9 | A GPU actor with `ROOTFS` fidelity suspends and resumes through the Substrate API. After the resume the probe reports the GPU, a new `boot_nonce` and `counter` 0, a bump works, and a file that the actor wrote before the suspend is present. Met by the 2026-12-14 run on L4. | Cluster run |
 | GPU-3.10 | A second suspend and resume of the same actor gives the same result. | Cluster run |
 | GPU-3.11 | Admission rejects a template that asks for a GPU and for memory fidelity, for suspends and for the golden snapshot. A GPU template with no `snapshotConfig` is rejected, because the default is `MEMORY`. A GPU template with `ROOTFS` or `VOLUMES` fidelity for its suspends, and the same for its golden snapshot or golden snapshots disabled, is accepted. | Validation test |
 | GPU-3.12 | A golden snapshot of a GPU template at `ROOTFS` fidelity is created, and an actor from it starts with a working GPU. | Cluster run |
@@ -81,7 +81,7 @@ has no command output. GPU-0.3 to GPU-0.5 are in
 
 | ID | Criterion | Evidence |
 | :--- | :--- | :--- |
-| GPU-5.1 | The e2e suite `internal/e2e/suites/gpu` passes on a cluster with a GPU node, with `E2E_GPU_REQUIRED=true` and the CUDA step on. The CUDA step includes the `ROOTFS` suspend and resume of GPU-3.9. | One passing run |
+| GPU-5.1 | The e2e suite `internal/e2e/suites/gpu` passes on a cluster with a GPU node, with `E2E_GPU_REQUIRED=true` and the CUDA step on. The CUDA step includes the `ROOTFS` suspend and resume of GPU-3.9. Met by the 2026-12-14 run on L4. | One passing run |
 | GPU-5.2 | Suspend time, resume time, and the time until the probe has its GPU buffer again, are recorded at `ROOTFS` fidelity for the default 256 MiB buffer. | Results file |
 
 ## Phase 6: documentation
