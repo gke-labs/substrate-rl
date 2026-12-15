@@ -551,6 +551,72 @@ manual run of GPU-0.3 to GPU-0.5 to get numbers.
   pool size is the cost; scale-down of a GPU pool is not in this plan.
 - **Upstream direction.** The final API will differ from the interim one.
 
+## NVIDIA design flags
+
+Points that we flag on the upstream device design, "Substrate: Devices across
+suspend and resume" (linked from upstream
+[#752](https://github.com/agent-substrate/substrate/issues/752)). They come
+from the runs in [Results so far](#results-so-far) and from the discussion in
+upstream [#4594](https://github.com/agent-substrate/substrate/issues/4594).
+They are input for a review of that design. Check each one against the
+current text of the design first: its author changes it at this time.
+
+What the upstream design does differently from this plan:
+
+- Workers get devices through Kubernetes Dynamic Resource Allocation (DRA):
+  `template.resourceClaims` on the WorkerPool. This plan uses the
+  `nvidia.com/gpu` extended resource of the device plugin.
+- A `DeviceProfile` resource carries the `runsc` flags and the attributes
+  that a snapshot depends on. The ActorTemplate names device requests for
+  each container.
+- Its phase 1 has the same result as phase 1 here: a GPU actor on gVisor that
+  keeps its files, not its memory, across a suspend.
+
+Answers from the author of the design (2026-12-15, in #4594):
+
+- No date. Phase 1 must be approved first.
+- The GPU e2e suite and the probe fixture of #33 are welcome upstream now.
+  The worker and `cdiinject` changes wait for `resourceClaims` and
+  `DeviceProfile`.
+- Upstream also uses no hooks on gVisor. It takes the mounts from the CDI
+  spec that the DRA driver writes, not from the driver mount of the device
+  plugin.
+- In the upstream prototype, a memory suspend with a live CUDA context works
+  when the worker passes `--cuda-checkpoint-path` to `runsc checkpoint` and
+  keeps the GPU device nodes out of the `_sandbox` spec. This is input for
+  [Future work](#future-work-cuda-state-in-snapshots).
+- A gated path on the extended resource until phase 1 lands: no answer yet.
+
+Flags with a run behind them:
+
+| # | Flag | Evidence |
+| :--- | :--- | :--- |
+| 1 | The node prerequisites fit the GPU Operator, not the default GKE install. The design needs the NVIDIA Container Toolkit and the NVIDIA DRA driver on the node. | The T4 and L4 runs use the default GKE install: device plugin, driver in `/usr/local/nvidia`, no toolkit. Not checked: the NVIDIA DRA driver on GKE GPU nodes. |
+| 2 | The appendix says that `runsc` runs `nvidia-cdi-hook` from the node toolkit. The author now says that gVisor uses no hooks. The text is out of date. | Reply in #4594. |
+| 3 | Phase 1 does not say what happens to a template with default settings. A device actor gets no memory layer, but the default is memory fidelity with golden snapshots on. | The `env-rl` templates of the L4 run needed `ROOTFS` fidelity and no golden snapshot, set by hand. |
+| 4 | A failed GPU checkpoint is not a soft failure. The design says that a suspend "fails at checkpoint" when the tool is absent. The sandbox exits and the actor is `CRASHED`. The check must come before the suspend starts. | L4 run: `runsc checkpoint: exit status 128`, actor `CRASHED`. |
+| 5 | No rollout rule for workers of different versions. A worker image that does not know a new gate or flag does not start. | L4 run, rollout note. `internal/preview` rejects an unknown gate name at startup. |
+| 6 | Client behavior on a full pool. One device serves one actor, thus a full pool is a usual state. The design says that a second actor is refused, and nothing about how a caller waits. | L4 run: `ate-env-api` retried for 5 minutes (57 attempts). Follow-up: gke-labs/env-rl#217. |
+| 7 | No test plan for GPUs. CI has no GPU runner. | The e2e suite of #33 skips in CI. It passes on a GPU cluster. |
+
+Flags from a reading of the design, with no run:
+
+- Security scope. The design covers the flag allow list only. It does not say
+  if a GPU actor can run code that the operator does not trust, or what
+  clears GPU memory between actors.
+- Container environment. The design does not name the library path, `PATH`,
+  or an image that has files at the driver mount path. The CDI spec of the
+  DRA driver can cover this. #33 handles each of them in the worker.
+
+What this means for this plan:
+
+- #33 stays a `hard` divergence. Upstream does not take the worker code in
+  the shape of #33.
+- The probe fixture can go upstream alone. The e2e suite needs GPU
+  passthrough, which upstream `main` does not have.
+- When upstream phase 1 lands, this plan moves to the upstream API. The
+  trigger on the pool (`nvidia.com/gpu`) and `nvidia_gpu_count` then go away.
+
 ## Open decisions
 
 1. Interim API as described, or wait for upstream #752.
