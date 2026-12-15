@@ -413,3 +413,31 @@ func (p actorBootParams) jailSnapshotStage() string {
 	}
 	return snapshotStageDir(p.actorDirs.GetRootDir())
 }
+
+// jailed reports whether the actor's VMM runs under the jailer.
+func (ra *runningActor) jailed() bool {
+	return ra != nil && ra.snapshotStage != ""
+}
+
+// reclaimFromJail gives every file under dir back to the root user. A checkpoint
+// hard-links the actor's disks, which the jailed VMM owned, so after the VMM
+// exits they must be readable by root without DAC_OVERRIDE for the upload. A
+// later restore under the jailer hands them back to the jail uid.
+func reclaimFromJail(dir string) error {
+	return filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid == 0 {
+			return nil
+		}
+		// Keep the group: shared files hard-linked into a snapshot stay
+		// readable by other jailed VMMs through jailGID.
+		return os.Lchown(path, 0, -1)
+	})
+}

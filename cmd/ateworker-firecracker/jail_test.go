@@ -18,8 +18,11 @@ package main
 
 import (
 	"bufio"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/kata"
@@ -108,5 +111,38 @@ func TestNewJailLaunch(t *testing.T) {
 	}
 	if uid, gid := j.owner("u"); uid != int(jailUID("u")) || gid != jailGID {
 		t.Errorf("owner = %d:%d, want the jail's", uid, gid)
+	}
+}
+
+func TestReclaimFromJail(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown")
+	}
+	dir := t.TempDir()
+	disk := filepath.Join(dir, "rootfs-upper.ext4")
+	shared := filepath.Join(dir, "rootfs-etc.erofs")
+	for _, p := range []string{disk, shared} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chown(disk, int(jailUID("a")), jailGID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(shared, 0, jailGID); err != nil {
+		t.Fatal(err)
+	}
+	if err := reclaimFromJail(dir); err != nil {
+		t.Fatal(err)
+	}
+	for p, wantGID := range map[string]uint32{disk: jailGID, shared: jailGID} {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		if st.Uid != 0 || st.Gid != wantGID {
+			t.Errorf("%s owned by %d:%d, want 0:%d", p, st.Uid, st.Gid, wantGID)
+		}
 	}
 }

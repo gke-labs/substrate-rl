@@ -122,6 +122,13 @@ func (s *AteWorkerService) CheckpointWorkload(
 			slog.String("actorUID", actorUID), slog.Any("err", err))
 	}
 	dTeardown = time.Since(tTeardown)
+	if ra.jailed() {
+		// The upload runs in a sidecar without DAC_OVERRIDE, so it can't read
+		// files the jailed VMM owned. The VMM is gone, so hand them back to root.
+		if err := reclaimFromJail(checkpointDir); err != nil {
+			return nil, fmt.Errorf("while reclaiming jailed snapshot files: %w", err)
+		}
+	}
 
 	return s.recordCompletedCheckpoint(ctx, attr, hosted, checkpointDir, scope, snapshotFiles, durableFiles), nil
 }
