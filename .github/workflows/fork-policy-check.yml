@@ -12,28 +12,55 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Validates fork PR policy on every PR: blocks PRs targeting upstream-main,
+# validates Fork Ledger Metadata via `_fork/tools/checkpoint.py parse-pr-meta`,
+# warns when a soft PR mixes core upstream and RL-isolated files, and protects
+# `_fork/divergence.md` from direct PR edits (see _fork/policy.md).
 name: Fork Policy Check
 
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
 
-permissions:
-  contents: read
-  pull-requests: read
+concurrency:
+  group: fork-policy-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+# Bots that write and overwrite their own PR descriptions and therefore cannot
+# carry Fork Ledger Metadata. Keep in sync across:
+# - .github/workflows/fork-policy-check.yml
+# - .github/workflows/fork-pr-labels.yml
+# - _fork/tools/checkpoint.py (METADATA_EXEMPT_BOTS)
+env:
+  METADATA_EXEMPT_BOTS: |-
+    ["dependabot[bot]"]
 
 jobs:
   validate-fork-policy:
     name: Validate Fork Policy
-    # Dependabot writes its own PR description and rewrites it on each rebase,
-    # so it cannot carry a classification. Its PRs only bump dependencies.
-    if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out PR merge commit and run _fork/tools/checkpoint.py
+      pull-requests: read # list modified files on the pull request
     steps:
-      - name: Check target branch, classification, and core-file hygiene
+      # Workflow env is unavailable in jobs.<id>.if, so gate steps instead.
+      - name: Checkout PR merge commit
+        if: ${{ !contains(fromJSON(env.METADATA_EXEMPT_BOTS), github.event.pull_request.user.login) }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check target branch, kind, ledger metadata, and core-file hygiene
+        if: ${{ !contains(fromJSON(env.METADATA_EXEMPT_BOTS), github.event.pull_request.user.login) }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
+            const { execFileSync } = require('child_process');
+            const fs = require('fs');
+
             const pr = context.payload.pull_request;
             const baseRef = pr.base.ref;
             const body = pr.body || '';
@@ -46,33 +73,33 @@ jobs:
               return;
             }
 
-            // 2. Require exactly one fork classification checkbox
-            const classifications = [
-              'upstream-first',
-              'upstream-candidate',
-              'fork-only',
-              'upstream-sync',
-            ];
-            const selected = classifications.filter((tag) => {
-              const regex = new RegExp(`-\\s*\\[[xX]\\]\\s*\`?${tag}\`?`, 'm');
-              return regex.test(body);
+            // 2. Validate Fork Kind and Ledger Metadata via checkpoint.py (single source of truth)
+            const LEDGER = '_fork/divergence.md';
+            const prPayload = JSON.stringify({
+              number: pr.number,
+              title: pr.title || '',
+              body,
+              author: (pr.user && pr.user.login) || '',
+              base_ref: baseRef,
             });
-
-            if (selected.length === 0) {
-              core.setFailed(
-                'Missing Fork Classification in PR description. Check exactly one of: `upstream-first`, `upstream-candidate`, `fork-only`, or `upstream-sync` (see _fork/policy.md).'
+            let metaRaw = '';
+            try {
+              metaRaw = execFileSync(
+                'python3',
+                ['_fork/tools/checkpoint.py', 'parse-pr-meta', '--ledger', LEDGER],
+                { input: prPayload, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 }
               );
-              return;
+            } catch (err) {
+              if (err && err.stdout) {
+                metaRaw = String(err.stdout);
+              } else {
+                throw err;
+              }
             }
-            if (selected.length > 1) {
-              core.setFailed(
-                `Multiple Fork Classifications checked (${selected.join(', ')}). Check exactly one classification and split mixed changes into separate PRs (see _fork/policy.md).`
-              );
-              return;
-            }
-
-            const classification = selected[0];
-            core.info(`Fork classification: ${classification}`);
+            const meta = JSON.parse(metaRaw);
+            const kind = meta.kind || 'missing';
+            const row = meta.row || {};
+            core.info(`Fork kind: ${kind}`);
 
             // 3. Inspect changed files
             const files = await github.paginate(github.rest.pulls.listFiles, {
@@ -99,7 +126,7 @@ jobs:
             ]);
 
             // _fork/ is fork-owned, except _fork/extern/: that is out-of-repo
-            // code, and it needs a ledger row like any feature.
+            // code, and it needs a ledger entry like any feature.
             const isForkPath = (filename) =>
               !filename.startsWith('_fork/extern/') &&
               (forkOnlyExact.has(filename) ||
@@ -115,7 +142,7 @@ jobs:
             let updatedDivergenceLedger = false;
 
             for (const f of files) {
-              if (f.filename === '_fork/divergence.md') {
+              if (f.filename === LEDGER) {
                 updatedDivergenceLedger = true;
               }
               if (
@@ -138,136 +165,75 @@ jobs:
                   { data: 'Result', header: true },
                 ],
                 ['Target Branch', `\`${baseRef}\``],
-                ['Classification', `\`${classification}\``],
+                ['Kind', `\`${kind}\``],
+                ['Upstream', row.Upstream || 'N/A'],
+                ['Depends on', row['Depends on'] || 'N/A'],
+                ['Maintainer', row.Maintainer || 'N/A'],
                 ['Core Upstream Files Modified', String(coreFiles.length)],
                 ['RL-Isolated Files Modified', String(rlFiles.length)],
                 ['`_fork/divergence.md` Updated', updatedDivergenceLedger ? 'Yes' : 'No'],
               ])
               .write();
 
-            // 4. Warn if an upstream-bound PR mixes RL-isolated files with core upstream edits
-            if (
-              (classification === 'upstream-candidate' || classification === 'upstream-first') &&
-              coreFiles.length > 0 &&
-              rlFiles.length > 0
-            ) {
+            // 4. Warn if a soft (upstream-bound) PR mixes RL-isolated files with core upstream edits
+            if (kind === 'soft' && coreFiles.length > 0 && rlFiles.length > 0) {
               core.warning(
-                'This upstream-bound PR modifies both core upstream files and RL-isolated files (`rl/`, `benchmarks/rl/`, or `rl_*`/`*_rl` files). ' +
-                'Split RL-only additions into a separate `fork-only` PR or atomic commits so core changes can be cleanly cherry-picked upstream (see _fork/policy.md).'
+                'This `soft` PR modifies both core upstream files and RL-isolated files (`rl/`, `benchmarks/rl/`, or `rl_*`/`*_rl` files). ' +
+                'Split RL-only additions into a separate PR or atomic commits so core changes can be cleanly cherry-picked upstream (see _fork/policy.md).'
               );
             }
 
-            // 5. Require a change in the ledger's Checkpoint Queue (a new row, or an
-            // edit to a row that is there), and none in what only a checkpoint writes.
-            // Compares the PR's merge commit with the base commit it sits on, so
-            // rows that other PRs added in the meantime do not count.
-            const LEDGER = '_fork/divergence.md';
-            const WAITING = 'Checkpoint Queue';
-            const PROTECTED = ['Divergences', 'Base', 'Checkpoints'];
-            const KINDS = ['fork ops', 'soft', 'hard', 'override', 'follow-up'];
-
-            const readLedger = async (ref) => {
-              const res = await github.rest.repos.getContent({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                path: LEDGER,
-                ref,
-                mediaType: { format: 'raw' },
-              });
-              return String(res.data);
-            };
-
-            // Splits the ledger into its `## ` sections. The rows of a section's
-            // table (every table line after the header and the separator) are
-            // kept apart from the rest of its text.
-            const parseLedger = (text) => {
-              const sections = {};
-              let current = null;
-              for (const line of text.split('\n')) {
-                if (line.startsWith('## ')) {
-                  current = { rows: [], text: [], tableLines: 0 };
-                  sections[line.slice(3).trim()] = current;
-                } else if (current && line.startsWith('|') && ++current.tableLines > 2) {
-                  current.rows.push(line.trim());
-                } else if (current) {
-                  current.text.push(line);
+            // 5. Protect _fork/divergence.md: regular PRs must never edit it, and even
+            // fork ops doc updates may never touch Divergences, Base, Checkpoints, or
+            // add Checkpoint Queue table rows (only checkpoints write those).
+            const problems = [...(meta.errors || [])];
+            if (updatedDivergenceLedger) {
+              if (kind !== 'fork ops') {
+                problems.push(
+                  `PRs must not edit \`${LEDGER}\`. Record Fork Kind and Ledger Metadata in the PR description instead; checkpoints update the ledger automatically (see _fork/policy.md).`
+                );
+              } else {
+                const parseSections = (text) => {
+                  const sections = {};
+                  let current = null;
+                  for (const line of text.replace(/\r\n/g, '\n').split('\n')) {
+                    if (line.startsWith('## ')) {
+                      current = { rows: [], text: [], tableLines: 0 };
+                      sections[line.slice(3).trim()] = current;
+                    } else if (current && line.startsWith('|') && ++current.tableLines > 2) {
+                      current.rows.push(line.trim());
+                    } else if (current) {
+                      current.text.push(line);
+                    }
+                  }
+                  return sections;
+                };
+                try {
+                  const beforeText = execFileSync(
+                    'git',
+                    ['show', `HEAD^1:${LEDGER}`],
+                    { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 }
+                  );
+                  const afterText = fs.readFileSync(LEDGER, 'utf8');
+                  const before = parseSections(beforeText);
+                  const after = parseSections(afterText);
+                  for (const name of ['Divergences', 'Base', 'Checkpoints']) {
+                    if (JSON.stringify(before[name]) !== JSON.stringify(after[name])) {
+                      problems.push(`The "${name}" section in \`${LEDGER}\` changed. Only a checkpoint writes it.`);
+                    }
+                  }
+                  if (after['Checkpoint Queue'] && after['Checkpoint Queue'].tableLines > 0) {
+                    problems.push(
+                      `\`${LEDGER}\` "Checkpoint Queue" must not contain a Markdown table; pending PRs are tracked via GitHub PR labels and descriptions (see _fork/policy.md).`
+                    );
+                  }
+                } catch (error) {
+                  problems.push(`Could not inspect \`${LEDGER}\` against HEAD^1: ${error.message}`);
                 }
-              }
-              return sections;
-            };
-
-            let before;
-            let after;
-            try {
-              const mergeCommit = await github.rest.git.getCommit({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                commit_sha: context.sha,
-              });
-              before = parseLedger(await readLedger(mergeCommit.data.parents[0].sha));
-              after = parseLedger(await readLedger(context.sha));
-            } catch (error) {
-              core.setFailed(`Could not read \`${LEDGER}\` on both sides of this PR: ${error.message}`);
-              return;
-            }
-            if (!before[WAITING] || !after[WAITING]) {
-              core.setFailed(`\`${LEDGER}\` has no "${WAITING}" table (see _fork/policy.md).`);
-              return;
-            }
-
-            const problems = [];
-            for (const name of PROTECTED) {
-              if (JSON.stringify(before[name]) !== JSON.stringify(after[name])) {
-                problems.push(`The "${name}" section changed. Only a checkpoint writes it.`);
-              }
-            }
-
-            // The PR has to change the queue: add a row, or edit the row it belongs to.
-            const example = `| #${pr.number} | <description> | <kind> | <today, as YYYY-MM-DD> | <upstream PR links, or N/A> | <rows it needs, or N/A> | <maintainer> | <notes> |`;
-            if (JSON.stringify(before[WAITING]) === JSON.stringify(after[WAITING])) {
-              problems.push(
-                `This PR does not change the ${WAITING}. Add a row for it, or update the row it belongs to and add #${pr.number} to that row's PR cell. A new row looks like: ${example}`
-              );
-            }
-
-            // Every row the PR adds or edits has to be well formed.
-            const cellsOf = (row) => row.replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim());
-            const known = new Set(before[WAITING].rows);
-            for (const row of after[WAITING].rows.filter((r) => !known.has(r))) {
-              const cells = cellsOf(row);
-              if (cells.length !== 8) {
-                problems.push(`A row has ${cells.length} cells, expected 8: ${example}`);
-                continue;
-              }
-              if (cells[0] !== 'N/A' && !cells[0].split(',').every((n) => /^#\d+$/.test(n.trim()))) {
-                problems.push(`A row's PR cell is "${cells[0]}". It has to be PR numbers such as #12, separated by commas.`);
-              }
-              if (!KINDS.includes(cells[2])) {
-                problems.push(`A row's Kind is "${cells[2]}". It has to be one of: ${KINDS.join(', ')}.`);
-              }
-              if (!/^\d{4}-\d{2}-\d{2}$/.test(cells[3])) {
-                problems.push(`A row's Added Date is "${cells[3]}". It has to be a day such as 2026-12-11.`);
-              }
-              if (cells.slice(0, 7).some((cell) => cell === '')) {
-                problems.push('Only Notes may be empty. Write N/A in Upstream and Depends on when there is nothing to list.');
-              }
-              const stripped = row
-                .replace(/\[substrate#(\d+)\]\(https:\/\/github\.com\/agent-substrate\/substrate\/pull\/\1\)/g, '')
-                .replace(/`[^`]*`/g, '');
-              for (const match of stripped.matchAll(/\bsubstrate#(\d+)\b/g)) {
-                problems.push(`Link substrate#${match[1]} as [substrate#${match[1]}](https://github.com/agent-substrate/substrate/pull/${match[1]}).`);
               }
             }
 
             if (problems.length > 0) {
-              core.setFailed(`\`${LEDGER}\` does not follow the ledger rules (see _fork/policy.md):\n- ${problems.join('\n- ')}`);
+              core.setFailed(`Fork policy check failed (see _fork/policy.md):\n- ${problems.join('\n- ')}`);
               return;
-            }
-            // Not a failure: a revert may only remove a row. But the checkpoint ties
-            // commits to rows by PR number, so say when the number is nowhere.
-            const listed = after[WAITING].rows.some((row) =>
-              cellsOf(row)[0].split(',').some((n) => n.trim() === `#${pr.number}`)
-            );
-            if (!listed) {
-              core.warning(`No row in the ${WAITING} lists #${pr.number} in its PR cell. Add it to the row this PR belongs to, so the next checkpoint knows where the commit goes.`);
             }

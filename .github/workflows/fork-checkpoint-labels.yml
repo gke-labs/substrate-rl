@@ -1,0 +1,146 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Archives checkpoint wave labels after a checkpoint tag (`substrate-rl-*`) is
+# pushed (or via manual dispatch): reads `- Included PRs:` from the newest
+# checkpoint report at that tag, adds `checkpoint/<tag>`, and removes
+# `checkpoint/pending` from each included PR.
+name: Fork Checkpoint Labels
+
+on:
+  push:
+    tags:
+      - "substrate-rl-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Checkpoint tag to apply wave labels for (e.g. substrate-rl-1.1-2026-12-18)"
+        required: true
+        type: string
+
+concurrency:
+  group: fork-checkpoint-labels-${{ github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  archive-checkpoint-wave:
+    name: Archive Checkpoint Wave Labels
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # read _fork/divergence.md and checkpoint report at the tag
+      issues: write # create checkpoint/<tag> label and swap PR labels via Issues API
+      pull-requests: write # manage wave labels on pull requests
+    steps:
+      - name: Swap checkpoint/pending to checkpoint/<tag> for included PRs
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const tag =
+              context.eventName === 'workflow_dispatch'
+                ? (context.payload.inputs && context.payload.inputs.tag) || ''
+                : context.ref.replace(/^refs\/tags\//, '');
+            if (!tag) {
+              core.setFailed('No checkpoint tag provided.');
+              return;
+            }
+
+            const readFileAt = async (path) => {
+              const res = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path,
+                ref: tag,
+                mediaType: { format: 'raw' },
+              });
+              return String(res.data);
+            };
+
+            const ledgerText = (await readFileAt('_fork/divergence.md')).replace(/\r\n/g, '\n');
+            const cpSection = ledgerText.split(/^## Checkpoints[ \t]*$/m)[1] || '';
+            const cpBody = cpSection.split(/^## /m)[0] || '';
+            const tableRows = cpBody
+              .split('\n')
+              .map((l) => l.trim())
+              .filter((l) => l.startsWith('|'))
+              .slice(2);
+            if (tableRows.length === 0) {
+              core.warning(`No checkpoint rows found in _fork/divergence.md at ${tag}.`);
+              return;
+            }
+            const reportMatch = tableRows[0].match(/\[report\]\((checkpoints\/[\w.-]+\.md)\)/);
+            if (!reportMatch) {
+              core.setFailed(`Could not parse newest checkpoint report link from: ${tableRows[0]}`);
+              return;
+            }
+            const reportPath = `_fork/${reportMatch[1]}`;
+            const reportText = (await readFileAt(reportPath)).replace(/\r\n/g, '\n');
+            const header = reportText.split(/^## /m)[0] || '';
+            const incMatch = header.match(/^- Included PRs:[ \t]*(.*)$/m);
+            if (!incMatch) {
+              core.warning(`${reportPath} at ${tag}: Missing "Included PRs" item in header list; skipping label swap.`);
+              return;
+            }
+            const prNumbers = [...incMatch[1].matchAll(/#(\d+)/g)].map((m) => Number(m[1]));
+            const uniquePrs = [...new Set(prNumbers)];
+            const waveLabel = `checkpoint/${tag}`;
+            const PENDING_LABEL = 'checkpoint/pending';
+
+            if (uniquePrs.length > 0) {
+              try {
+                await github.rest.issues.createLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: waveLabel,
+                  color: 'bfdadc',
+                  description: `PRs included in checkpoint ${tag}`,
+                });
+              } catch (err) {
+                if (err.status !== 422) throw err;
+              }
+            }
+
+            for (const num of uniquePrs) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: num,
+                labels: [waveLabel],
+              });
+              try {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: num,
+                  name: PENDING_LABEL,
+                });
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+            }
+
+            await core.summary
+              .addHeading(`Checkpoint Wave Labels: \`${tag}\``)
+              .addTable([
+                [
+                  { data: 'Field', header: true },
+                  { data: 'Value', header: true },
+                ],
+                ['Tag', `\`${tag}\``],
+                ['Report', `\`${reportPath}\``],
+                ['Wave Label', `\`${waveLabel}\``],
+                ['Included PRs', uniquePrs.length > 0 ? uniquePrs.map((n) => `#${n}`).join(', ') : 'None'],
+              ])
+              .write();

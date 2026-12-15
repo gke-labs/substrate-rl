@@ -959,6 +959,432 @@ class CheckpointTest(unittest.TestCase):
         status, out = repo.helper("seal")
         self.assertEqual(status, 0, out)
 
+    def test_parse_pr_meta(self):
+        repo = self.repo
+
+        def run_meta(pr_obj, *extra):
+            res = subprocess.run(
+                [sys.executable, HELPER, "parse-pr-meta", *extra],
+                cwd=repo.path,
+                env=repo.env,
+                input=json.dumps(pr_obj),
+                capture_output=True,
+                text=True,
+            )
+            return res.returncode, json.loads(res.stdout)
+
+        # Valid PR: CRLF, stray fields outside the section + HTML comments + fenced code blocks ignored,
+        # bare URL normalized, Reason alias accepted, optional Description & Maintainer defaulted.
+        valid_body = (
+            "Summary text.\r\n"
+            + "- **Kind:** hard\r\n"
+            + "- **Notes:** stray summary note\r\n"
+            + "<!--\r\n"
+            + "## Fork Ledger Metadata (Required)\r\n"
+            + "- **Kind:** hard\r\n"
+            + "-->\r\n"
+            + "```markdown\r\n"
+            + "## Fork Ledger Metadata (Required)\r\n"
+            + "- **Kind:** override\r\n"
+            + "```\r\n"
+            + "## Fork Ledger Metadata (Required)\r\n"
+            + "- **Kind:** `soft`\r\n"
+            + "- **Upstream:** https://github.com/agent-substrate/substrate/pull/4024\r\n"
+            + f"- **Depends on:** {repo.short(repo.stack['a'])}\r\n"
+            + "- **Reason:** Needed for scale testing\r\n"
+            + "## Other Section\r\n"
+            + "- **Description:** should be ignored\r\n"
+        )
+        status, data = run_meta(
+            {
+                "number": 42,
+                "title": "feat: add scale hook (#42)",
+                "body": valid_body,
+                "author": "alice",
+                "merged_at": "2026-12-14T10:00:00Z",
+            },
+            "--ledger",
+            LEDGER,
+        )
+        self.assertEqual(status, 0, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["kind"], "soft")
+        self.assertEqual(data["row"]["PR"], "#42")
+        self.assertEqual(data["row"]["Description"], "feat: add scale hook")
+        self.assertEqual(data["row"]["Upstream"], upstream(4024))
+        self.assertEqual(data["row"]["Depends on"], f"`{repo.short(repo.stack['a'])}`")
+        self.assertEqual(data["row"]["Maintainer"], "@alice")
+        self.assertEqual(data["row"]["Added Date"], "2026-12-14")
+        self.assertEqual(data["row"]["Notes"], "Needed for scale testing")
+
+        # Explicit Description + Maintainer (mixed @ / bare handles).
+        status, data = run_meta(
+            {
+                "number": 43,
+                "title": "a very long pull request title that would otherwise exceed sixty visible characters cleanly",
+                "body": (
+                    "## Fork Ledger Metadata (Required)\n"
+                    + "- **Kind:** fork ops\n"
+                    + "- **Upstream:** `N/A`\n"
+                    + "- **Depends on:** `N/A`\n"
+                    + "- **Notes:** Updates fork workflow\n"
+                    + "- **Maintainer:** alice, @bob\n"
+                    + "- **Description:** Short fork ops title\n"
+                ),
+                "author": "alice",
+            },
+            "--ledger",
+            LEDGER,
+        )
+        self.assertEqual(status, 0, data)
+        self.assertEqual(data["row"]["Description"], "Short fork ops title")
+        self.assertEqual(data["row"]["Maintainer"], "@alice, @bob")
+
+        # Invalid cases.
+        hdr = "## Fork Ledger Metadata (Required)\n"
+        cases = [
+            (
+                {"number": 50, "title": "x", "body": "- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** ok\n", "author": "a"},
+                "Missing `## Fork Ledger Metadata (Required)`",
+            ),
+            (
+                {"number": 50, "title": "x", "body": hdr + "- **Upstream:** N/A\n- **Notes:** ok\n", "author": "a"},
+                "Missing `- **Kind:**`",
+            ),
+            (
+                {"number": 50, "title": "x", "body": hdr + "- **Kind:** bogus\n- **Upstream:** N/A\n- **Notes:** ok\n", "author": "a"},
+                "Invalid `- **Kind:**`",
+            ),
+            (
+                {"number": 50, "title": "x", "body": hdr + "- **Kind:** soft\n- **Notes:** ok\n", "author": "a"},
+                "Missing `- **Upstream:**`",
+            ),
+            (
+                {"number": 50, "title": "x", "body": hdr + "- **Kind:** soft\n- **Upstream:** N/A\n", "author": "a"},
+                "Missing `- **Notes:**`",
+            ),
+            (
+                {"number": 50, "title": "x", "body": hdr + "- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** " + ("x" * 101) + "\n", "author": "a"},
+                "max 100",
+            ),
+            (
+                {"number": 50, "title": "x", "body": hdr + "- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** Tracks substrate#999\n", "author": "a"},
+                "unlinked substrate#999",
+            ),
+            (
+                {"number": 50, "title": "t" * 61, "body": hdr + "- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** ok\n", "author": "a"},
+                "max 60",
+            ),
+            (
+                {"number": 50, "title": "x", "body": hdr + "- **Kind:** follow-up\n- **Upstream:** N/A\n- **Depends on:** N/A\n- **Notes:** ok\n", "author": "a"},
+                "exactly one target",
+            ),
+            (
+                {"number": 50, "title": "x", "body": hdr + "- **Kind:** follow-up\n- **Upstream:** N/A\n- **Depends on:** #10, #11\n- **Notes:** ok\n", "author": "a"},
+                "exactly one target",
+            ),
+            (
+                {"number": 50, "title": "x", "body": hdr + "- **Kind:** follow-up\n- **Upstream:** N/A\n- **Depends on:** #50\n- **Notes:** ok\n", "author": "a"},
+                "reference this PR itself",
+            ),
+            (
+                {"number": 50, "title": "x", "body": hdr + "- **Kind:** soft\n- **Upstream:** N/A\n- **Depends on:** `deadbeef`\n- **Notes:** ok\n", "author": "a"},
+                "does not match any row",
+            ),
+            (
+                {
+                    "number": 50,
+                    "title": "x",
+                    "body": hdr + f"- **Kind:** fork ops\n- **Upstream:** N/A\n- **Depends on:** `{repo.short(repo.stack['a'])}`\n- **Notes:** ok\n",
+                    "author": "a",
+                },
+                "cannot depend on",
+            ),
+        ]
+        for payload, needle in cases:
+            status, data = run_meta(payload, "--ledger", LEDGER)
+            self.assertEqual(status, 1, f"expected failure for {needle}: {data}")
+            self.assertFalse(data["ok"])
+            self.assertTrue(any(needle in err for err in data["errors"]), f"{needle!r} not in {data['errors']!r}")
+
+    def _link_only_ledger(self, repo):
+        text = repo.read(LEDGER, ref="substrate-1.0")
+        old_queue = re.search(r"(?ms)^## Checkpoint Queue\n(.*?)^## Base", text).group(1)
+        new_queue = (
+            "\nMerged PRs awaiting the next checkpoint are tracked via GitHub PR labels:\n\n"
+            + "- Pending PRs on `dev`: [merged PRs](https://github.com/example/fork/pulls)\n\n"
+        )
+        return text.replace(f"## Checkpoint Queue\n{old_queue}## Base", f"## Checkpoint Queue\n{new_queue}## Base", 1)
+
+    def _install_fake_gh(self, responses_by_pr, pending_numbers, fail=False):
+        bin_dir = os.path.join(self.tmp.name, "fake-bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        data_file = os.path.join(bin_dir, "gh-data.json")
+        with open(data_file, "w") as f:
+            json.dump({"prs": responses_by_pr, "pending": pending_numbers, "fail": fail}, f)
+        gh_path = os.path.join(bin_dir, "gh")
+        script = (
+            f"#!{sys.executable}\n"
+            + "import json, sys\n"
+            + f"data = json.load(open({data_file!r}))\n"
+            + "if data['fail']:\n"
+            + "    sys.stderr.write('simulated gh auth failure\\n')\n"
+            + "    sys.exit(1)\n"
+            + "args = sys.argv[1:]\n"
+            + "if args[:2] == ['pr', 'view']:\n"
+            + "    num = args[2]\n"
+            + "    if num not in data['prs']:\n"
+            + "        sys.stderr.write(f'no PR {num}\\n')\n"
+            + "        sys.exit(1)\n"
+            + "    print(json.dumps(data['prs'][num]))\n"
+            + "elif args[:2] == ['pr', 'list']:\n"
+            + "    print(json.dumps([{'number': n} for n in data['pending']]))\n"
+            + "else:\n"
+            + "    sys.stderr.write(f'unexpected gh args: {args}\\n')\n"
+            + "    sys.exit(1)\n"
+        )
+        with open(gh_path, "w") as f:
+            f.write(script)
+        os.chmod(gh_path, 0o755)
+        return bin_dir
+
+    def test_pr_based_queue_populate_offline_plan_and_e2e_seal(self):
+        repo = self.repo
+        # Switch substrate-1.0 checkpoint commit to the link-only Checkpoint Queue format.
+        repo.git("checkout", "-q", "substrate-1.0")
+        repo.write(LEDGER, self._link_only_ledger(repo))
+        repo.git("add", LEDGER)
+        repo.git("commit", "-q", "--amend", "--no-edit")
+        status, out = repo.helper("verify-ledger", "--tidy", "--base", "v1.0")
+        self.assertEqual(status, 0, out)
+
+        # Land PRs on dev-pr without touching _fork/divergence.md.
+        repo.git("checkout", "-q", "-b", "dev-pr", "substrate-1.0")
+        d = repo.commit("feature D: pr queue test (#20)", {"d.txt": "d1\n"})
+        fix = repo.commit("fix feature D typo (#21)", {"d.txt": "d2\n"})
+        ops_bad = repo.commit("fork ops: helper script (#23)", {"ops.txt": "ops\n"})
+        bump = repo.commit("Bump lib from 1.0 to 1.1 (#22)", {"dep.txt": "lib 1.1\n"}, author="dependabot[bot]")
+        dev_pr = repo.git("rev-parse", "dev-pr")
+
+        gh_prs = {
+            "20": {
+                "number": 20,
+                "title": "feature D: pr queue test",
+                "body": (
+                    "## Fork Ledger Metadata (Required)\n"
+                    + "- **Kind:** soft\n"
+                    + f"- **Upstream:** {upstream(300)}\n"
+                    + f"- **Depends on:** `{repo.short(repo.stack['a'])}`\n"
+                    + "- **Notes:** Built on A\n"
+                ),
+                "author": {"login": "dee"},
+                "mergedAt": "2026-12-12T12:00:00Z",
+                "createdAt": "2026-12-11T12:00:00Z",
+                "labels": [{"name": "kind/soft"}, {"name": "checkpoint/pending"}],
+                "baseRefName": "dev",
+                "state": "MERGED",
+            },
+            "21": {
+                "number": 21,
+                "title": "fix feature D typo",
+                "body": (
+                    "## Fork Ledger Metadata (Required)\n"
+                    + "- **Kind:** follow-up\n"
+                    + f"- **Upstream:** {upstream(301)}\n"
+                    + "- **Depends on:** #20\n"
+                    + "- **Notes:** Fix edge case\n"
+                ),
+                "author": {"login": "dee"},
+                "mergedAt": "2026-12-13T12:00:00Z",
+                "createdAt": "2026-12-13T11:00:00Z",
+                "labels": [{"name": "kind/follow-up"}],  # missing checkpoint/pending -> SUSPICIOUS
+                "baseRefName": "dev",
+                "state": "MERGED",
+            },
+            "23": {
+                "number": 23,
+                "title": "fork ops: helper script",
+                "body": (
+                    "## Fork Ledger Metadata (Required)\n"
+                    + "- **Kind:** fork ops\n"
+                    + "- **Upstream:** N/A\n"
+                    + "- **Depends on:** #20\n"
+                    + "- **Notes:** Helper for ops\n"
+                ),
+                "author": {"login": "ops"},
+                "mergedAt": "2026-12-13T15:00:00Z",
+                "createdAt": "2026-12-13T14:00:00Z",
+                "labels": [{"name": "kind/fork-ops"}, {"name": "checkpoint/pending"}],
+                "baseRefName": "dev",
+                "state": "MERGED",
+            },
+            "22": {
+                "number": 22,
+                "title": "Bump lib from 1.0 to 1.1",
+                "body": "Bumps lib.",
+                "author": {"login": "dependabot[bot]"},
+                "mergedAt": "2026-12-14T00:00:00Z",
+                "createdAt": "2026-12-14T00:00:00Z",
+                "labels": [{"name": "checkpoint/pending"}],
+                "baseRefName": "dev",
+                "state": "MERGED",
+            },
+        }
+        bin_dir = self._install_fake_gh(gh_prs, pending_numbers=[20, 22, 23, 99])
+        orig_path = repo.env["PATH"]
+        repo.env["PATH"] = bin_dir + os.pathsep + orig_path
+
+        prs_out = os.path.join(self.tmp.name, "snapshot-prs.json")
+        status, out = repo.helper("populate-prs", "--version-branch", "substrate-1.0", "--dev", dev_pr, "--out", prs_out)
+        self.assertEqual(status, 0, out)
+        self.assertIn("Fetched 4 PR(s) from example/fork", out)
+        with open(prs_out) as f:
+            snap = json.load(f)
+        self.assertEqual(sorted(snap["prs"].keys()), ["20", "21", "22", "23"])
+        self.assertEqual(snap["pending_labeled"], [20, 22, 23, 99])
+
+        # Now prove `plan --prs` runs strictly offline by making fake gh fail.
+        self._install_fake_gh(gh_prs, pending_numbers=[], fail=True)
+        status, out = repo.helper("plan", "--version-branch", "substrate-1.0", "--dev", dev_pr, "--prs", prs_out)
+        self.assertEqual(status, 0, out)
+        plan_path = repo.state_file("plan.json")
+        with open(plan_path) as f:
+            plan = json.load(f)
+        by_pr = {e["pr"]: e for e in plan["new"]}
+        self.assertEqual(by_pr["#20"]["action"], "pick")
+        self.assertEqual((by_pr["#21"]["action"], by_pr["#21"]["into"]), ("squash", d))
+        self.assertEqual(by_pr["#23"]["action"], "pick")
+        self.assertEqual(by_pr["#22"]["action"], "unplaced")
+        self.assertTrue(any("PR #21" in s and "checkpoint/pending" in s for s in plan["suspicious"]), plan["suspicious"])
+        self.assertTrue(any("PR #99" in s and "checkpoint/pending" in s for s in plan["suspicious"]), plan["suspicious"])
+        self.assertTrue(any("fork ops PR #23 depends on #20" in s for s in plan["suspicious"]), plan["suspicious"])
+
+        # Place Dependabot bump and resolve the flagged cross-layer fork ops dependency before regroup/seal.
+        plan["rows"]["x0"] = {
+            "PR": "#22", "Description": "Bump lib", "Kind": "override", "Added Date": TODAY,
+            "Upstream": "N/A", "Depends on": "N/A", "Maintainer": "@ops",
+            "Notes": "Temporary bump", "footnotes": {},
+        }
+        next(e for e in plan["new"] if e["commit"] == bump).update(action="pick", row="x0")
+        plan["rows"][by_pr["#23"]["row"]]["Depends on"] = "N/A"
+        with open(plan_path, "w") as f:
+            json.dump(plan, f)
+
+        status, out = repo.helper("regroup", "--branch", "preview-pr")
+        self.assertEqual(status, 0, out)
+        self.assertEqual(repo.git("diff", "--name-only", dev_pr, "HEAD"), LEDGER)
+        self.assertEqual(repo.read("d.txt"), "d2\n")
+
+        report_name = "_fork/checkpoints/2026-07-07-substrate-1.0.md"
+        status, out = repo.helper("report", "--date", "2026-07-07")
+        self.assertEqual(status, 0, out)
+        report = repo.read(report_name)
+        self.assertIn("- Included PRs: #20, #21, #23, #22", report)
+        self.assertLess(report.index("- Preview:"), report.index("- Included PRs:"))
+
+        # Missing `- Included PRs:` fails seal; restoring it succeeds.
+        repo.write(report_name, report.replace("- Included PRs: #20, #21, #23, #22\n", ""))
+        status, out = repo.helper("seal")
+        self.assertNotEqual(status, 0)
+        self.assertIn('Missing "Included PRs" item in header list.', out)
+        repo.write(report_name, report)
+
+        status, out = repo.helper("seal")
+        self.assertEqual(status, 0, out)
+        status, out = repo.helper("verify-ledger", "--tidy", "--base", "v1.0")
+        self.assertEqual(status, 0, out)
+
+        # Link-only Checkpoint Queue stayed link-only (no Markdown table added).
+        ledger_text = repo.read(LEDGER)
+        queue_body = re.search(r"(?ms)^## Checkpoint Queue\n(.*?)^## Base", ledger_text).group(1)
+        self.assertIn("https://github.com/example/fork/pulls", queue_body)
+        self.assertNotIn("| PR |", queue_body)
+        rows, _ = repo.divergences()
+        by_desc = {row[1]: row for row in rows}
+        self.assertEqual(by_desc["feature D: pr queue test"][4], f"{upstream(300)}, {upstream(301)}")
+        self.assertTrue(by_desc["feature D: pr queue test"][7].startswith("PRs: #20, #21. Built on A"))
+
+        # Check invalid `- Included PRs:` values fail check_report.
+        repo.write(report_name, report.replace("- Included PRs: #20, #21, #23, #22", "- Included PRs: not-a-pr"))
+        status, out = repo.helper("verify-ledger", "--tidy", "--base", "v1.0")
+        self.assertNotEqual(status, 0)
+        self.assertIn("invalid Included PRs", out)
+        repo.write(report_name, report.replace("- Included PRs: #20, #21, #23, #22", "- Included PRs: None"))
+        status, out = repo.helper("verify-ledger", "--tidy", "--base", "v1.0")
+        self.assertEqual(status, 0, out)
+        repo.env["PATH"] = orig_path
+
+    def test_plan_implicitly_runs_populate_prs_and_skips_gh_on_noop(self):
+        repo = self.repo
+        repo.git("checkout", "-q", "substrate-1.0")
+        repo.write(LEDGER, self._link_only_ledger(repo))
+        repo.git("add", LEDGER)
+        repo.git("commit", "-q", "--amend", "--no-edit")
+
+        # Zero new commits: plan must NOT call gh even when gh fails.
+        orig_path = repo.env["PATH"]
+        bin_dir = self._install_fake_gh({}, pending_numbers=[], fail=True)
+        repo.env["PATH"] = bin_dir + os.pathsep + orig_path
+        status, out = repo.helper("plan", "--version-branch", "substrate-1.0", "--dev", "substrate-1.0")
+        self.assertEqual(status, 0, out)
+        self.assertEqual(repo.helper("regroup", "--branch", "preview-noop")[0], 0)
+        self.assertEqual(repo.helper("report", "--date", "2026-07-08")[0], 0)
+        self.assertIn("- Included PRs: None", repo.read("_fork/checkpoints/2026-07-08-substrate-1.0.md"))
+
+        # New commit on dev with failing gh -> clear error mentioning --prs.
+        repo.git("checkout", "-q", "-b", "dev-implicit", "substrate-1.0")
+        repo.commit("feature G: implicit fetch (#31)", {"g.txt": "g\n"})
+        dev_imp = repo.git("rev-parse", "dev-implicit")
+        status, out = repo.helper("plan", "--version-branch", "substrate-1.0", "--dev", dev_imp)
+        self.assertNotEqual(status, 0)
+        self.assertIn("--prs", out)
+
+        # With working fake gh, plan implicitly calls populate_prs and writes prs.json.
+        self._install_fake_gh(
+            {
+                "31": {
+                    "number": 31,
+                    "title": "feature G: implicit fetch",
+                    "body": "## Fork Ledger Metadata (Required)\n- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** Implicit fetch test\n",
+                    "author": {"login": "grace"},
+                    "mergedAt": "2026-12-14T00:00:00Z",
+                    "createdAt": "2026-12-14T00:00:00Z",
+                    "labels": [{"name": "checkpoint/pending"}],
+                    "baseRefName": "dev",
+                    "state": "MERGED",
+                }
+            },
+            pending_numbers=[31],
+            fail=False,
+        )
+        status, out = repo.helper("plan", "--version-branch", "substrate-1.0", "--dev", dev_imp)
+        self.assertEqual(status, 0, out)
+        self.assertIn("Fetched 1 PR(s) from example/fork", out)
+        self.assertTrue(os.path.exists(repo.state_file("prs.json")))
+        with open(repo.state_file("plan.json")) as f:
+            plan = json.load(f)
+        self.assertEqual(plan["new"][0]["action"], "pick")
+        self.assertEqual(plan["suspicious"], [])
+        repo.env["PATH"] = orig_path
+
+    def test_metadata_exempt_bots_parity(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(HELPER)))
+        with open(HELPER, encoding="utf-8") as f:
+            py_match = re.search(r"METADATA_EXEMPT_BOTS\s*=\s*frozenset\(\{([^}]*)\}\)", f.read())
+        self.assertIsNotNone(py_match, "METADATA_EXEMPT_BOTS not found in checkpoint.py")
+        py_bots = set(re.findall(r'"([^"]+)"', py_match.group(1)))
+        self.assertTrue(py_bots, "METADATA_EXEMPT_BOTS in checkpoint.py should not be empty")
+        for wf in (".github/workflows/fork-policy-check.yml", ".github/workflows/fork-pr-labels.yml"):
+            with open(os.path.join(repo_root, wf), encoding="utf-8") as f:
+                wf_text = f.read()
+            wf_match = re.search(
+                r"(?m)^([ \t]*)METADATA_EXEMPT_BOTS:[ \t]*(?:'(\[[^\n]*\])'|[|>][-+]?\s*\n((?:\1[ \t]+[^\n]*\n?)+))",
+                wf_text,
+            )
+            self.assertIsNotNone(wf_match, f"METADATA_EXEMPT_BOTS env not found in {wf}")
+            raw_json = wf_match.group(2) if wf_match.group(2) is not None else wf_match.group(3)
+            self.assertEqual(set(json.loads(raw_json)), py_bots, f"METADATA_EXEMPT_BOTS mismatch in {wf}")
+
 
 if __name__ == "__main__":
     unittest.main()

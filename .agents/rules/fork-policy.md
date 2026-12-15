@@ -12,12 +12,10 @@ gke-labs/substrate-rl is a soft fork of [agent-substrate/substrate](https://gith
 
 ## Every change
 
-- Add your row to the Checkpoint Queue, or update the row the PR belongs to, in [`_fork/divergence.md`](../../_fork/divergence.md), in the same PR. The glossary at the end of that file explains each column.
-- Never edit the Divergences table, Base, or Checkpoints. Only a checkpoint writes them.
-- To change a row that is still in the Checkpoint Queue, edit the row and add the PR's number to its PR cell. To change something already in Divergences, add a row of Kind `follow-up` to the queue and name the Divergences row in Depends on. That covers code, and it covers the row itself, such as a new upstream PR link.
-- CI checks the row on the PR. Nothing has to be run locally. `python3 _fork/tools/checkpoint.py verify-ledger` is there if you want a stricter check before pushing: it also checks link formats, Depends on, and cell lengths.
+- Never edit [`_fork/divergence.md`](../../_fork/divergence.md) on regular PRs. Only checkpoints write `Divergences`, `Base`, and `Checkpoints`.
+- Fill out `## Fork Ledger Metadata (Required)` (`Kind`, `Upstream`, `Depends on`, `Notes`, and optional `Maintainer` / `Description`) in the PR description. CI validates it via `python3 _fork/tools/checkpoint.py parse-pr-meta`, mirrors `Kind` to a `kind/*` label, and applies `checkpoint/pending`.
+- To fix or update a change already in `Divergences` or an earlier pending PR on `dev`, set `Kind: follow-up` and name that single target (8-char commit hash or `#N`) in `Depends on`. To add an upstream PR link for a merged PR that has not been checkpointed yet, edit `- **Upstream:**` directly in that PR's GitHub description.
 - Keep each PR to one Kind. `fork ops` is what the fork needs in order to exist, and `soft` and `hard` are features. A fork ops change must not depend on a feature.
-- The PR's classification and the row's Kind are the human's call. Propose them and ask.
 - Never add AI co-author trailers, and never sign off the DCO for a human.
 - In fork Markdown files (`_fork/`), format every commit hash mention as an 8-character backticked link to the full commit URL (``[`2dc9ec5b`](https://github.com/gke-labs/substrate-rl/commit/<full>)``), except `Depends on` cells which use bare backticked 8-character hashes matching `Commit(s)`, and link every `substrate#N` reference as `[substrate#N](https://github.com/agent-substrate/substrate/pull/N)`.
 

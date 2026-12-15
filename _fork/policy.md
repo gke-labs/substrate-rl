@@ -7,7 +7,7 @@ This file is a reference. The [fork guide](README.md) explains the model and def
 ## Branches
 
 | Branch | Purpose | Who writes |
-| :--- | :--- | :--- |
+| :-- | :-- | :-- |
 | `dev` | Default branch. Every PR lands here. It sits on top of the newest version branch. | Squash merges. A maintainer resets it at each checkpoint. |
 | `substrate-X.Y` | Version branch, one per supported upstream minor: a Substrate release plus the fork's stack. | The newest one: maintainers, at approved checkpoints only. Older ones: backport PRs. |
 | `upstream-main` | Read-only mirror of upstream's `main`. | Fast-forward only. Never a PR target. |
@@ -78,7 +78,7 @@ A few more rules:
 Two more kinds are for bookkeeping:
 
 - `override` is a dependency or security bump the branch does not have yet.
-- `follow-up` appears only in the Checkpoint Queue. The PR changes something already in Divergences: its code, or only its row, such as a new upstream PR link. Its Depends on names exactly one row. The checkpoint squashes a code change into that row's commit, copies a row update onto that row, and does not carry the follow-up row over.
+- `follow-up` is used only on PRs (never as a permanent Divergences row). The PR updates a change already in Divergences or an earlier pending PR on `dev`. Its `Depends on` names that single target (`8`-char commit hash or `#N`). The checkpoint squashes the code change into that target's commit, copies any new upstream PR links onto that row, and does not carry a separate follow-up row over.
 
 ### End-goal
 
@@ -103,55 +103,52 @@ The second place is **major features that would cause a lot of friction upstream
 [divergence.md](divergence.md) lists what the fork carries. Its [glossary](divergence.md#glossary) explains every column.
 
 - The Divergences table has one row per commit on the version branch, in commit order. Only a checkpoint writes it, in the checkpoint commit. A PR never edits it.
-- The Checkpoint Queue has the rows for what merged into `dev` since. A PR adds its own row there, or updates the row it belongs to and adds its number to that row's PR cell. Dependabot PRs add none: the checkpoint folds each one into a commit that has a row in Divergences.
-- The next checkpoint moves those rows into Divergences and empties the table.
-- Commits in the stack do not change the ledger. The checkpoint takes each PR's row change out of its commit, and the checkpoint commit writes the whole ledger.
+- Pending PRs merged into `dev` (or a backport branch) since the last checkpoint are tracked via their PR descriptions (`## Fork Ledger Metadata (Required)`) and the `checkpoint/pending` GitHub label, linked from the Checkpoint Queue section of [divergence.md](divergence.md). PRs never edit [divergence.md](divergence.md), so concurrent PRs do not conflict on the ledger.
+- At the next checkpoint, `checkpoint.py populate-prs` (or `plan` implicitly) reads those merged PRs' metadata, `seal` writes their rows into Divergences, and pushing the `substrate-rl-X.Y-YYYY-MM-DD` tag triggers `.github/workflows/fork-checkpoint-labels.yml` to swap `checkpoint/pending` to `checkpoint/<tag>` for the PRs listed in the report's `- Included PRs:` header.
+- Commits in the stack do not change the ledger. Only the checkpoint commit writes its tables.
 - A row's identity is its commit. Commit(s) holds the commit's 8-character hash as a backticked link to its full commit URL (``[`2dc9ec5b`](commit URL)``), and each checkpoint refreshes it, because a rebase changes every hash. Use the same 8-character backticked link format for commit mentions across `_fork/`.
 - Every row has a Kind. [Kinds of divergence](#kinds-of-divergence) defines them.
-- A PR changes only the Checkpoint Queue: it adds a row, or edits one that is still there. A change to a row already in Divergences is a `follow-up` row.
 - Upstream holds links to upstream PRs or N/A, and nothing else. Link every `substrate#N` mention across `_fork/` as `[substrate#N](https://github.com/agent-substrate/substrate/pull/N)`.
-- Cells stay short. Notes is a few words, and longer text goes in a numbered note right under the table.
-- Depends on is never blank. It holds 8-character hashes in backticks from Divergences, the `#N` of a row in the Checkpoint Queue, or N/A. A fork ops row never depends on a row of another kind.
+- Cells stay short. Notes is a few words (<= 100 chars), and longer text in Divergences goes in a numbered note right under the table.
+- Depends on is never blank. It holds 8-character hashes in backticks from Divergences, the `#N` of another pending PR, or N/A. A fork ops row never depends on a row of another kind.
 - Every row names a maintainer, who drives the change's upstream PRs or tracks the row when an upstream PR has an external author.
 - Only a checkpoint edits the Base section.
 - The Checkpoints section is the log of checkpoints, newest first. Only a checkpoint writes it. Each row links that checkpoint's report.
-- Every row has an Added Date, the day the change entered the fork. A commit's own date changes at every checkpoint, so the ledger keeps it. A soft row older than a month is flagged at the next checkpoint.
+- Every row has an Added Date, the day the change entered the fork (captured from the PR merge date at its first checkpoint). A commit's own date changes at every checkpoint, so the ledger keeps it. A soft row older than a month is flagged at the next checkpoint.
 - There is no cap on rows. A maintainer looks at the growth at each checkpoint.
 - Each version branch carries its own ledger.
 
-`python3 _fork/tools/checkpoint.py` is the checkpoint helper. Its `plan`, `regroup`, `rebase`, `check`, `report`, and `seal` commands run a checkpoint. `verify-ledger` checks the ledger's format, and with `--base` it also checks the hashes in Divergences against the stack. `stamp` rewrites those hashes after commits were amended or signed again. `sign-off` is interactive and human-only: it marks the newest report `finalized`, re-checks the ledger, prompts for confirmation, and amends the checkpoint commit with `Signed-off-by`. A PR author never has to run it.
+`python3 _fork/tools/checkpoint.py` is the checkpoint helper. Its `populate-prs`, `plan`, `regroup`, `rebase`, `check`, `report`, and `seal` commands run a checkpoint. `parse-pr-meta` validates PR metadata JSON (used by CI). `verify-ledger` checks the ledger's format, and with `--base` it also checks the hashes in Divergences against the stack. `stamp` rewrites those hashes after commits were amended or signed again. `sign-off` is interactive and human-only: it marks the newest report `finalized`, re-checks the ledger, prompts for confirmation, and amends the checkpoint commit with `Signed-off-by`. A PR author never has to run it.
 
 ## Pull requests
 
 - A PR targets `dev`. A backport targets the older `substrate-X.Y` branch it fixes.
 - Squash is the only merge method. Each PR becomes one commit whose title ends in its PR number, `(#N)`. Do not edit the number out.
-- Every PR adds a row to the ledger's Checkpoint Queue, or updates the row it belongs to. Dependabot PRs are the exception.
+- Every PR fills in the `## Fork Ledger Metadata (Required)` block in its description rather than editing `_fork/divergence.md`. Dependabot PRs are the exception.
 - A change that upstream could take goes upstream first when possible.
 
-### Classification
+### Fork Ledger Metadata
 
-Every PR declares exactly one classification in its description:
+Every PR fills out the `## Fork Ledger Metadata (Required)` fields in its description:
 
-1. `upstream-first`: a general bug fix, performance improvement, or extensibility hook that should land upstream first, or at the same time. Its fork PR is a cherry-pick of the upstream change onto `dev`.
-2. `upstream-candidate`: a change developed in this fork that is generally useful and planned for upstream once validated.
-3. `fork-only`: an RL-specific feature, experiment, benchmark, temporary workaround, or fork ops change that is not meant for upstream right now.
-4. `upstream-sync`: code upstream has already merged. That is a cherry-pick of an upstream commit the base does not include yet, or cleanup that removes fork code upstream has absorbed.
+- **Kind** (required): one of `fork ops`, `soft`, `hard`, `override`, or `follow-up` ([Kinds of divergence](#kinds-of-divergence)). `.github/workflows/fork-pr-labels.yml` mirrors this value to a `kind/*` label and applies `checkpoint/pending` on PRs targeting `dev` or `substrate-*`.
+- **Upstream** (required): `N/A`, or comma-separated `[substrate#N](https://github.com/agent-substrate/substrate/pull/N)` links / full upstream PR URLs.
+- **Depends on** (defaults to `N/A`): `N/A`, comma-separated backticked 8-char hashes from `Divergences`, or pending `#N` PR numbers. Required to name exactly one target when `Kind` is `follow-up`.
+- **Notes** (required, <= 100 visible chars): short reason or context for the ledger row (why carried, upstream plan, or follow-up scope).
+- **Maintainer** (optional): defaults to `@<author>`, or comma-separated `@handle`s.
+- **Description** (optional, <= 60 visible chars): defaults to the PR title (override when the PR title exceeds 60 chars).
 
-The classification describes the PR. The Kind in the ledger row says how long the change is expected to stay.
-
-Dependabot PRs carry no classification, because Dependabot writes the PR description. The Fork Policy Check skips them.
+Dependabot PRs carry no Fork Ledger Metadata block, because Dependabot writes the PR description. The Fork Policy Check skips them.
 
 ### What CI checks
 
-The Fork Policy Check runs on each PR. It fails when the PR:
+The Fork Policy Check runs on each PR (calling `checkpoint.py parse-pr-meta`). It fails when the PR:
 
 - targets `upstream-main`;
-- does not have exactly one classification checked;
-- does not change the ledger's Checkpoint Queue: every PR adds a row there or updates one;
-- adds or edits a queue row that is not well formed;
-- changes what only a checkpoint writes in the ledger: the Divergences table, Base, or Checkpoints.
+- is missing or has an invalid `Kind`, `Upstream`, `Depends on`, `Notes`, `Maintainer`, or `Description` field in its Fork Ledger Metadata block (including a `follow-up` PR that does not name exactly one target, a `fork ops` PR depending on a non-`fork ops` row, or an unlinked `substrate#N` mention);
+- edits `_fork/divergence.md` (only `fork ops` doc/glossary PRs may touch `_fork/divergence.md`, and never its `Divergences`, `Base`, or `Checkpoints` sections or table rows under `Checkpoint Queue`).
 
-The check also warns, without failing, when no row in the queue lists the PR's number. Open the PR first, then push the row with its number. Reviewers check the other rules.
+The check warns, without failing, when a `soft` PR mixes core upstream files with RL-isolated files. Reviewers check the other rules.
 
 ## Code and directory isolation
 
@@ -169,19 +166,19 @@ Code under `_fork/extern/` needs a ledger row like any feature.
 
 Many RL features and performance changes have to edit core components directly. That is expected.
 
-For a change meant for upstream (`upstream-candidate` or `upstream-first`):
+For a `soft` change (or any change meant for upstream):
 
 - Edit the core component in place.
 - Keep the change single-purpose and free of RL-only coupling, so it can be cherry-picked onto upstream's `main`.
 - Avoid reformatting, import reordering, and unrelated refactors in upstream's files. They cause conflicts at every checkpoint.
 
-For a `fork-only` addition inside a core package:
+For a fork-only addition inside a core package (for example in a `hard` change):
 
 - Put the new code in a separate file in the same package, named `rl_*.*` or `*_rl.*`.
 - Keep the edit to upstream's file to a small hook, interface call, or config check.
 - Mark that edit with a `FORK-ONLY(substrate-rl)` comment.
 
-Never mix `fork-only` edits and edits meant for upstream in one PR.
+Never mix fork-only edits and edits meant for upstream in one PR.
 
 ### The FORK-ONLY marker
 
@@ -217,14 +214,14 @@ A checkpoint is the only time a version branch moves, or a new one is created.
 - For a security fix in a module upstream owns, cherry-pick upstream's own bump onto `dev` through a PR when there is one. The checkpoint whose base includes it proposes dropping it.
 - A bump upstream does not have yet is a row of Kind `override`. It is flagged at every checkpoint until the base has the fix.
 - A bump of a fork-owned module or workflow is squashed into the commit that owns it at the next checkpoint.
-- Dependabot PRs add no row to the Checkpoint Queue. The checkpoint folds each one into the commit that owns the dependency, or into the dependency overrides commit.
+- Dependabot PRs carry no Fork Ledger Metadata block. The checkpoint folds each one into the commit that owns the dependency, or into the dependency overrides commit.
 - Whether Dependabot stays on for the fork's own modules under `_fork/extern/` and for its own workflows is not decided.
 
 ## Upstreaming
 
 - Open an upstream issue early for a non-trivial feature or design change, to agree with upstream's maintainers before polishing a large PR.
 - Keep an upstream PR self-contained. It must build, pass tests, and make sense on upstream's `main`, with no fork-only packages, no `FORK-ONLY` markers, and without the ledger file.
-- When an upstream PR is opened, its URL goes in the Upstream cell of the change's ledger row. For a row still in the Checkpoint Queue, edit the row. For a row already in Divergences, that is a small PR that adds a `follow-up` row with the URL.
+- When an upstream PR is opened, record its URL so the next checkpoint detects absorption. If the fork PR has not been checkpointed yet, edit its `- **Upstream:**` line directly on GitHub (no follow-up PR needed). If the change is already in Divergences, include the URL in any `follow-up` PR's `- **Upstream:**` field or give it to the maintainer at the next checkpoint.
 
 For the git commands, see [upstreaming.md](upstreaming.md).
 

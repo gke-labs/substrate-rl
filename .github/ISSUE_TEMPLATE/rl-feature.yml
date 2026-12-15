@@ -34,14 +34,15 @@ body:
       required: true
 
   - type: dropdown
-    id: classification
+    id: kind
     attributes:
-      label: Expected Fork Classification
-      description: See _fork/policy.md for definitions.
+      label: Expected Divergence Kind
+      description: See _fork/policy.md#kinds-of-divergence for definitions.
       options:
-        - upstream-first (submit directly to agent-substrate/substrate)
-        - upstream-candidate (validate in substrate-rl, then stream upstream)
-        - fork-only (RL-specific; keep isolated in substrate-rl)
+        - soft (short-lived; plan to upstream to agent-substrate/substrate)
+        - hard (long-lived fork divergence; requires written reason and checkpoint sign-off)
+        - fork ops (fork-only CI, docs, skills, or release automation)
+        - N/A (unsure yet or no code divergence)
     validations:
       required: true
 

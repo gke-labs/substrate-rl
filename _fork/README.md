@@ -9,7 +9,7 @@ Substrate is [agent-substrate/substrate](https://github.com/agent-substrate/subs
 Read "Start here", then the section for what you do in this repository.
 
 | File | What it is |
-| :--- | :--- |
+| :-- | :-- |
 | [divergence.md](divergence.md) | The ledger: every change the fork carries |
 | [policy.md](policy.md) | The rules, as a reference |
 | [upstreaming.md](upstreaming.md) | Git commands for sending a change upstream |
@@ -76,9 +76,9 @@ flowchart LR
     D -- "next checkpoint" --> E["retired"]
 ```
 
-1. You open a PR into `dev`. The PR adds its own row to the ledger's Checkpoint Queue, or updates the row it belongs to. A CI check makes sure the PR changes the queue.
+1. You open a PR into `dev` and fill out `## Fork Ledger Metadata (Required)` in the PR description (never editing `_fork/divergence.md`). CI validates the fields and labels the PR with `kind/*` and `checkpoint/pending`.
 2. The PR is squash-merged, so it becomes one commit on `dev`.
-3. The next checkpoint moves the commit into its place in the stack and updates the version branch. It takes the row change out of the commit and writes the row into the ledger's Divergences table, in the checkpoint commit.
+3. The next checkpoint fetches the pending PRs' metadata (`checkpoint.py populate-prs`), moves each commit into its place in the stack, updates the version branch, and writes the rows into the ledger's Divergences table in the checkpoint commit. Pushing the `substrate-rl-*` checkpoint tag swaps `checkpoint/pending` to `checkpoint/<tag>` on every included PR.
 4. The change goes upstream as its own PR, when upstream can take it.
 5. Once a Substrate release includes it, the next checkpoint proposes dropping the commit and its row. The agent compares the fork's change with upstream's version, the maintainer confirms, and the checkpoint report and the ledger's Checkpoints section record it.
 
@@ -106,7 +106,7 @@ To keep the fork healthy without interfering with upstream Substrate's maintaina
 - To see what differs from upstream, read the [ledger](divergence.md). Its Base section names the Substrate release the branch sits on.
 
 | Branch | Base | Status |
-| :--- | :--- | :--- |
+| :-- | :-- | :-- |
 | `substrate-1.1` | v1.1.0-rc.1, moving to v1.1.0 when it ships | The current line |
 | `substrate-1.0` | Upstream's 1.0 release line | The older line. It takes fixes only. |
 
@@ -133,15 +133,14 @@ A fix or improvement that is not specific to RL should go upstream first. If the
 ### What a PR needs
 
 - One purpose.
-- Exactly one classification checked in the PR template. [policy.md](policy.md#classification) defines the four.
-- A change in the ledger's Checkpoint Queue: its own row, or an update to the row it belongs to, with the PR's number added to that row's PR cell. Add the number once the PR is open. Leave the Divergences table alone: only a checkpoint writes it. CI checks this.
-- One kind, from [policy.md](policy.md#kinds-of-divergence): `fork ops` for what the fork needs to exist, such as CI and these docs, and `soft` or `hard` for a feature. A change that needs both fork ops and a feature is two PRs.
-- The kind `follow-up` when the PR changes something the ledger already lists. Its row names that one row in Depends on, and the checkpoint squashes the PR into that commit. A follow-up can also change only the row, for example to add an upstream PR's URL.
+- A completed `## Fork Ledger Metadata (Required)` block in the PR description (`Kind`, `Upstream`, `Depends on`, `Notes`, and optional `Maintainer` / `Description`). Leave `_fork/divergence.md` untouched: only checkpoints edit it. CI checks this and mirrors `Kind` to a `kind/*` label plus `checkpoint/pending`.
+- One `Kind` from [policy.md](policy.md#kinds-of-divergence): `fork ops` for what the fork needs to exist, such as CI and these docs, and `soft` or `hard` for a feature. A change that needs both fork ops and a feature is two PRs.
+- The `Kind` `follow-up` when the PR fixes or updates an existing change (a commit hash in `Divergences` or an earlier pending `#N` PR on `dev`). Name that single target in `Depends on`, and the checkpoint squashes the PR into that commit.
 - A `FORK-ONLY(substrate-rl)` comment on each fork-only edit to one of upstream's files.
 
 ### What happens after review
 
-The PR is squash-merged. GitHub puts the PR number at the end of the commit title, as `(#N)`, and the ledger uses that number to tie the commit to its row.
+The PR is squash-merged. GitHub puts the PR number at the end of the commit title, as `(#N)`, and `checkpoint.py populate-prs` uses that number to pull the PR's Fork Ledger Metadata at the next checkpoint.
 
 The commit then sits on `dev`. At the next checkpoint it moves to the end of its layer, or is squashed into the commit it follows up on.
 
@@ -165,7 +164,7 @@ The reviewer confirms that each commit without a CLA is an unmodified upstream c
 
 You own a change when your handle is in the Maintainer column of its ledger row.
 
-- You drive its upstream PR. Record its URL in the change's ledger row. If the row is still in the Checkpoint Queue, edit it. If it is already in Divergences, add a `follow-up` row to the queue.
+- You drive its upstream PR. Record its URL so the next checkpoint sees it: if the fork PR has not been checkpointed yet, edit `- **Upstream:**` directly in its GitHub PR description; if it is already in Divergences, include the URL in a `follow-up` PR's `- **Upstream:**` field or tell the maintainer at the next checkpoint.
 - Know its kind. A soft change is flagged once it has been in the fork for more than about a month. A hard change is looked at again at every checkpoint. [policy.md](policy.md#kinds-of-divergence) defines both.
 - When a Substrate release includes your change, the next checkpoint proposes dropping the commit, and compares your change with what upstream merged. Read that comparison in the report: if upstream's version lacks something the fork needs, say so before the maintainer confirms. Then the change is retired.
 
@@ -186,11 +185,9 @@ Read the resolution, confirm it or fix it, and test the feature again. Do this e
 ### Reviewing PRs
 
 - The PR targets the right branch.
-- Exactly one classification is checked.
-- The PR adds or updates its row in the Checkpoint Queue, with the right kind, and does not touch the Divergences table.
-- Upstream holds only PR links or N/A, Depends on is never blank, and the cells are short, with longer notes as numbered notes under the table.
+- `## Fork Ledger Metadata (Required)` is filled in with the right `Kind`, `Upstream`, `Depends on`, and `Notes` (and `_fork/divergence.md` is untouched).
 - A fork ops change does not depend on a feature.
-- There is a plan for upstream: a link to the upstream PR, or a reason there is none.
+- There is a plan for upstream: a link to the upstream PR, or a clear reason in `Notes`.
 - Squash-merge, and keep `(#N)` in the title.
 
 ### Running a checkpoint
@@ -198,7 +195,7 @@ Read the resolution, confirm it or fix it, and test the feature again. Do this e
 There are three kinds of run:
 
 | Kind | Base | When |
-| :--- | :--- | :--- |
+| :-- | :-- | :-- |
 | Routine | Stays the same | As needed, to bring new `dev` commits to the version branch |
 | Release | Moves to a new Substrate release | At every Substrate release |
 | Dry run | Either | Any time. It builds a preview and a report, and nothing moves. |
@@ -209,11 +206,11 @@ There are three kinds of run:
 4. Read the report under [`checkpoints/`](checkpoints/) (following [`TEMPLATE.md`](checkpoints/TEMPLATE.md)). It records metadata, Validation, Absorbed by upstream, Dropped by decision, Carried Over (every commit in the new stack, noting conflicts, check failures, and partly absorbed rows), an Active stack snapshot matching the ledger's Divergences table, and Additional Notes.
 5. Confirm each absorbed change: the report says how the fork's change differs from upstream's version. A change upstream never merged is dropped only by your decision, with your reason in the report. Go through every flagged item with its owner, and confirm each row the agent drafted. The agent never decides these.
 6. Re-run regression tests as needed, and check that CI is green on the preview.
-7. Promote. Tag the old tips of the version branch and `dev` under `archive/`. Push the new stack to the version branch and tag it `substrate-rl-X.Y-YYYY-MM-DD`. Reset `dev` to it. Post the rebase command on every open PR.
+7. Promote. Tag the old tips of the version branch and `dev` under `archive/`. Push the new stack to the version branch and tag it `substrate-rl-X.Y-YYYY-MM-DD`. Pushing that tag runs `.github/workflows/fork-checkpoint-labels.yml`, which swaps `checkpoint/pending` to `checkpoint/<tag>` on every PR listed in the report's `- Included PRs:` header. Reset `dev` to it. Post the rebase command on every open PR.
 
 Only maintainers push to a version branch or reset `dev`.
 
-The [helper](tools/checkpoint.py) does the git work of these steps: `plan`, `regroup`, `rebase`, `check`, `report`, and `seal`. The agent runs them, checks each result by eye, and resolves what the helper cannot decide. The helper never pushes. A human maintainer can run `sign-off [branch ...]` to flip the report to `finalized`, verify the ledger, and amend the checkpoint commit with `Signed-off-by`; it requires an interactive terminal and refuses to run otherwise.
+The [helper](tools/checkpoint.py) does the git work of these steps: `populate-prs`, `plan`, `regroup`, `rebase`, `check`, `report`, and `seal`. The agent runs them, checks each result by eye, and resolves what the helper cannot decide. The helper never pushes. A human maintainer can run `sign-off [branch ...]` to flip the report to `finalized`, verify the ledger, and amend the checkpoint commit with `Signed-off-by`; it requires an interactive terminal and refuses to run otherwise.
 
 Signing the commits again changes their hashes, and so does any rebase. Before you push the version branch, run `stamp --base <base>` if the hashes changed, amend the checkpoint commit, and make sure `verify-ledger --tidy --base <base>` passes.
 
@@ -232,7 +229,7 @@ You have to know a flagged feature well enough to judge its conflict resolution.
 
 ### Getting an upstream change early
 
-Cherry-pick the upstream commit onto `dev` through a normal PR, with a ledger row that names the upstream PR. Every commit on `dev` comes from a PR, and an upstream cherry-pick is no exception. The release checkpoint whose base includes it proposes dropping it, and the maintainer confirms.
+Cherry-pick the upstream commit onto `dev` through a normal PR with `Kind: soft` and the upstream PR link in `- **Upstream:**`. Every commit on `dev` comes from a PR, and an upstream cherry-pick is no exception. The release checkpoint whose base includes it proposes dropping it, and the maintainer confirms.
 
 When cherry-picks are no longer enough, a maintainer can checkpoint onto a chosen commit of upstream's `main`. The base goes back to a release once one includes that commit.
 
@@ -251,7 +248,7 @@ Read [`.agents/rules/fork-policy.md`](../.agents/rules/fork-policy.md) first. Tw
 - [`fork-checkpoint`](../.agents/skills/fork-checkpoint/SKILL.md): the mechanical side of a checkpoint.
 - [`fork-upstream-pr`](../.agents/skills/fork-upstream-pr/SKILL.md): preparing a branch for an upstream PR.
 
-Agents do the mechanical work. They never push, never decide a flagged item, and never pick a classification.
+Agents do the mechanical work. They never push, never decide a flagged item, and never pick a Kind.
 
 ## Tradeoffs
 
@@ -303,7 +300,7 @@ When the fork needs a commit that only lives on upstream `main`, prefer cherry-p
 - **Base**: the Substrate release a version branch sits on. The ledger records it.
 - **Stack**: the fork's commits on top of the base.
 - **Layer**: a part of the stack. The order is fork ops, features, dependency overrides, then the checkpoint commit. A row's kind tells its layer.
-- **Ledger**: [divergence.md](divergence.md). Its Divergences table has one row per commit in the stack, and the Checkpoint Queue has one row per PR merged since.
+- **Ledger**: [divergence.md](divergence.md). Its Divergences table has one row per commit in the stack, and its Checkpoint Queue links to merged PRs labelled `checkpoint/pending` awaiting the next checkpoint.
 - **Kind**: how long a change is expected to stay: `fork ops`, `soft`, `hard`, or `override`. A PR's row can also be a `follow-up`. [policy.md](policy.md#kinds-of-divergence) defines each.
 - **Checkpoint**: the approved step that moves a version branch.
 - **Checkpoint record**: what a checkpoint leaves behind. One row in the ledger's [Checkpoints](divergence.md#checkpoints) section, and its report under [`checkpoints/`](checkpoints/).
