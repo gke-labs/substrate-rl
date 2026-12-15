@@ -76,6 +76,7 @@ var (
 	podIPs             = pflag.String("pod-ips", "", "The comma-separated IPs of the current pod")
 	fcBinary           = pflag.String("firecracker-binary", "firecracker", "Path to the firecracker binary when omitted from runtime_asset_paths.")
 	snapshotStagingDir = pflag.String("snapshot-staging-dir", "", "Optional directory (e.g. tmpfs) where Firecracker writes snapshots before sparse/extent copy to checkpoint_dir.")
+	blockDiskBytes     = pflag.Int64("block-disk-bytes", 0, "Size of each actor's writable disks (rootfs upper and durable-dir volumes). 0 sizes them to the node filesystem, so only the node's disk bounds an actor. The images are sparse.")
 	guestDebug         = pflag.Bool("guest-debug", false, "Enable guest debugging (agent debug logs, debug console, and serial console).")
 	showVersion        = pflag.Bool("version", false, "Print version and exit.")
 	logLevelFlag       = pflag.String("log-level", "info", "Minimum log level: debug, info, warn, or error.")
@@ -211,7 +212,7 @@ func do(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	svc := NewService(*podUID, *fcBinary, *guestDebug, *maxActors, tunnel, actorLogger, bootID, newDefaultDiskStore())
+	svc := NewService(*podUID, *fcBinary, *guestDebug, *maxActors, tunnel, actorLogger, bootID, newDefaultDiskStore(*blockDiskBytes))
 	svc.snapshotStagingDir = *snapshotStagingDir
 	svc.throttleMemory = cgroup.PSIEnabled(cgroup.Root)
 	_, cgroupKillErr := os.Stat(filepath.Join(cgroup.Root, "cgroup.kill"))

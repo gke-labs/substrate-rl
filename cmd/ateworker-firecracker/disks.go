@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path"
@@ -45,13 +46,18 @@ import (
 )
 
 const (
-	defaultBlockUpperBytes = 8 << 30
-	etcImageFile           = "etc.erofs"
-	etcSnapshotFile        = "rootfs-etc.erofs"
-	upperImageFile         = "upper.ext4"
-	upperSnapshotFile      = "rootfs-upper.ext4"
-	diskImageManifestFile  = "diskimage.json"
-	ext4FixedUUID          = "00000000-0000-4000-8000-00000000abcd"
+	// fallbackBlockDiskBytes sizes writable disks when the node filesystem
+	// can't be measured.
+	fallbackBlockDiskBytes = 8 << 30
+	// maxBlockDiskBytes is the largest ext4 image formatSparseExt4 can lay
+	// out with 4 KiB blocks, rounded down to whole block groups.
+	maxBlockDiskBytes     = (0xFFFFFFFF &^ (ext4BlocksPerGroup - 1)) * ext4BlockSize
+	etcImageFile          = "etc.erofs"
+	etcSnapshotFile       = "rootfs-etc.erofs"
+	upperImageFile        = "upper.ext4"
+	upperSnapshotFile     = "rootfs-upper.ext4"
+	diskImageManifestFile = "diskimage.json"
+	ext4FixedUUID         = "00000000-0000-4000-8000-00000000abcd"
 
 	driverMMIOBlock = "mmioblk"
 	guestBlkBaseDir = "/run/kata-containers/blk"
@@ -96,12 +102,41 @@ type diskStore struct {
 	locks      sync.Map
 }
 
-func newDefaultDiskStore() *diskStore {
+// newDefaultDiskStore sizes each writable disk (rootfs upper and durable-dir
+// volumes) at diskBytes, or at the node filesystem holding them when diskBytes
+// is 0.
+func newDefaultDiskStore(diskBytes int64) *diskStore {
+	if diskBytes <= 0 {
+		diskBytes = nodeDiskBytes(nodepath.BasePath)
+	}
 	return &diskStore{
 		cacheDir:   filepath.Join(nodepath.BasePath, "fc-disk-cache"),
-		upperBytes: defaultBlockUpperBytes,
+		upperBytes: diskBytes,
 		podResolv:  "/etc/resolv.conf",
 	}
+}
+
+// nodeDiskBytes returns the size of the filesystem holding dir, so an actor's
+// writable disks are bounded only by the node, as gVisor and Cloud Hypervisor
+// actors writing to host directories are. The images are sparse, so the size
+// costs nothing until the guest writes, and snapshot uploads skip the holes.
+func nodeDiskBytes(dir string) int64 {
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		slog.Warn("Can't measure the node filesystem; using the fallback disk size",
+			slog.String("dir", dir), slog.Int64("bytes", fallbackBlockDiskBytes), slog.Any("err", err))
+		return fallbackBlockDiskBytes
+	}
+	return clampBlockDiskBytes(int64(st.Blocks) * int64(st.Bsize))
+}
+
+// clampBlockDiskBytes rounds n down to whole MiB within what ext4 supports.
+func clampBlockDiskBytes(n int64) int64 {
+	n = min(n, maxBlockDiskBytes) &^ (1<<20 - 1)
+	if n < fallbackBlockDiskBytes {
+		return fallbackBlockDiskBytes
+	}
+	return n
 }
 
 func newDiskStore(cacheDir string, imageStore *imagecache.Store, upperBytes int64) *diskStore {
