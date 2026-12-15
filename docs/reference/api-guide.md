@@ -184,7 +184,9 @@ toolkit. Each application container gets:
   of the pod. Other NVIDIA nodes of the pod (`nvidia-uvm-tools`,
   `nvidia-modeset`) are not passed on: gVisor does not support them;
 - the driver root, mounted read-only at the same path;
-- `/usr/local/nvidia/lib64` at the front of `LD_LIBRARY_PATH`;
+- `/usr/local/nvidia/lib64` at the front of `LD_LIBRARY_PATH`. An
+  `LD_LIBRARY_PATH` of the image that already has this directory is not
+  changed;
 - `/usr/local/nvidia/bin` at the end of `PATH`, so `nvidia-smi` runs by name
   and shadows no program of the image.
 
@@ -200,8 +202,11 @@ A cluster whose device plugin mounts no driver into the pod is not supported.
 
 Requirements:
 
-- **The gate on `atecontroller`.** It forwards its gates to the workers. Turning
-  the gate on or off rolls the worker pods.
+- **The gate on `atecontroller`.** It forwards its gates to the workers of
+  each pool. Turning the gate on or off rolls the worker pods.
+- **A worker image that knows the gate, in each pool.** A worker stops at
+  startup on a gate name that it does not know. Update the `workerImage` of
+  each pool before you turn the gate on.
 - **A driver version that the pinned `runsc` supports**
   (`runsc nvproxy list-supported-drivers`).
 - **`atelet` on the GPU nodes.** The `atelet` DaemonSet tolerates the
