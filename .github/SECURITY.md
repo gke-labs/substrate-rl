@@ -1,3 +1,6 @@
+<!-- FORK-ONLY(substrate-rl): Fork security reporting scope note -->
+> **Note (gke-labs/substrate-rl soft fork):** Report vulnerabilities in fork-only changes or fork builds of `gke-labs/substrate-rl` through [gke-labs/substrate-rl Private Vulnerability Reporting](https://github.com/gke-labs/substrate-rl/security/advisories/new) or directly to the maintainers in [`MAINTAINERS.md`](../MAINTAINERS.md). Report vulnerabilities in upstream Agent Substrate to `agent-substrate/substrate` as described below.
+
 # Security Policy
 
 ## Reporting a Vulnerability

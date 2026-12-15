@@ -1,0 +1,3 @@
+# FORK-ONLY(substrate-rl): Fork owners always override upstream ownership
+# so PRs in gke-labs/substrate-rl route to fork maintainers only.
+* @diamondburned @tomergee @sunnylovestiramisu @vicentefb

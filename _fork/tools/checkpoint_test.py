@@ -848,6 +848,117 @@ class CheckpointTest(unittest.TestCase):
         status, out = repo.helper("verify-ledger", "--tidy", "--base", "v1.0")
         self.assertEqual(status, 0, out)
 
+    def test_plan_blocks_unacked_governance_and_reports_acked(self):
+        repo = self.repo
+        repo.git("checkout", "-q", "v1.1")
+        repo.commit("upstream: add governance, ownership, and workflow", {
+            "CODEOWNERS": "* @upstream\n",
+            "cmd/api/OWNERS": "approvers:\n- upstream\n",
+            "CONTRIBUTING.md": "DCO rules\n",
+            ".github/workflows/triage.yaml": "name: triage\n",
+            "vendor/dep/OWNERS": "ignored\n",
+        })
+        repo.git("tag", "-f", "v1.1")
+        repo.git("checkout", "-q", "substrate-1.0")
+
+        plan_path = repo.state_file("plan.json")
+        self.assertFalse(os.path.exists(plan_path))
+
+        status, out = repo.helper("plan", "--version-branch", "substrate-1.0", "--dev", "substrate-1.0", "--new-base", "v1.1")
+        self.assertNotEqual(status, 0)
+        self.assertFalse(os.path.exists(plan_path))
+        for expected in ("CODEOWNERS", "cmd/api/OWNERS", "CONTRIBUTING.md", ".github/workflows/triage.yaml",
+                         "git diff", "--ack-governance .github/workflows/triage.yaml"):
+            self.assertIn(expected, out)
+        self.assertNotIn("vendor/dep/OWNERS", out)
+
+        status, out = repo.helper("plan", "--version-branch", "substrate-1.0", "--dev", "substrate-1.0", "--new-base", "v1.1",
+                                  "--ack-governance", "CODEOWNERS")
+        self.assertNotEqual(status, 0)
+        self.assertFalse(os.path.exists(plan_path))
+
+        status, out = repo.helper(
+            "plan", "--version-branch", "substrate-1.0", "--dev", "substrate-1.0", "--new-base", "v1.1",
+            "--ack-governance", "CODEOWNERS",
+            "--ack-governance", "cmd/api/OWNERS",
+            "--ack-governance", "CONTRIBUTING.md",
+            "--ack-governance", "./.github/workflows/triage.yaml",
+        )
+        self.assertEqual(status, 0, out)
+        self.assertTrue(os.path.exists(plan_path))
+        self.assertIn("GOVERNANCE (acked): [A] .github/workflows/triage.yaml (workflow)", out)
+        with open(plan_path) as f:
+            plan = json.load(f)
+        self.assertEqual(
+            [(c["path"], c["status"], c["category"]) for c in plan["governance_changes"]],
+            [
+                (".github/workflows/triage.yaml", "A", "workflow"),
+                ("CODEOWNERS", "A", "ownership"),
+                ("CONTRIBUTING.md", "A", "governance"),
+                ("cmd/api/OWNERS", "A", "ownership"),
+            ],
+        )
+
+        self.assertEqual(repo.helper("regroup", "--branch", "preview")[0], 0)
+        self.assertEqual(repo.helper("rebase")[0], 2)
+        repo.write("api.txt", "one\nTWO upstream, two fork\nthree\n")
+        repo.git("add", "api.txt")
+        self.assertEqual(repo.helper("rebase", "--continue")[0], 0)
+        self.assertEqual(repo.helper("report", "--date", "2026-06-08")[0], 0)
+        notes = repo.read("_fork/checkpoints/2026-06-08-substrate-1.0.md").split("## Additional Notes")[1]
+        for expected in (
+            "- Governance change ([A] `.github/workflows/triage.yaml`, workflow): **FILL IN**",
+            "- Governance change ([A] `CODEOWNERS`, ownership): **FILL IN**",
+            "- Governance change ([A] `CONTRIBUTING.md`, governance): **FILL IN**",
+            "- Governance change ([A] `cmd/api/OWNERS`, ownership): **FILL IN**",
+        ):
+            self.assertIn(expected, notes)
+
+    def test_seal_governance_guard(self):
+        repo = self.repo
+        # Branch directly off substrate-1.0 to model a first checkpoint promoting .github/CODEOWNERS from dev.
+        repo.git("checkout", "-q", "-b", "dev2", "substrate-1.0")
+        row = "| #15 | Add CODEOWNERS | fork ops | 2026-06-09 | N/A | N/A | @a |  |"
+        updated_ledger = repo.read(LEDGER).replace(f"{SEPARATOR}\n\n## Base", f"{SEPARATOR}\n{row}\n\n## Base")
+        repo.commit("fork: add CODEOWNERS (#15)", {
+            ".github/CODEOWNERS": "* @diamondburned\n",
+            "MAINTAINERS.md": "# Maintainers\n",
+            LEDGER: updated_ledger,
+        })
+        dev_tip = repo.git("rev-parse", "dev2")
+        repo.git("checkout", "-q", "substrate-1.0")
+        status, out = repo.helper("plan", "--version-branch", "substrate-1.0", "--dev", dev_tip)
+        self.assertEqual(status, 0, out)
+        status, out = repo.helper("regroup", "--branch", "preview")
+        self.assertEqual(status, 0, out)
+        report = "_fork/checkpoints/2026-06-09-substrate-1.0.md"
+        self.assertEqual(repo.helper("report", "--date", "2026-06-09")[0], 0)
+
+        # Competing OWNERS blocks seal without touching the ledger or committing.
+        repo.write("OWNERS", "approvers:\n- upstream\n")
+        repo.git("add", "OWNERS")
+        repo.git("commit", "-q", "--amend", "--no-edit")
+        status, out = repo.helper("seal")
+        self.assertNotEqual(status, 0)
+        self.assertIn("competing ownership file on HEAD: OWNERS", out)
+        self.assertEqual(repo.git("status", "--porcelain"), f"?? {os.path.dirname(report)}/")
+        self.assertFalse(repo.git("log", "-1", "--format=%s").startswith("chore(fork): checkpoint "))
+
+        # Dropping .github/CODEOWNERS present on dev (not yet on version branch) also blocks seal.
+        repo.git("rm", "-q", "OWNERS", ".github/CODEOWNERS")
+        repo.git("commit", "-q", "--amend", "--no-edit")
+        status, out = repo.helper("seal")
+        self.assertNotEqual(status, 0)
+        self.assertIn("missing fork governance file on HEAD: .github/CODEOWNERS", out)
+
+        # Restoring .github/CODEOWNERS (plus ignored vendor/foo/OWNERS) succeeds.
+        repo.write(".github/CODEOWNERS", "* @diamondburned\n")
+        repo.write("vendor/foo/OWNERS", "ignored\n")
+        repo.git("add", ".github/CODEOWNERS", "vendor/foo/OWNERS")
+        repo.git("commit", "-q", "--amend", "--no-edit")
+        status, out = repo.helper("seal")
+        self.assertEqual(status, 0, out)
+
 
 if __name__ == "__main__":
     unittest.main()
