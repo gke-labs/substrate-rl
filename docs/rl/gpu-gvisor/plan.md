@@ -91,9 +91,10 @@ From the gVisor source and user guide:
   each CUDA process before the save. The tool copies GPU memory into process
   memory. `runsc restore` needs no flag: the setting is in the image and the
   sentry runs the tool again after restore.
-- Reported in upstream #779, not run by us: without that flag, a checkpoint
-  of a process with a live CUDA context fails and the sandbox exits. In
-  Substrate the actor then stays in suspending.
+- Without that flag, a checkpoint of a process with a live CUDA context
+  fails and the sandbox exits (reported in upstream #779). The 2026-12-14 L4
+  run shows the same in Substrate: the actor goes to `CRASHED` and the worker
+  pod stays up.
 - Not supported by gVisor: MIG, GPU checkpoints on arm64. Not supported by
   `cuda-checkpoint` (its README): UVM memory and CUDA IPC memory.
 
@@ -440,7 +441,7 @@ driver copies the data back to the GPU.
 | Option | What the actor keeps | Cost |
 | :--- | :--- | :--- |
 | A. `cuda-checkpoint` (future work) | Process memory and GPU memory | All cons above |
-| B. `ROOTFS` fidelity for GPU actors | Files only; the process starts again and loads its GPU state again | No new dependency. Resume time is the cold start of the workload (model load). Needs no code beyond phase 1; not run yet (GPU-3.9). |
+| B. `ROOTFS` fidelity for GPU actors | Files only; the process starts again and loads its GPU state again | No new dependency. Resume time is the cold start of the workload (model load). Needs no code beyond phase 1. The 2026-12-14 L4 run covers it (GPU-3.9). |
 | C. The workload releases its CUDA context before suspend | Process memory; GPU state is rebuilt by the workload | Needs a suspend signal to the workload and code in the workload. Not tested: the T4 run covers a process that never opened a context. |
 
 B and C need no work in Substrate beyond phase 1. A is the only option that

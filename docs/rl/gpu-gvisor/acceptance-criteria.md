@@ -63,7 +63,7 @@ the 2026-12-14 run uses that driver on `v8`. `v7` has no command output. GPU-0.3
 
 | ID | Criterion | Evidence |
 | :--- | :--- | :--- |
-| GPU-3.9 | A GPU actor with `ROOTFS` fidelity suspends and resumes through the Substrate API. After the resume the probe reports the GPU, a new `boot_nonce` and `counter` 0, a bump works, and a file that the actor wrote before the suspend is present. Met by the 2026-12-14 run on L4. | Cluster run |
+| GPU-3.9 | A GPU actor with `ROOTFS` fidelity suspends and resumes through the Substrate API. After the resume the probe reports the GPU, a new `boot_nonce` and `counter` 0, a bump works, and a file that the actor wrote before the suspend is present. Met by the 2026-12-14 run on L4: the CUDA step of the e2e suite shows the probe values, and the `env-rl` evaluation loops of the same run show the file. The e2e suite has no file check yet (follow-up). | Cluster run |
 | GPU-3.10 | A second suspend and resume of the same actor gives the same result. | Cluster run |
 | GPU-3.11 | Admission rejects a template that asks for a GPU and for memory fidelity, for suspends and for the golden snapshot. A GPU template with no `snapshotConfig` is rejected, because the default is `MEMORY`. A GPU template with `ROOTFS` or `VOLUMES` fidelity for its suspends, and the same for its golden snapshot or golden snapshots disabled, is accepted. | Validation test |
 | GPU-3.12 | A golden snapshot of a GPU template at `ROOTFS` fidelity is created, and an actor from it starts with a working GPU. | Cluster run |
@@ -81,7 +81,7 @@ the 2026-12-14 run uses that driver on `v8`. `v7` has no command output. GPU-0.3
 
 | ID | Criterion | Evidence |
 | :--- | :--- | :--- |
-| GPU-5.1 | The e2e suite `internal/e2e/suites/gpu` passes on a cluster with a GPU node, with `E2E_GPU_REQUIRED=true` and the CUDA step on. The CUDA step includes the `ROOTFS` suspend and resume of GPU-3.9. Met by the 2026-12-14 run on L4. | One passing run |
+| GPU-5.1 | The e2e suite `internal/e2e/suites/gpu` passes on a cluster with a GPU node, with `E2E_GPU_REQUIRED=true` and the CUDA step on. The CUDA step includes the `ROOTFS` suspend and resume of GPU-3.9, without its file check. Met by the 2026-12-14 run on L4. | One passing run |
 | GPU-5.2 | Suspend time, resume time, and the time until the probe has its GPU buffer again, are recorded at `ROOTFS` fidelity for the default 256 MiB buffer. | Results file |
 
 ## Phase 6: documentation
