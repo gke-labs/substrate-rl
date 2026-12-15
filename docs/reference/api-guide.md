@@ -233,8 +233,10 @@ Limits:
   and resumes with its memory.
 - A memory snapshot taken on a GPU worker records the number of GPUs
   (`nvidia_gpu_count`) and restores only on a worker with the same number. On
-  another worker, or after the gate is turned off, the actor cold boots with
-  its files. A memory snapshot taken on a worker with no GPU records no such
+  a worker with another number, or after the gate is turned off, the actor
+  cold boots with its files. The snapshot does not record the driver version,
+  the GPU model or the device number. A memory restore on another GPU worker,
+  or after a driver upgrade, is not tested. A memory snapshot taken on a worker with no GPU records no such
   value, so nothing but the worker selector keeps it off a GPU worker, and a
   memory restore there is not supported. The label rule above is thus a
   requirement when GPU pools and other gVisor pools share a cluster.
