@@ -1,3 +1,6 @@
+<!-- FORK-ONLY(substrate-rl): Fork governance pointer -->
+> **Note (gke-labs/substrate-rl soft fork):** Fork branching, PR rules, and checkpoint governance for `gke-labs/substrate-rl` live in [`_fork/policy.md`](_fork/policy.md) and [`MAINTAINERS.md`](MAINTAINERS.md). This document describes upstream Agent Substrate governance.
+
 # Governance
 
 Feedback is welcome via PR review or on the `ate-dev@googlegroups.com` mailing

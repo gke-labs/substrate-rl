@@ -36,7 +36,8 @@ const SourceLabel = "org.opencontainers.image.source"
 // SourceURL is the SourceLabel value for images built from this repository:
 // its GitHub URL, which ghcr.io matches. It cannot be derived from ModulePath,
 // which is a vanity import path.
-const SourceURL = "https://github.com/diamondburned/substrate-fork"
+// FORK-ONLY(substrate-rl): point image source label at the fork repository.
+const SourceURL = "https://github.com/gke-labs/substrate-rl"
 
 // RevisionLabel is the OCI image label naming the commit an image was built
 // from.
@@ -51,10 +52,13 @@ const VersionLabel = "org.opencontainers.image.version"
 // vMAJOR.MINOR.PATCH-PRERELEASE. hack/release/draft-release.sh accepts the same.
 var releaseTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
 
+// FORK-ONLY(substrate-rl): accept fork release tags alongside upstream semver tags.
+var releaseTagRL = regexp.MustCompile(`^substrate-rl-[0-9]+\.[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}(-[0-9]+)?$`)
+
 // CheckReleaseVersion returns an error unless version is a release tag.
 func CheckReleaseVersion(version string) error {
-	if !releaseTag.MatchString(version) {
-		return fmt.Errorf("%q is not a release tag (vMAJOR.MINOR.PATCH[-PRERELEASE])", version)
+	if !releaseTag.MatchString(version) && !releaseTagRL.MatchString(version) {
+		return fmt.Errorf("%q is not a release tag (vMAJOR.MINOR.PATCH[-PRERELEASE] or substrate-rl-X.Y-YYYY-MM-DD[-N])", version)
 	}
 	return nil
 }

@@ -772,6 +772,51 @@ def placing_hint(commit, title, files, base, ledger):
     return "; ".join(notes)
 
 
+GOV_SKIP_PREFIXES = ("vendor/", "_LICENSES/")
+GOV_OWNERSHIP_RE = re.compile(r"(^|/)((CODE)?OWNERS(_ALIASES)?|MAINTAINERS(\.md)?)$")
+GOV_DOC_RE = re.compile(
+    r"^(GOVERNANCE|CONTRIBUTING|SECURITY|CODE_OF_CONDUCT|SUPPORT)(\.md)?$"
+    r"|^\.github/(SECURITY|CONTRIBUTING|SUPPORT|FUNDING|release)\.(md|ya?ml)$"
+    r"|^\.github/(ISSUE_TEMPLATE(/.*)?|PULL_REQUEST_TEMPLATE(\.md)?)$"
+)
+GOV_ACTIONS = {
+    "ownership": (
+        "Keep fork .github/CODEOWNERS and MAINTAINERS.md (--ours on conflict). "
+        "Remove any newly added upstream CODEOWNERS, OWNERS, or OWNERS_ALIASES file "
+        "in the fork-ops commit so upstream maintainers are not requested on fork PRs."
+    ),
+    "governance": (
+        "Accept upstream edits while keeping FORK-ONLY(substrate-rl) blocks. "
+        "Flag to the maintainer if any change contradicts fork rules "
+        "(CLA vs DCO, security reporting links, or bot commands)."
+    ),
+    "workflow": (
+        "Inspect and ask the maintainer whether to delete, disable, or scope "
+        "to agent-substrate/substrate before enabling on gke-labs/substrate-rl."
+    ),
+}
+COMPETING_OWNERSHIP_RE = re.compile(r"(^|/)((CODE)?OWNERS(_ALIASES)?)$")
+REQUIRED_FORK_GOVERNANCE = (".github/CODEOWNERS", "MAINTAINERS.md")
+
+
+def scan_governance_changes(old_base, new_base):
+    """Lists upstream governance, ownership, and new workflow changes between two bases."""
+    changes = []
+    for path, status in sorted(changed(old_base, new_base).items()):
+        if path.startswith(GOV_SKIP_PREFIXES):
+            continue
+        if GOV_OWNERSHIP_RE.search(path):
+            cat = "ownership"
+        elif GOV_DOC_RE.search(path):
+            cat = "governance"
+        elif (status == "A" and path.startswith(".github/workflows/")) or path == ".github/dependabot.yml":
+            cat = "workflow"
+        else:
+            continue
+        changes.append({"path": path, "status": status, "category": cat})
+    return changes
+
+
 def cmd_plan(args):
     """Lists what a checkpoint has to do, and writes it to a plan file.
 
@@ -814,6 +859,10 @@ def cmd_plan(args):
        - Only some are: "absorb" is "partly". The commit is replayed, and
          a conflict names the upstream PRs the new base already has.
        - None are: the commit is replayed as usual.
+    8. When the base moves, scans upstream diffs between the old and new
+       base for governance, ownership, and new workflow files before
+       writing the plan file. Fails closed unless every matching path is
+       passed via --ack-governance.
 
     Editing the plan:
 
@@ -866,6 +915,23 @@ def cmd_plan(args):
         new_base = rev(args.new_base)
         new_name = (git("describe", "--tags", "--exact-match", new_base, check=False)
                     or re.sub(r"\^\{commit\}$", "", args.new_base))
+    gov_changes = scan_governance_changes(old_base, new_base) if new_base != old_base else []
+    acked = {p.removeprefix("./") for p in args.ack_governance}
+    unacked = [item for item in gov_changes if item["path"] not in acked]
+    if unacked:
+        diff_paths = " ".join(item["path"] for item in unacked)
+        ack_flags = " ".join(f"--ack-governance {item['path']}" for item in gov_changes)
+        lines = []
+        for item in unacked:
+            lines.append(f"  [{item['status']}] {item['path']} ({item['category']})")
+            lines.append(f"    Recommended action: {GOV_ACTIONS[item['category']]}")
+        sys.exit(
+            f"Upstream changed governance, ownership, or workflow files between {short(old_base)} and {short(new_base)};\n"
+            "stopping before writing plan.json so fork ownership and automation are not altered silently.\n"
+            + "\n".join(lines)
+            + f"\n  git diff {short(old_base)}..{short(new_base)} -- {diff_paths}\n"
+            + f"  Re-run plan with: {ack_flags}"
+        )
     stack, checkpoint = stack_commits(old_base, mark)
     suspicious = []
     touched = git("diff", "--name-only", f"{checkpoint}^", checkpoint).splitlines()
@@ -947,6 +1013,7 @@ def cmd_plan(args):
                            "partly" if entry["upstream_missing"] else "absorbed")
     plan = {"ledger": ledger, "branch": branch, "version": mark, "dev": dev, "checkpoint": checkpoint,
             "old_base": old_base, "old_base_name": old_name, "new_base": new_base, "new_base_name": new_name,
+            "governance_changes": gov_changes,
             "rows": rows, "stack": entries, "new": new, "suspicious": suspicious}
     out = args.out or state_path("plan.json")
     with open(out, "w") as f:
@@ -980,6 +1047,8 @@ def cmd_plan(args):
                   + (f"; it does not have {missing}" if missing else ""))
     for line in suspicious:
         print(f"SUSPICIOUS {line}")
+    for item in gov_changes:
+        print(f"GOVERNANCE (acked): [{item['status']}] {item['path']} ({item['category']})")
     print(f"Plan written to {out}")
     if unplaced:
         print("Decide every unplaced commit in the plan file before you run regroup.")
@@ -1995,6 +2064,8 @@ def cmd_report(args):
         note_lines.append(f"- Dropped dependency: {item['row']} depended on {item['dependency']}. {FILL_IN}")
     for line in state.get("rebase", {}).get("failures", []):
         note_lines.append(f"- `verify-rebase`: {line}. {FILL_IN}")
+    for item in plan.get("governance_changes", []):
+        note_lines.append(f"- Governance change ([{item['status']}] `{item['path']}`, {item['category']}): {FILL_IN}")
     note_lines += unmatched_breaks
 
     with open(REPORT_TEMPLATE) as f:
@@ -2032,6 +2103,25 @@ def cmd_report(args):
         if item.get("file"):
             print(f"  comparison for {item['title']}: {item['file']}")
     print(f"{rendered.count(FILL_IN)} places are marked {FILL_IN} for you. Fill them in, then run seal.")
+
+
+def check_head_governance(*required_refs):
+    """Refuses to seal if competing ownership files exist or fork governance files were dropped."""
+    problems = [
+        f"  competing ownership file on HEAD: {path} (remove it so .github/CODEOWNERS stays authoritative)"
+        for path in git("ls-tree", "-r", "--name-only", "HEAD").splitlines()
+        if not path.startswith(GOV_SKIP_PREFIXES) and path != ".github/CODEOWNERS" and COMPETING_OWNERSHIP_RE.search(path)
+    ] + [
+        f"  missing fork governance file on HEAD: {path} (restore it)"
+        for path in REQUIRED_FORK_GOVERNANCE
+        if any(blob(ref, path) is not None for ref in required_refs) and blob("HEAD", path) is None
+    ]
+    if problems:
+        sys.exit(
+            "Refusing to seal checkpoint commit because fork governance on HEAD is invalid:\n"
+            + "\n".join(problems)
+            + "\nFix these files in the stack before running seal again."
+        )
 
 
 def cmd_seal(args):
@@ -2084,6 +2174,9 @@ def cmd_seal(args):
       the stack.
     - Its checks do not replace reading the table. Compare Divergences
       with `git log` row by row before you hand the branch over.
+    - Refuses to commit if .github/CODEOWNERS or MAINTAINERS.md existed on
+      the version branch or dev and is missing on HEAD, or if any competing
+      ownership file (CODEOWNERS, OWNERS, OWNERS_ALIASES) remains on HEAD.
     """
     state = load_state()
     if "report" not in state:
@@ -2098,6 +2191,7 @@ def cmd_seal(args):
              if line[3:] not in (ledger, report)]
     if dirty:
         sys.exit("the work tree is not clean: " + ", ".join(dirty[:5]))
+    check_head_governance(plan["version"], plan["dev"])
     with open(report) as f:
         words = f.read()
     stale = {old: new for old, new in p["now"].items() if old != new}
@@ -2325,6 +2419,8 @@ def main():
     p.add_argument("--new-base", help="upstream commit to move the stack to; leave out to keep the base")
     p.add_argument("--ledger", default="_fork/divergence.md")
     p.add_argument("--out", help="where to write the plan; default is under the git directory")
+    p.add_argument("--ack-governance", action="append", default=[], metavar="PATH",
+                   help="acknowledge an upstream governance file changed between old and new base (repeatable)")
     p.set_defaults(func=cmd_plan)
 
     p = add("regroup", cmd_regroup)

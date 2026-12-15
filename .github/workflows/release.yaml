@@ -12,15 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Pushing a vX.Y.Z[-PRERELEASE] tag publishes the release images and then
-# creates a DRAFT release with generated notes (.github/release.yml), with the
-# kubectl-ate binaries attached. A maintainer edits and publishes it; see
-# docs/dev/releasing.md.
+# FORK-ONLY(substrate-rl): fork checkpoint-tag publishing on gke-labs/substrate-rl.
+# Pushing a substrate-rl-X.Y-YYYY-MM-DD[-N] tag publishes the release images
+# and creates a DRAFT release with kubectl-ate binaries attached. A maintainer
+# edits and publishes it; see _fork/README.md and docs/dev/releasing.md.
 #
-# Images are published only from agent-substrate/substrate, to
-# ghcr.io/agent-substrate/substrate. In any other repository (a fork) the
-# images job is skipped, because GitHub bills package storage to the fork's
-# owner, and the draft is created as before.
+# Images are published only from gke-labs/substrate-rl, to
+# ghcr.io/gke-labs/substrate-rl. In any other repository the images job is
+# skipped, because GitHub bills package storage to the fork's owner, and the
+# draft is created as before.
 #
 # Run manually to publish images or draft a release for an existing tag.
 # A complete image set is left unchanged unless overwrite is set; an incomplete
@@ -29,14 +29,14 @@
 name: release
 on:
   push:
-    # Starts on tags that begin vMAJOR.MINOR.PATCH. The filter cannot express
-    # the whole release tag, so ate-setup and draft-release.sh reject anything
-    # that is not vMAJOR.MINOR.PATCH[-PRERELEASE] before publishing.
-    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+    # FORK-ONLY(substrate-rl): trigger on fork checkpoint tags. ate-setup and
+    # draft-checkpoint-release.sh reject anything that is not
+    # substrate-rl-X.Y-YYYY-MM-DD[-N] before publishing.
+    tags: ['substrate-rl-*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to draft a release for (e.g. v0.3.0)'
+        description: 'Existing checkpoint tag to publish/draft for (e.g. substrate-rl-1.1-YYYY-MM-DD)'
         required: true
       overwrite:
         description: 'Rebuild and replace images that already exist for the tag'
@@ -54,7 +54,8 @@ concurrency:
 jobs:
   # The only job that writes to a registry.
   images:
-    if: github.repository == 'diamondburned/substrate-fork' && !inputs.dry_run_images
+    # FORK-ONLY(substrate-rl): publish fork images to ghcr.io/gke-labs/substrate-rl.
+    if: github.repository == 'gke-labs/substrate-rl' && !inputs.dry_run_images
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -63,7 +64,7 @@ jobs:
     # Read by ate-setup publish release-images.
     env:
       VERSION: ${{ inputs.tag || github.ref_name }}
-      KO_DOCKER_REPO: ghcr.io/diamondburned/substrate-fork
+      KO_DOCKER_REPO: ghcr.io/gke-labs/substrate-rl
       KO_DEFAULTPLATFORMS: linux/amd64,linux/arm64
       # inputs.overwrite is empty on a tag push; this makes the value explicit.
       ATE_PUBLISH_OVERWRITE: ${{ inputs.overwrite == true }}
@@ -111,6 +112,7 @@ jobs:
     # every platform.
     - name: Publish images
       run: go run ./cmd/ate-setup publish release-images
+    # FORK-ONLY(substrate-rl): build and push the Riptide image provider plugin.
     - name: Publish image-provider-riptide
       run: |
         set -euo pipefail
@@ -126,7 +128,7 @@ jobs:
             "${KO_BIN}" build --bare ./cmd/image-provider-riptide \
               --tags="${VERSION}" \
               --platform="${KO_DEFAULTPLATFORMS}" \
-              --image-label="org.opencontainers.image.source=https://github.com/diamondburned/substrate-fork" \
+              --image-label="org.opencontainers.image.source=https://github.com/gke-labs/substrate-rl" \
               --image-label="org.opencontainers.image.revision=${REVISION}" \
               --image-label="org.opencontainers.image.version=${VERSION}")"; then
             break
@@ -183,6 +185,7 @@ jobs:
             http = true
     - name: Publish images
       run: go run ./cmd/ate-setup publish release-images
+    # FORK-ONLY(substrate-rl): build and push the Riptide image provider plugin.
     - name: Publish image-provider-riptide
       run: |
         set -euo pipefail
@@ -198,7 +201,7 @@ jobs:
             "${KO_BIN}" build --bare ./cmd/image-provider-riptide \
               --tags="${VERSION}" \
               --platform="${KO_DEFAULTPLATFORMS}" \
-              --image-label="org.opencontainers.image.source=https://github.com/diamondburned/substrate-fork" \
+              --image-label="org.opencontainers.image.source=https://github.com/gke-labs/substrate-rl" \
               --image-label="org.opencontainers.image.revision=${REVISION}" \
               --image-label="org.opencontainers.image.version=${VERSION}")"; then
             break
@@ -216,7 +219,7 @@ jobs:
   draft:
     needs: images
     # Runs after images succeeded, or when images was skipped (any repository
-    # other than agent-substrate/substrate). If images failed, no draft is
+    # other than gke-labs/substrate-rl). If images failed, no draft is
     # created, so a release cannot be published without its images. Skipped
     # in a dry run.
     if: ${{ !cancelled() && !inputs.dry_run_images && (needs.images.result == 'success' || needs.images.result == 'skipped') }}
@@ -225,6 +228,9 @@ jobs:
     # Creating a release needs contents: write.
     permissions:
       contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      VERSION: ${{ inputs.tag || github.ref_name }}
     steps:
     - name: Checkout
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -232,9 +238,6 @@ jobs:
         # Check out the tag being released, as the images job does. A manual
         # run otherwise checks out the branch it was started on.
         ref: refs/tags/${{ inputs.tag || github.ref_name }}
-        # The committer list is read from local history back to the
-        # previous release tag.
-        fetch-depth: 0
         persist-credentials: false
     - name: Setup Go
       uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -245,22 +248,20 @@ jobs:
         cache: false
     # Built before the draft exists, so a build failure leaves no draft, as an
     # images failure does. A fork attaches no binaries, so it builds none.
+    # FORK-ONLY(substrate-rl): build kubectl-ate for gke-labs/substrate-rl.
     - name: Build kubectl-ate
-      if: github.repository == 'diamondburned/substrate-fork'
-      env:
-        VERSION: ${{ inputs.tag || github.ref_name }}
+      if: github.repository == 'gke-labs/substrate-rl'
       run: go run ./cmd/ate-setup publish release-binaries --out bin/release
+    # FORK-ONLY(substrate-rl): draft checkpoint release notes for the fork.
     - name: Draft release
       env:
         GH_TOKEN: ${{ github.token }}
-        TAG: ${{ inputs.tag || github.ref_name }}
-      run: hack/release/draft-release.sh "${TAG}"
-    # Only diamondburned/substrate-fork attaches binaries; another fork's draft
+      run: .github/scripts/release/draft-checkpoint-release.sh "${TAG}"
+    # Only gke-labs/substrate-rl attaches binaries; another fork's draft
     # gets none. Assets are replaced only while the release is a draft, so a
     # rerun never changes the files of a published release.
     - name: Attach kubectl-ate
-      if: github.repository == 'diamondburned/substrate-fork'
+      if: github.repository == 'gke-labs/substrate-rl'
       env:
         GH_TOKEN: ${{ github.token }}
-        TAG: ${{ inputs.tag || github.ref_name }}
       run: .github/scripts/release/attach-binaries.sh bin/release

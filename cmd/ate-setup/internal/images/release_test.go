@@ -50,12 +50,12 @@ func TestReleasedAreComponents(t *testing.T) {
 // split by ko into two tags, and a stray tag would publish a full image set to
 // the release repository.
 func TestCheckReleaseTag(t *testing.T) {
-	for _, tag := range []string{"v1.2.3", "v0.5.0-rc", "v0.5.0-rc.1", "v0.5.0-pre", "v0.5.0-pre.4", "v10.0.0-alpha.2-x", "v1.0.0-env-rl.0.2.1"} {
+	for _, tag := range []string{"v1.2.3", "v0.5.0-rc", "v0.5.0-rc.1", "v0.5.0-pre", "v0.5.0-pre.4", "v10.0.0-alpha.2-x", "v1.0.0-env-rl.0.2.1", "substrate-rl-1.1-2026-12-11", "substrate-rl-1.1-2026-12-11-2"} {
 		if err := CheckReleaseTag("ghcr.io/agent-substrate/substrate", tag); err != nil {
 			t.Errorf("CheckReleaseTag(%q) = %v, want nil", tag, err)
 		}
 	}
-	for _, tag := range []string{"v1-test", "vnext", "v1.2.3,latest", "1.2.3", "v1.2", "v1.2.3-", "v1.2.3foo", ""} {
+	for _, tag := range []string{"v1-test", "vnext", "v1.2.3,latest", "1.2.3", "v1.2", "v1.2.3-", "v1.2.3foo", "", "substrate-1.1-2026-12-11", "substrate-rl-1.1-latest", "substrate-rl-1-2026-12-11", "checkpoint/substrate-1.1/2026-12-11", "substrate-rl-1.1-2026-12-11-foo"} {
 		if err := CheckReleaseTag("ghcr.io/agent-substrate/substrate", tag); err == nil {
 			t.Errorf("CheckReleaseTag(%q) = nil, want an error", tag)
 		}
