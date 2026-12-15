@@ -23,14 +23,16 @@ Each command is one function whose docstring is also its --help text. The
 docstring says how the command runs, step by step, and which quirks to
 keep in mind when changing the code.
 
-A checkpoint runs these, in order: plan, regroup, rebase (only when the
-base moves), check, report, seal. Each one stops when it needs a decision, and
-none of them pushes, fetches, talks to GitHub, or signs anything off.
+A checkpoint runs these, in order: populate-prs (or implicitly via plan),
+plan, regroup, rebase (only when the base moves), check, report, seal.
+Only populate-prs (and plan when --prs is omitted and the ledger has no
+legacy Checkpoint Queue table) reads GitHub via gh; plan --prs through
+seal stay completely offline and never push, fetch, or sign anything off.
 
-verify-ledger, verify-rebase, and stamp check or repair one thing each.
-sign-off is human-only: it requires an interactive terminal, flips the
-latest report to finalized, validates the ledger, prompts, and amends the
-checkpoint commit with Signed-off-by.
+verify-ledger, verify-rebase, parse-pr-meta, and stamp check or repair one
+thing each. sign-off is human-only: it requires an interactive terminal,
+flips the latest report to finalized, validates the ledger, prompts, and
+amends the checkpoint commit with Signed-off-by.
 
 The commands that run a checkpoint keep their notes in a state file under
 the git directory (fork-checkpoint/state.json), so that a run can stop on
@@ -357,15 +359,19 @@ def cmd_verify_ledger(args):
     sys.exit(1 if failures else 0)
 
 
-def check_ledger(text, name_of_file, tidy=False, base=None):
+def check_ledger(text, name_of_file, tidy=False, base=None, require_latest_included_prs=False):
     """Does the work of verify-ledger. Returns (row lines, flags, failures)."""
     tables = ledger_tables(text)
-    for name, columns in ((STACK_TABLE, STACK_COLUMNS), (PENDING_TABLE, PENDING_COLUMNS)):
-        if name not in tables:
-            sys.exit(f"{name_of_file}: no table under '## {name}'")
-        if tables[name][0] != columns:
-            sys.exit(f"{name_of_file}: '## {name}' must have the columns {' | '.join(columns)}")
+    if STACK_TABLE not in tables:
+        sys.exit(f"{name_of_file}: no table under '## {STACK_TABLE}'")
+    if tables[STACK_TABLE][0] != STACK_COLUMNS:
+        sys.exit(f"{name_of_file}: '## {STACK_TABLE}' must have the columns {' | '.join(STACK_COLUMNS)}")
+    has_pending_table = PENDING_TABLE in tables
+    if has_pending_table and tables[PENDING_TABLE][0] != PENDING_COLUMNS:
+        sys.exit(f"{name_of_file}: '## {PENDING_TABLE}' must have the columns {' | '.join(PENDING_COLUMNS)}")
     lines, failures, flags = [], [], []
+    if not has_pending_table and section_body(text, PENDING_TABLE) is None:
+        failures.append(f"{name_of_file}: missing '## {PENDING_TABLE}' section")
     kinds = {}  # row name (hash or #N) -> kind
 
     def check_row(cells, number, allowed):
@@ -428,15 +434,16 @@ def check_ledger(text, name_of_file, tidy=False, base=None):
         lines.append(f"{', '.join(hashes)} {kind}" + (f" <- {cells[5]}" if cells[5] != "N/A" else ""))
     if not listed:
         failures.append(f"'## {STACK_TABLE}' has no rows")
-    for cells, number in tables[PENDING_TABLE][1]:
-        kind = check_row(cells, number, tuple(KINDS) + ("follow-up",))
-        numbers = cell_list(cells[0])
-        if not cells[0] or not all(re.fullmatch(r"#\d+", pr) for pr in numbers):
-            failures.append(f"line {number}: PR must be N/A or PR numbers such as #12: {cells[0]!r}")
-            numbers = []
-        for pr in numbers:
-            kinds[pr] = kind
-        lines.append(f"{cells[0]} {kind}, waiting" + (f" <- {cells[5]}" if cells[5] != "N/A" else ""))
+    if has_pending_table:
+        for cells, number in tables[PENDING_TABLE][1]:
+            kind = check_row(cells, number, tuple(KINDS) + ("follow-up",))
+            numbers = cell_list(cells[0])
+            if not cells[0] or not all(re.fullmatch(r"#\d+", pr) for pr in numbers):
+                failures.append(f"line {number}: PR must be N/A or PR numbers such as #12: {cells[0]!r}")
+                numbers = []
+            for pr in numbers:
+                kinds[pr] = kind
+            lines.append(f"{cells[0]} {kind}, waiting" + (f" <- {cells[5]}" if cells[5] != "N/A" else ""))
     for name, body in re.findall(r"(?ms)^## (.+?)\n(.*?)(?=^## |\Z)", text):
         used = {mark for line in body.splitlines() if line.startswith("|") for mark in FOOTNOTE.findall(line)}
         notes = dict(re.findall(r"(?m)^- \[(\d+)\]: (.*)$", body))
@@ -448,14 +455,14 @@ def check_ledger(text, name_of_file, tidy=False, base=None):
             # "[1]: word" alone is a Markdown link definition and would not show.
             if " " not in note.strip():
                 failures.append(f"'## {name}': note [{mark}] needs more than one word")
-    if tidy and tables[PENDING_TABLE][1]:
+    if tidy and has_pending_table and tables[PENDING_TABLE][1]:
         failures.append(f"'## {PENDING_TABLE}' still has rows")
     warnings = []
     if CHECKPOINTS_TABLE not in tables or tables[CHECKPOINTS_TABLE][0] != CHECKPOINT_COLUMNS:
         failures.append(f"'## {CHECKPOINTS_TABLE}' must be a table with the columns {' | '.join(CHECKPOINT_COLUMNS)}")
     else:
         newer = None
-        for cells, number in tables[CHECKPOINTS_TABLE][1]:
+        for idx, (cells, number) in enumerate(tables[CHECKPOINTS_TABLE][1]):
             if len(cells) != len(CHECKPOINT_COLUMNS):
                 failures.append(f"line {number}: expected {len(CHECKPOINT_COLUMNS)} cells, found {len(cells)}")
                 continue
@@ -481,7 +488,11 @@ def check_ledger(text, name_of_file, tidy=False, base=None):
                 failures.append(f"line {number}: the report {link.group(1)} does not exist")
             else:
                 report_path = os.path.join(os.path.dirname(name_of_file), link.group(1))
-                rep_warnings, rep_failures = check_report(open(report_path).read(), link.group(1))
+                rep_warnings, rep_failures = check_report(
+                    open(report_path).read(),
+                    link.group(1),
+                    require_included_prs=(require_latest_included_prs and idx == 0),
+                )
                 warnings += rep_warnings
                 failures += rep_failures
     failures += unlinked_upstream(text)
@@ -581,7 +592,7 @@ REPORT_MAX_CELL = 120
 REPORT_MAX_NOTE = 240
 
 
-def check_report(text, label):
+def check_report(text, label, require_included_prs=False):
     """Checks a checkpoint report. Returns (warnings, failures)."""
     warnings, failures = [], unlinked_upstream(text, label)
     header = re.split(r"(?m)^## ", text, maxsplit=1)[0]
@@ -594,6 +605,18 @@ def check_report(text, label):
             failures.append(f"{label}: invalid Status {status!r}; expected one of {', '.join(REPORT_STATUSES)}")
         elif status == "finalized" and FILL_IN in text:
             failures.append(f"{label}: Status cannot be finalized while {FILL_IN} markers remain")
+    included_match = re.search(r"(?m)^- Included PRs:[ \t]*(.*)$", header)
+    if not included_match:
+        if require_included_prs:
+            failures.append(f'{label}: Missing "Included PRs" item in header list.')
+    else:
+        included_val = included_match.group(1).strip()
+        if included_val != "None":
+            parts = [p.strip() for p in included_val.split(",")]
+            if not parts or not all(re.fullmatch(r"#\d+", p) for p in parts):
+                failures.append(
+                    f"{label}: invalid Included PRs {included_val!r}; expected None or comma-separated #N items"
+                )
     tables = ledger_tables(text)
     used = set()
     for section, prose_cols in REPORT_PROSE_COLS.items():
@@ -772,6 +795,356 @@ def placing_hint(commit, title, files, base, ledger):
     return "; ".join(notes)
 
 
+ALL_KINDS = ("fork ops", "soft", "hard", "override", "follow-up")
+PR_REPO_URL_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/commit/")
+UPSTREAM_BARE_URL = re.compile(r"^https://github\.com/[\w.-]+/([\w.-]+)/pull/(\d+)$")
+PENDING_LABEL = "checkpoint/pending"
+# Bots that write and overwrite their own PR descriptions and therefore cannot
+# carry Fork Ledger Metadata. Keep in sync with METADATA_EXEMPT_BOTS in:
+# - .github/workflows/fork-policy-check.yml
+# - .github/workflows/fork-pr-labels.yml
+METADATA_EXEMPT_BOTS = frozenset({"dependabot[bot]"})
+
+
+PR_META_HEADING_RE = re.compile(r"(?mi)^##[ \t]+Fork Ledger Metadata(?:\b[^\n]*)?[ \t]*$")
+
+
+def strip_pr_body(body):
+    """Removes HTML comments and fenced code blocks before parsing PR metadata."""
+    text = (body or "").replace("\r\n", "\n")
+    text = re.sub(r"<!--[\s\S]*?-->", "", text)
+    return re.sub(r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$", "", text)
+
+
+def extract_pr_meta_section(clean_body):
+    """Returns the body of the `## Fork Ledger Metadata` section, or None."""
+    m = PR_META_HEADING_RE.search(clean_body)
+    if not m:
+        return None
+    return re.split(r"(?m)^#{1,2}[ \t]+", clean_body[m.end():], maxsplit=1)[0]
+
+
+def _pr_meta_field(section, name):
+    m = re.search(
+        rf"(?mi)^[ \t]*-[ \t]*(?:\*\*)?{re.escape(name)}(?:\*\*)?:(?:\*\*)?[ \t]*([^\n]*)$",
+        section,
+    )
+    if not m:
+        return ""
+    return re.sub(r"^\*\*|\*\*$", "", m.group(1).strip()).strip()
+
+
+def parse_pr_metadata(pr, commit_date=None, stack_kinds=None):
+    """Parses Fork Ledger Metadata from a PR dict into (row, errors)."""
+    num = pr.get("number")
+    title = (pr.get("title") or "").strip()
+    clean = strip_pr_body(pr.get("body") or "")
+    author = pr.get("author") or ""
+    if isinstance(author, dict):
+        author = author.get("login") or ""
+    errors = []
+
+    section = extract_pr_meta_section(clean)
+    if section is None:
+        errors.append(
+            "Missing `## Fork Ledger Metadata (Required)` section in PR description "
+            + "(see .github/PULL_REQUEST_TEMPLATE.md and _fork/policy.md)."
+        )
+        row = {
+            "PR": f"#{num}" if num else "N/A",
+            "Description": re.sub(r"\s*\(#\d+\)\s*$", "", title).strip(),
+            "Kind": "",
+            "Added Date": datetime.date.today().isoformat(),
+            "Upstream": "N/A",
+            "Depends on": "N/A",
+            "Maintainer": f"@{author.lstrip('@')}" if author else "",
+            "Notes": "",
+            "footnotes": {},
+        }
+        return row, errors
+
+    raw_kind = _pr_meta_field(section, "Kind").strip("`").strip().lower()
+    kind = None
+    if not raw_kind:
+        errors.append(
+            "Missing `- **Kind:**` in Fork Ledger Metadata. Set one of: "
+            + "`fork ops`, `soft`, `hard`, `override`, or `follow-up` (see _fork/policy.md#kinds-of-divergence)."
+        )
+    elif raw_kind not in ALL_KINDS:
+        errors.append(
+            f"Invalid `- **Kind:**` value {raw_kind!r}. Expected one of: "
+            + "`fork ops`, `soft`, `hard`, `override`, or `follow-up` (see _fork/policy.md#kinds-of-divergence)."
+        )
+    else:
+        kind = raw_kind
+
+    desc = _pr_meta_field(section, "Description") or re.sub(r"\s*\(#\d+\)\s*$", "", title).strip()
+    if not desc:
+        errors.append("Description (or PR title) cannot be empty.")
+    elif "|" in desc:
+        errors.append("Description cannot contain `|` characters.")
+    elif len(shown(desc)) > MAX_SHOWN["Description"]:
+        errors.append(
+            f"Ledger Description is {len(shown(desc))} visible chars (max {MAX_SHOWN['Description']}); "
+            + "shorten the PR title or set `- **Description:** <short summary>` in Fork Ledger Metadata."
+        )
+
+    raw_up = _pr_meta_field(section, "Upstream")
+    if raw_up.strip("`").strip() == "N/A":
+        raw_up = "N/A"
+    norm_up = []
+    if not raw_up:
+        errors.append(
+            "Missing `- **Upstream:**` in Fork Ledger Metadata. "
+            + "Set `[substrate#N](https://github.com/agent-substrate/substrate/pull/N)`, a full PR URL, or `N/A`."
+        )
+    else:
+        for part in cell_list(raw_up):
+            m_link = UPSTREAM_LINK.fullmatch(part)
+            m_url = UPSTREAM_BARE_URL.fullmatch(part)
+            if m_link and m_link.group(1) == m_link.group(3) and m_link.group(2) == m_link.group(4):
+                norm_up.append(part)
+            elif m_url:
+                norm_up.append(f"[{m_url.group(1)}#{m_url.group(2)}]({part})")
+            else:
+                errors.append(
+                    f"Upstream entry {part!r} must be N/A, `[substrate#N](https://github.com/agent-substrate/substrate/pull/N)`, "
+                    + "or a full GitHub PR URL."
+                )
+    upstream = ", ".join(norm_up) if norm_up else "N/A"
+
+    raw_dep = _pr_meta_field(section, "Depends on") or "N/A"
+    if raw_dep.strip("`").strip() == "N/A":
+        raw_dep = "N/A"
+    norm_deps, dep_keys = [], []
+    for part in cell_list(raw_dep):
+        m_hash = HASH_CELL.fullmatch(part)
+        if m_hash:
+            h = m_hash.group(1) or m_hash.group(2)
+            norm_deps.append(f"`{h}`")
+            dep_keys.append(("hash", h))
+        elif re.fullmatch(rf"[0-9a-f]{{{SHORT_LEN}}}", part):
+            norm_deps.append(f"`{part}`")
+            dep_keys.append(("hash", part))
+        elif re.fullmatch(r"#\d+", part):
+            if num and part == f"#{num}":
+                errors.append(f"Depends on cannot reference this PR itself ({part}).")
+            norm_deps.append(part)
+            dep_keys.append(("pr", part))
+        else:
+            errors.append(
+                f"Depends on entry {part!r} must be N/A, a backticked 8-char hash from Divergences "
+                + "(such as `8592e961`), or a pending `#N` PR number."
+            )
+    if kind == "follow-up" and len(dep_keys) != 1:
+        errors.append(
+            "Kind `follow-up` must name exactly one target in `- **Depends on:**` "
+            + "(a Divergences commit hash or a pending `#N` PR number)."
+        )
+    if stack_kinds is not None:
+        for dep_type, dep_val in dep_keys:
+            if dep_type != "hash":
+                continue
+            if dep_val not in stack_kinds:
+                errors.append(f"Depends on hash `{dep_val}` does not match any row in `## Divergences`.")
+            elif kind == "fork ops" and stack_kinds[dep_val] != "fork ops":
+                errors.append(
+                    f"A `fork ops` PR cannot depend on `{dep_val}`, which is a `{stack_kinds[dep_val]}` row."
+                )
+    depends = ", ".join(norm_deps) if norm_deps else "N/A"
+
+    raw_maint = _pr_meta_field(section, "Maintainer")
+    if raw_maint and raw_maint.strip("`").strip() != "N/A":
+        handles = []
+        for part in [p.strip() for p in raw_maint.split(",") if p.strip()]:
+            h = part if part.startswith("@") else f"@{part}"
+            if not re.fullmatch(r"@[\w-]+", h):
+                errors.append(f"Invalid Maintainer handle {part!r}; use GitHub handles such as `@handle`.")
+            else:
+                handles.append(h)
+        maintainer = ", ".join(handles)
+    else:
+        maintainer = f"@{author.lstrip('@')}" if author else ""
+    if not maintainer:
+        errors.append("Maintainer cannot be empty (set `- **Maintainer:** @handle` or provide PR author).")
+
+    notes = _pr_meta_field(section, "Notes") or _pr_meta_field(section, "Reason")
+    if notes.strip("`").strip() == "N/A":
+        notes = ""
+    if not notes:
+        errors.append(
+            "Missing `- **Notes:**` in Fork Ledger Metadata. "
+            + "Provide a short reason or context for the ledger row (<= 100 chars)."
+        )
+    elif "|" in notes:
+        errors.append("Notes cannot contain `|` characters.")
+    else:
+        for bad in unlinked_upstream(notes):
+            errors.append(bad.split(": ", 1)[-1])
+        if len(shown(notes)) > MAX_SHOWN["Notes"]:
+            errors.append(
+                f"Notes is {len(shown(notes))} visible chars (max {MAX_SHOWN['Notes']}); shorten it."
+            )
+
+    date_src = (
+        pr.get("merged_at") or pr.get("mergedAt") or commit_date
+        or pr.get("created_at") or pr.get("createdAt") or datetime.date.today().isoformat()
+    )
+    added = str(date_src)[:10]
+    try:
+        datetime.date.fromisoformat(added)
+    except ValueError:
+        added = datetime.date.today().isoformat()
+
+    row = {
+        "PR": f"#{num}" if num else "N/A",
+        "Description": desc,
+        "Kind": kind or "",
+        "Added Date": added,
+        "Upstream": upstream,
+        "Depends on": depends,
+        "Maintainer": maintainer,
+        "Notes": notes,
+        "footnotes": {},
+    }
+    return row, errors
+
+
+def _stack_kinds_from_ledger(ledger_text):
+    kinds = {}
+    for row in ledger_rows(ledger_text, STACK_TABLE, STACK_COLUMNS):
+        for h in cell_hashes(row["Commit(s)"]) or []:
+            kinds[h] = row["Kind"]
+    return kinds
+
+
+def cmd_parse_pr_meta(args):
+    """Validates PR Kind and Ledger Metadata JSON and prints normalized row JSON.
+
+    Reads a PR JSON object ({number, title, body, author, ...}) from --file
+    or stdin. When --ledger is passed, also checks hash entries in Depends on
+    against that ledger's Divergences table and fork-ops layer rules. Exits 0
+    when valid, 1 when errors are present.
+    """
+    raw = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
+    pr = json.loads(raw)
+    stack_kinds = None
+    if args.ledger:
+        with open(args.ledger, encoding="utf-8") as f:
+            stack_kinds = _stack_kinds_from_ledger(f.read())
+    row, errors = parse_pr_metadata(pr, stack_kinds=stack_kinds)
+    print(json.dumps({"ok": not errors, "kind": row["Kind"] or None, "row": row, "errors": errors}, indent=2))
+    sys.exit(0 if not errors else 1)
+
+
+def infer_github_repo(ledger_text):
+    m = PR_REPO_URL_RE.search(ledger_text or "")
+    return m.group(1) if m else "gke-labs/substrate-rl"
+
+
+def _gh_json(*args, check=True):
+    try:
+        res = subprocess.run(["gh", *args], capture_output=True, text=True)
+    except FileNotFoundError:
+        if check:
+            sys.exit("gh CLI not found; install gh or pass --prs <path> for offline planning")
+        return None
+    if res.returncode != 0:
+        if check:
+            sys.exit(
+                f"gh {' '.join(args)} failed:\n{res.stderr.strip()}\n"
+                + "Authenticate gh, or generate prs.json elsewhere and pass --prs <path>."
+            )
+        return None
+    return json.loads(res.stdout)
+
+
+def populate_prs(mark, dev, ledger, repo=None, out=None):
+    """Fetches GitHub PR metadata for commits in checkpoint..dev and saves prs.json."""
+    mark_text = git("show", f"{mark}:{ledger}")
+    base_hash, _, _ = ledger_base(mark_text)
+    _, checkpoint = stack_commits(rev(base_hash), mark)
+    repo = repo or infer_github_repo(mark_text)
+
+    commits = git("rev-list", "--reverse", f"{checkpoint}..{dev}").splitlines()
+    pr_nums = []
+    for commit in commits:
+        nums = PR_IN_TITLE.findall(subject(commit))
+        if nums and nums[-1] not in pr_nums:
+            pr_nums.append(nums[-1])
+
+    prs = {}
+    base_refs = []
+    for num in pr_nums:
+        data = _gh_json(
+            "pr", "view", str(num), "--repo", repo,
+            "--json", "number,title,body,author,mergedAt,createdAt,labels,baseRefName,state",
+        )
+        author = data.get("author") or {}
+        labels = [l.get("name", "") for l in (data.get("labels") or []) if isinstance(l, dict)]
+        base_ref = data.get("baseRefName") or ""
+        if base_ref:
+            base_refs.append(base_ref)
+        prs[str(num)] = {
+            "number": data.get("number", int(num)),
+            "title": data.get("title") or "",
+            "body": data.get("body") or "",
+            "author": author.get("login", "") if isinstance(author, dict) else str(author),
+            "merged_at": data.get("mergedAt") or "",
+            "created_at": data.get("createdAt") or "",
+            "labels": labels,
+            "base_ref": base_ref,
+            "state": data.get("state") or "",
+        }
+
+    target_base = base_refs[-1] if base_refs else "dev"
+    pending_list = _gh_json(
+        "pr", "list", "--repo", repo, "--state", "merged",
+        "--base", target_base, "--label", PENDING_LABEL, "--limit", "200",
+        "--json", "number", check=False,
+    )
+    pending_labeled = [p["number"] for p in pending_list] if isinstance(pending_list, list) else None
+
+    payload = {
+        "repo": repo,
+        "version_branch": mark,
+        "dev": dev,
+        "base_ref": target_base,
+        "prs": prs,
+        "pending_labeled": pending_labeled,
+    }
+    dest = out or state_path("prs.json")
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    with open(dest, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+    return payload, dest
+
+
+def cmd_populate_prs(args):
+    """Fetches PR metadata for commits above the last checkpoint into prs.json.
+
+    Run it before plan when you want to separate GitHub API access from offline
+    checkpoint planning (plan also invokes this automatically if --prs is
+    omitted and the ledger has no legacy Checkpoint Queue table).
+
+    How it runs:
+
+    1. Resolves --version-branch and --dev, and finds the commits above the
+       last checkpoint commit.
+    2. Extracts the last (#N) PR number from each commit title and fetches
+       its metadata from GitHub via gh pr view.
+    3. Lists merged PRs carrying the checkpoint/pending label so plan can flag
+       any drift between git commits and GitHub labels.
+    4. Writes the snapshot to --out (default: <git-dir>/fork-checkpoint/prs.json).
+    """
+    mark, dev = rev(args.version_branch), rev(args.dev)
+    if not git_ok("merge-base", "--is-ancestor", mark, dev):
+        sys.exit(f"{args.dev} does not contain {args.version_branch}")
+    payload, dest = populate_prs(mark, dev, args.ledger, repo=args.repo, out=args.out)
+    print(f"Fetched {len(payload['prs'])} PR(s) from {payload['repo']} -> {dest}")
+
+
 GOV_SKIP_PREFIXES = ("vendor/", "_LICENSES/")
 GOV_OWNERSHIP_RE = re.compile(r"(^|/)((CODE)?OWNERS(_ALIASES)?|MAINTAINERS(\.md)?)$")
 GOV_DOC_RE = re.compile(
@@ -834,8 +1207,10 @@ def cmd_plan(args):
        checkpoint commit. Each one gets its row from Divergences.
     3. Lists the new commits: everything above that checkpoint commit, up
        to the dev ref, oldest first.
-    4. Maps each new commit to a row of the Checkpoint Queue, as the queue
-       reads at the dev ref, through the last (#N) in the commit's title.
+    4. Maps each new commit to a queue row through the last (#N) in its title,
+       reading from --prs <path> (offline), a legacy Checkpoint Queue table in
+       the ledger, or PR metadata fetched via populate-prs (and saved to
+       fork-checkpoint/prs.json).
     5. Proposes an action for each new commit:
        - pick: a new commit at the end of its layer. The layer comes from
          the row's Kind.
@@ -956,15 +1331,84 @@ def cmd_plan(args):
         if commit not in row_of:
             suspicious.append(f"stack commit {short(commit)} ({subject(commit)}) has no row in Divergences")
         entries.append({"commit": commit, "title": subject(commit), "row": row_of.get(commit)})
-    by_pr = {}
-    for index, row in enumerate(ledger_rows(dev_text, PENDING_TABLE, PENDING_COLUMNS)):
-        rows[f"q{index}"] = row
-        for pr in cell_list(row["PR"]):
-            if pr in by_pr:
-                suspicious.append(f"{pr} is listed in two rows of the queue")
-            by_pr[pr] = f"q{index}"
+    new_commits = git("rev-list", "--reverse", f"{checkpoint}..{dev}").splitlines()
+    dev_tables = ledger_tables(dev_text)
+    by_pr, pr_errors = {}, {}
+    prs_data = None
+    if args.prs:
+        with open(args.prs, encoding="utf-8") as f:
+            prs_data = json.load(f)
+    elif PENDING_TABLE in dev_tables:
+        for index, row in enumerate(ledger_rows(dev_text, PENDING_TABLE, PENDING_COLUMNS)):
+            rows[f"q{index}"] = row
+            for pr in cell_list(row["PR"]):
+                if pr in by_pr:
+                    suspicious.append(f"{pr} is listed in two rows of the queue")
+                by_pr[pr] = f"q{index}"
+    elif new_commits:
+        prs_data, prs_out = populate_prs(mark, dev, ledger, repo=args.repo)
+        print(f"Fetched {len(prs_data['prs'])} PR(s) from {prs_data['repo']} -> {prs_out}")
+    else:
+        prs_data = {"prs": {}, "pending_labeled": []}
+
+    if prs_data is not None:
+        raw_prs = prs_data.get("prs") or {}
+        stack_kinds = {h: rows[r]["Kind"] for h, r in (
+            (h, rid) for rid, row in rows.items()
+            for h in (cell_hashes(row.get("Commit(s)", "")) or [])
+        )}
+        seen_commit_prs = []
+        q_idx = 0
+        for commit in new_commits:
+            numbers = PR_IN_TITLE.findall(subject(commit))
+            if not numbers:
+                continue
+            pr_num = numbers[-1]
+            if pr_num in seen_commit_prs:
+                continue
+            seen_commit_prs.append(pr_num)
+            pr_obj = raw_prs.get(str(pr_num))
+            if not pr_obj:
+                pr_errors[f"#{pr_num}"] = f"PR #{pr_num} missing from PR metadata snapshot"
+                continue
+            author = pr_obj.get("author") or ""
+            if isinstance(author, dict):
+                author = author.get("login") or ""
+            if author in METADATA_EXEMPT_BOTS:
+                continue
+            commit_date = git("log", "-1", "--format=%cs", commit)
+            row, errs = parse_pr_metadata(pr_obj, commit_date=commit_date, stack_kinds=stack_kinds)
+            if errs:
+                pr_errors[f"#{pr_num}"] = f"PR #{pr_num} metadata invalid: {errs[0]}"
+            else:
+                qid = f"q{q_idx}"
+                q_idx += 1
+                rows[qid] = row
+                by_pr[f"#{pr_num}"] = qid
+            labels = pr_obj.get("labels")
+            if isinstance(labels, list) and PENDING_LABEL not in labels:
+                suspicious.append(
+                    f"PR #{pr_num} is in {short(checkpoint)}..{short(dev)} without label `{PENDING_LABEL}`"
+                )
+        for qid, row in list(rows.items()):
+            if not qid.startswith("q") or row["Kind"] != "fork ops":
+                continue
+            for dep in cell_list(row["Depends on"]):
+                if dep in by_pr and rows[by_pr[dep]]["Kind"] != "fork ops":
+                    suspicious.append(
+                        f"fork ops PR {row['PR']} depends on {dep}, which has Kind {rows[by_pr[dep]]['Kind']!r}"
+                    )
+        pending_labeled = prs_data.get("pending_labeled")
+        if isinstance(pending_labeled, list):
+            seen_int = {int(n) for n in seen_commit_prs}
+            for num in pending_labeled:
+                if int(num) not in seen_int:
+                    suspicious.append(
+                        f"PR #{num} has label `{PENDING_LABEL}` but is not in {short(checkpoint)}..{short(dev)}"
+                    )
+
     first, new = {}, []  # first: row id -> the first commit that maps to it
-    for commit in git("rev-list", "--reverse", f"{checkpoint}..{dev}").splitlines():
+    for commit in new_commits:
         title = subject(commit)
         files = git("diff", "--name-only", f"{commit}^", commit).splitlines()
         numbers = PR_IN_TITLE.findall(title)
@@ -976,7 +1420,7 @@ def cmd_plan(args):
         if len(git("rev-list", "--parents", "-n", "1", commit).split()) > 2:
             entry["note"] = "a merge commit; dev takes squash merges only"
         elif row_id is None:
-            entry["note"] = placing_hint(commit, title, files, old_base, ledger)
+            entry["note"] = pr_errors.get(pr) or placing_hint(commit, title, files, old_base, ledger)
         elif rows[row_id]["Kind"] == "follow-up":
             names = cell_list(rows[row_id]["Depends on"])
             target = None
@@ -1772,7 +2216,8 @@ def project(state, date):
         lines.append("| " + " | ".join(cells) + " |")
     stack_notes = [f"- [{n}]: {note}" for n, note in enumerate(notes, 1)]
     text = set_table(text, STACK_TABLE, STACK_COLUMNS, lines, stack_notes)
-    text = set_table(text, PENDING_TABLE, PENDING_COLUMNS, [], [])
+    if PENDING_TABLE in ledger_tables(text):
+        text = set_table(text, PENDING_TABLE, PENDING_COLUMNS, [], [])
     base = section_body(text, "Base")
     kind = f"moved from {plan['old_base_name']}" if moved else "same base"
     new_base_text = re.sub(r"(?m)^(\W*Branch[:*\s]+).*$", lambda m: f"{m.group(1)}`{plan['branch']}`", base)
@@ -2068,6 +2513,9 @@ def cmd_report(args):
         note_lines.append(f"- Governance change ([{item['status']}] `{item['path']}`, {item['category']}): {FILL_IN}")
     note_lines += unmatched_breaks
 
+    included_prs = list(dict.fromkeys(entry["pr"] for entry in plan["new"] if entry.get("pr")))
+    included_prs_line = ", ".join(included_prs) if included_prs else "None"
+
     with open(REPORT_TEMPLATE) as f:
         rendered = f.read()
     fields = {
@@ -2078,6 +2526,7 @@ def cmd_report(args):
         "maintainer": FILL_IN,
         "base": base_line,
         "preview": preview_line,
+        "included_prs": included_prs_line,
         "tree_check": state.get("tree_check", "not run"),
         "verify_rebase": verify_line,
         "build_check": build_line,
@@ -2210,7 +2659,9 @@ def cmd_seal(args):
                   f"{len(p['out'])} rows in the ledger for {len(p['actual'])} commits.\nReport: {report}\n")
     git("commit", "-q", "--allow-empty", "-F", msg.name, *(["--amend"] if p["replace"] else []))
     os.remove(msg.name)
-    row_lines, flags, failures, warnings = check_ledger(p["text"], ledger, tidy=True, base=new_base)
+    row_lines, flags, failures, warnings = check_ledger(
+        p["text"], ledger, tidy=True, base=new_base, require_latest_included_prs=True
+    )
     state["seal"] = {"commit": git("rev-parse", "HEAD"), "date": date, "flags": flags, "failures": failures}
     save_state(state)
     print(f"checkpoint commit {short('HEAD')}: {len(p['out'])} rows for {len(p['actual'])} commits, with {report}")
@@ -2339,7 +2790,9 @@ def cmd_sign_off(args):
                 if new_report != orig_report:
                     with open(report_path, "w") as f:
                         f.write(new_report)
-                _, flags, failures, warnings = check_ledger(text, args.ledger, tidy=True, base=base)
+                _, flags, failures, warnings = check_ledger(
+                    text, args.ledger, tidy=True, base=base, require_latest_included_prs=True
+                )
                 if failures:
                     for line in failures:
                         print(f"FAIL {line}")
@@ -2412,12 +2865,27 @@ def main():
     p.add_argument("--base", required=True, help="upstream commit the stack sits on")
     p.set_defaults(func=cmd_stamp)
 
+    p = add("parse-pr-meta", cmd_parse_pr_meta)
+    p.add_argument("--file", help="PR JSON file to parse; default stdin")
+    p.add_argument("--ledger", help="ledger file to validate Divergences Depends on hashes against")
+    p.set_defaults(func=cmd_parse_pr_meta)
+
+    p = add("populate-prs", cmd_populate_prs)
+    p.add_argument("--version-branch", required=True, help="the version branch, for example origin/substrate-1.1")
+    p.add_argument("--dev", required=True, help="the dev ref; use a hash, so that it cannot move under you")
+    p.add_argument("--ledger", default="_fork/divergence.md")
+    p.add_argument("--repo", help="GitHub owner/repo override (default: inferred from ledger commit URL)")
+    p.add_argument("--out", help="where to write prs.json; default is under the git directory")
+    p.set_defaults(func=cmd_populate_prs)
+
     p = add("plan", cmd_plan)
     p.add_argument("--version-branch", required=True, help="the version branch, for example origin/substrate-1.1")
     p.add_argument("--target-branch", help="target branch written to the ledger and report; default matches --version-branch's ledger")
     p.add_argument("--dev", required=True, help="the dev ref; use a hash, so that it cannot move under you")
     p.add_argument("--new-base", help="upstream commit to move the stack to; leave out to keep the base")
     p.add_argument("--ledger", default="_fork/divergence.md")
+    p.add_argument("--prs", help="offline PR metadata JSON from populate-prs (skips gh when given)")
+    p.add_argument("--repo", help="GitHub owner/repo override when plan fetches PR metadata implicitly")
     p.add_argument("--out", help="where to write the plan; default is under the git directory")
     p.add_argument("--ack-governance", action="append", default=[], metavar="PATH",
                    help="acknowledge an upstream governance file changed between old and new base (repeatable)")

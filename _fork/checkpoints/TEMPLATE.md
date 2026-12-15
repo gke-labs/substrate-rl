@@ -5,6 +5,7 @@
 - Maintainer: {{maintainer}}
 - Base: {{base}}
 - Preview: {{preview}}
+- Included PRs: {{included_prs}}
 
 ## Validation
 

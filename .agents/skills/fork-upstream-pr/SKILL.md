@@ -1,11 +1,7 @@
 ---
 name: fork-upstream-pr
 description: >-
-  Prepares a clean local branch for an upstream pull request from one change
-  that gke-labs/substrate-rl carries. Branches from upstream's main,
-  cherry-picks the change's commit, leaves out the ledger and fork-only code,
-  and verifies the result. Use when asked to upstream a carried feature or fix
-  to agent-substrate/substrate. Stops before pushing. A human opens the PR.
+  Prepares a clean local branch for an upstream pull request from one change that gke-labs/substrate-rl carries. Branches from upstream's main, cherry-picks the change's commit, leaves out the ledger and fork-only code, and verifies the result. Use when asked to upstream a carried feature or fix to agent-substrate/substrate. Stops before pushing. A human opens the PR.
 ---
 
 # Prepare an upstream PR
@@ -32,7 +28,7 @@ The rules are in [`_fork/policy.md`](../../../_fork/policy.md). The same command
 
 - Ask which change to send, if you were not told. The ledger is [`_fork/divergence.md`](../../../_fork/divergence.md).
 - A row in its Divergences table names its commit in the Commit(s) cell.
-- A change that has not been through a checkpoint yet is in the Checkpoint Queue, by PR number. Find its commit on `dev` by the last `(#N)` in the title. Take the commits of the other PRs in its row's PR cell too, and of any `follow-up` row that names it, in order.
+- A change that has not been through a checkpoint yet is listed under merged PRs labelled `checkpoint/pending` (linked from `_fork/divergence.md`'s Checkpoint Queue). Find its commit on `dev` by the last `(#N)` in the title, along with any `follow-up` PRs whose `Depends on` names it, in order.
 
 ### 3. Branch and cherry-pick
 
@@ -74,4 +70,4 @@ Stop here and tell the human:
 
 What is left is theirs: push the branch, open the PR the way upstream's `CONTRIBUTING.md` asks, and sign off the DCO.
 
-Once the upstream PR exists, its URL goes into the ledger through a small PR into `dev`. If the change's row is still in the Checkpoint Queue, that PR edits its Upstream cell. Otherwise it adds a `follow-up` row to the Checkpoint Queue, with the URL in Upstream and the hash of the change's row in Depends on. You can prepare that branch when the human gives you the URL.
+Once the upstream PR exists, record its URL so the next checkpoint detects absorption. If the fork PR has not been checkpointed yet, ask the human to edit `- **Upstream:**` directly in its GitHub PR description (no follow-up PR needed). If the change is already in Divergences, include the URL in any `follow-up` PR's `- **Upstream:**` field or note it for the next checkpoint.
