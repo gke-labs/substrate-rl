@@ -66,6 +66,8 @@ python3 _fork/tools/checkpoint.py plan \
 
 If the base stays and there are no new commits, report "no changes" and stop.
 
+When the base moves, `plan` fails closed on upstream governance, ownership, and new workflow changes and prints a recommended action per file. Inspect each diff, follow the CLI's recommendation or escalate to the maintainer, re-run `plan` with `--ack-governance <path>` for every flagged path, and fill in the `Governance change` bullets in `Additional Notes`.
+
 Check the result:
 
 - The base it prints is the one in the ledger's Base section on the version branch.
@@ -164,7 +166,7 @@ Do not run `report` again after you filled it in. It refuses, because it would l
 python3 _fork/tools/checkpoint.py seal
 ```
 
-It commits the new ledger and the report together, and adds one row to the ledger's Checkpoints section.
+It commits the new ledger and the report together, and adds one row to the ledger's Checkpoints section. `seal` refuses to commit if `.github/CODEOWNERS` or `MAINTAINERS.md` was dropped or a competing ownership file (`CODEOWNERS`, `OWNERS`, `OWNERS_ALIASES`) remains on `HEAD`.
 
 Check the result. This is the longest check, and the helper's own `verify-ledger` run does not replace it. Open `_fork/divergence.md` next to `git log --reverse --format='%h %s' <new base>..HEAD~1`:
 
@@ -231,6 +233,6 @@ Promotion is the maintainer's. You may prepare it, and you do not run anything t
 - Check whether `origin/dev` moved past `DEV_TIP`. If it did, start again from step 1 with the new hash, and tell the maintainer.
 - If the maintainer signs the commits again, every hash changes. Run `stamp`, amend the checkpoint commit, and run `verify-ledger --tidy --base` again.
 - Once every verdict is confirmed and the maintainer approves promotion, the maintainer runs `python3 _fork/tools/checkpoint.py sign-off [branch ...]` interactively as the last change before pushing. It sets `- Status:` in the report to `finalized`, re-runs `verify-ledger --tidy --base`, prompts for confirmation, and amends the checkpoint commit with `Signed-off-by` (changing only the tip, so no hash in the ledger moves). Pass only the version branch(es) and reset `dev` to match afterward so they share the signed commit.
-- The order of promotion: tag the old tips of the version branch and `dev` under `archive/`, move the version branch to the approved SHA, tag it `checkpoint/<branch>/YYYY-MM-DD`, and reset `dev` to it.
+- The order of promotion: tag the old tips of the version branch and `dev` under `archive/`, move the version branch to the approved SHA, tag it `substrate-rl-X.Y-YYYY-MM-DD`, and reset `dev` to it.
 - For a new upstream minor, a new `substrate-X.Y` is cut from the result. The older version branch does not move.
 - The rebase command for each open PR is `git rebase --onto origin/dev <old-dev-sha>`.

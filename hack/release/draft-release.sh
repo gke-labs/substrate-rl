@@ -33,13 +33,13 @@
 set -o errexit -o nounset -o pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
-UPSTREAM_REPO='diamondburned/substrate-fork'
+UPSTREAM_REPO='agent-substrate/substrate'
 REPO="${GITHUB_REPOSITORY:-${UPSTREAM_REPO}}"
 SEMVER='^v[0-9]+\.[0-9]+\.[0-9]+$'
 SEMVER_PRE='^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$'
-# Where the release workflow publishes images (KO_DOCKER_REPO in
+# Where the upstream release workflow publishes images (KO_DOCKER_REPO in
 # .github/workflows/release.yaml).
-RELEASE_IMAGE_REPO='ghcr.io/diamondburned/substrate-fork'
+RELEASE_IMAGE_REPO='ghcr.io/agent-substrate/substrate'
 
 usage() {
   echo "usage: $0 [--dry-run] <tag>" >&2

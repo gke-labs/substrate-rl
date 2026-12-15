@@ -62,7 +62,7 @@ Every checkpoint leaves a record. The ledger's [Checkpoints](divergence.md#check
 
 A maintainer fronts this process along with an AI agent. The agent does the mechanical work, such as squashing and resolving merge conflicts, then writes the report. The maintainer then reviews the flagged changes with their owners, re-runs regression tests as needed, and gives the final approval. This officially swaps the `dev` branch over to the new version.
 
-Fork maintainers are tasked with this job. Currently, that includes @diamondburned, @vicentefb and @tomergee, with more of the team as needed.
+Fork maintainers are tasked with this job. See [MAINTAINERS.md](../MAINTAINERS.md) for the current list of fork maintainers.
 
 **Maintainers must be humans and do human jobs.** See section ["Checkpoints Need a (Human) Maintainer"](#checkpoints-need-a-human-maintainer) for more details.
 
@@ -102,7 +102,7 @@ To keep the fork healthy without interfering with upstream Substrate's maintaina
 
 - Build from a version branch, such as `substrate-1.1`. Do not build from `dev`, which holds PRs that have not been through a checkpoint.
 - Pin a commit or a tag, not the branch. A version branch is force-pushed at each checkpoint, so `git pull` on an older clone will not fast-forward.
-- Each checkpoint tags the new tip as `checkpoint/<branch>/YYYY-MM-DD`. The fork has no release tags of its own yet.
+- Each checkpoint tags the new tip as `substrate-rl-X.Y-YYYY-MM-DD` (matching the `substrate-X.Y` branch). Those tags publish fork images and `kubectl-ate` binaries (see [Releases and security bumps](#releases-and-security-bumps)).
 - To see what differs from upstream, read the [ledger](divergence.md). Its Base section names the Substrate release the branch sits on.
 
 | Branch | Base | Status |
@@ -209,7 +209,7 @@ There are three kinds of run:
 4. Read the report under [`checkpoints/`](checkpoints/) (following [`TEMPLATE.md`](checkpoints/TEMPLATE.md)). It records metadata, Validation, Absorbed by upstream, Dropped by decision, Carried Over (every commit in the new stack, noting conflicts, check failures, and partly absorbed rows), an Active stack snapshot matching the ledger's Divergences table, and Additional Notes.
 5. Confirm each absorbed change: the report says how the fork's change differs from upstream's version. A change upstream never merged is dropped only by your decision, with your reason in the report. Go through every flagged item with its owner, and confirm each row the agent drafted. The agent never decides these.
 6. Re-run regression tests as needed, and check that CI is green on the preview.
-7. Promote. Tag the old tips of the version branch and `dev` under `archive/`. Push the new stack to the version branch and tag it `checkpoint/<branch>/YYYY-MM-DD`. Reset `dev` to it. Post the rebase command on every open PR.
+7. Promote. Tag the old tips of the version branch and `dev` under `archive/`. Push the new stack to the version branch and tag it `substrate-rl-X.Y-YYYY-MM-DD`. Reset `dev` to it. Post the rebase command on every open PR.
 
 Only maintainers push to a version branch or reset `dev`.
 
@@ -238,7 +238,10 @@ When cherry-picks are no longer enough, a maintainer can checkpoint onto a chose
 
 ### Releases and security bumps
 
-- Fork releases are cut from a version branch at a checkpoint. The tag format is not decided yet.
+- Fork images (`ghcr.io/gke-labs/substrate-rl/<image>:substrate-rl-X.Y-YYYY-MM-DD`) and `kubectl-ate` binaries publish from `substrate-rl-X.Y-YYYY-MM-DD` tags via `.github/workflows/release.yaml`, restricted by a repository tag ruleset on `substrate-rl-*`.
+- Record-based `ate-setup deploy --config` redeploys are not supported on checkpoint tags (upstream's upgrade check requires semver); re-run `ate-setup deploy` with flags directly.
+- On the first push of a new GHCR package, flip its visibility from private to public as a repo admin (or ask a `gke-labs` org admin if org policy restricts package visibility changes).
+- Go consumers pin fork commits via Go pseudo-versions (`v0.0.0-...`), which stay reachable on GitHub through the checkpoint tags.
 - For a security bump, cherry-pick upstream's own bump when there is one. Otherwise it becomes a row of kind `override`, and stays flagged until the base has the fix.
 
 ## If you are an AI agent

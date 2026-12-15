@@ -19,7 +19,7 @@ The rules are in [`_fork/policy.md`](../../../_fork/policy.md). The same command
 - Never open, edit, comment on, review, or react to anything on agent-substrate/substrate. A human does all of that.
 - Never push. Hand the local branch to the human.
 - Follow upstream's `AGENTS.md` and `CONTRIBUTING.md`. Add no AI co-author or assisted-by trailers. Never add `Signed-off-by`: only a human can certify the DCO.
-- Keep fork-only code out of the branch: `_fork/`, `rl/`, `benchmarks/rl/`, `benchmarking/rl/`, same-package `rl_*.*` and `*_rl.*` files, the fork's files under `.agents/` and `.github/`, and anything marked `FORK-ONLY(substrate-rl)`.
+- Keep fork-only code out of the branch: `_fork/`, `rl/`, `benchmarks/rl/`, `benchmarking/rl/`, same-package `rl_*.*` and `*_rl.*` files, `MAINTAINERS.md`, the fork's files under `.agents/` and `.github/`, and anything marked `FORK-ONLY(substrate-rl)`.
 
 ## Steps
 

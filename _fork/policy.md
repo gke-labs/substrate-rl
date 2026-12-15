@@ -19,7 +19,7 @@ This file is a reference. The [fork guide](README.md) explains the model and def
 - A new upstream minor gets a new version branch, cut from `dev` once `dev` has moved onto it. Older version branches are not rewritten for that.
 - A version branch is force-pushed only at its own checkpoints.
 - `substrate-1.0` is also stacked from Checkpoint 0 (on `release-1.0`, [`a48ef49f`](https://github.com/gke-labs/substrate-rl/commit/a48ef49f53187ea36c02d84f525ac582947e1a23)). It takes backports as reviewed PRs and is dropped or gets reduced support once users have moved to 1.1.
-- Each promoted tip is tagged `checkpoint/<branch>/YYYY-MM-DD`. Old tips are tagged under `archive/` before they move or go away.
+- Each promoted tip is tagged `substrate-rl-X.Y-YYYY-MM-DD` (matching `substrate-X.Y`). Old tips are tagged under `archive/` before they move or go away.
 
 ## The stack
 
