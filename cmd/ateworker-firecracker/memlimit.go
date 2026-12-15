@@ -39,7 +39,7 @@ var (
 	actorOverhead = &ateletpb.RuntimeOverhead{MemoryBytes: 4 << 20, MemoryBytesPerGib: 8 << 20}
 	// Firecracker restores guest RAM via MAP_PRIVATE file mappings, which Linux charges to file_mapped.
 	// Using file_mapped rather than full file excludes unmapped buffered page cache from virtio-blk Sync I/O.
-	fcMemoryWatchConfig = cgroup.MemoryWatchConfig{IncludeMappedFilePages: true}
+	fcMemoryWatchConfig = cgroup.MemoryWatchConfig{IncludeMappedFilePages: true, ExcludeReclaimableSlab: true}
 )
 
 func actorBooking(memoryBytes, limitMemoryBytes int64) int64 {

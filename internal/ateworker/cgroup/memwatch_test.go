@@ -250,3 +250,46 @@ func TestMemoryWatchIncludeMappedFilePages(t *testing.T) {
 		t.Errorf("IncludeMappedFilePages Check() = %v, %v, want true", got, err)
 	}
 }
+
+// Reclaimable slab that buffered block I/O grows with the page cache is left
+// out of used when ExcludeReclaimableSlab is set, but never below zero.
+func TestMemoryUsedExcludeReclaimableSlab(t *testing.T) {
+	dir := t.TempDir()
+	writeCgroupFiles(t, dir, map[string]string{
+		"memory.stat": "anon 1\nfile 104\nfile_mapped 40\nkernel 30\nsock 4\nshmem 8\nslab_reclaimable 20\n",
+	})
+	cfg := MemoryWatchConfig{IncludeMappedFilePages: true, ExcludeReclaimableSlab: true}
+	if got, err := memoryUsedFor(dir, cfg); err != nil || got != 1+40+(30-20)+4 {
+		t.Errorf("memoryUsedFor(ExcludeReclaimableSlab) = %d, %v, want 55", got, err)
+	}
+	writeCgroupFiles(t, dir, map[string]string{
+		"memory.stat": "anon 1\nfile_mapped 40\nkernel 10\nsock 4\nslab_reclaimable 20\n",
+	})
+	if got, err := memoryUsedFor(dir, cfg); err != nil || got != 1+40+4 {
+		t.Errorf("memoryUsedFor(stale kernel) = %d, %v, want 45", got, err)
+	}
+}
+
+// A guest whose RAM is full and that writes to disk must not be killed for
+// the reclaimable slab its host page cache brings along.
+func TestMemoryWatchExcludeReclaimableSlab(t *testing.T) {
+	const limit uint64 = 8 << 30
+	dir := t.TempDir()
+	slab := uint64(225 << 20)
+	writeCgroupFiles(t, dir, map[string]string{
+		"memory.current":      fmt.Sprint(limit),
+		"memory.stat":         fmt.Sprintf("anon %d\nfile %d\nfile_mapped 0\nkernel %d\nsock 0\nshmem 0\nslab_reclaimable %d\n", limit-64<<20, 32<<20, slab+12<<20, slab),
+		"memory.pressure":     "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+		"memory.events.local": "high 0\n",
+	})
+	counting := NewMemoryWatch(MemoryWatchConfig{IncludeMappedFilePages: true})
+	if got, _, err := counting.Check(dir, limit, time.Now()); err != nil || !got {
+		t.Errorf("Check() counting reclaimable slab = %v, %v, want true", got, err)
+	}
+	excluding := NewMemoryWatch(fcLikeConfig)
+	if got, _, err := excluding.Check(dir, limit, time.Now()); err != nil || got {
+		t.Errorf("Check() excluding reclaimable slab = %v, %v, want false", got, err)
+	}
+}
+
+var fcLikeConfig = MemoryWatchConfig{IncludeMappedFilePages: true, ExcludeReclaimableSlab: true}
