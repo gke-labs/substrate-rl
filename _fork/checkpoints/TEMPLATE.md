@@ -13,6 +13,7 @@
 - `verify-rebase`: {{verify_rebase}}
 - Build check: {{build_check}}
 - Tests: {{tests}}
+- API upstream check: {{api_upstream_check}}
 
 ## Absorbed by upstream
 
@@ -31,6 +32,13 @@
 | Change | Previous fork commit | Commit | Maintainer | Action needed | Validation |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 {{carried}}
+
+## API Changes
+
+{{api_changes_digests}}
+| Type | Summary | Target | Origin | Final verdict |
+| :--- | :--- | :--- | :--- | :--- |
+{{api_changes}}
 
 ## Active stack
 

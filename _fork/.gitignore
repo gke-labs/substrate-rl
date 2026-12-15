@@ -1,0 +1,3 @@
+# Root .gitignore ignores `__*`, which catches Python package dunder files.
+!__init__.py
+!__main__.py

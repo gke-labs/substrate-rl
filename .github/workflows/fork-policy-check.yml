@@ -14,6 +14,7 @@
 
 # Validates fork PR policy on every PR: blocks PRs targeting upstream-main,
 # validates Fork Ledger Metadata via `_fork/tools/checkpoint.py parse-pr-meta`,
+# enforces fail-closed API/schema divergence declarations via `_fork/tools/api_audit`,
 # warns when a soft PR mixes core upstream and RL-isolated files, and protects
 # `_fork/divergence.md` from direct PR edits (see _fork/policy.md).
 name: Fork Policy Check
@@ -53,7 +54,15 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      - name: Check target branch, kind, ledger metadata, and core-file hygiene
+      - name: Setup fork Python tools
+        if: ${{ !contains(fromJSON(env.METADATA_EXEMPT_BOTS), github.event.pull_request.user.login) }}
+        run: |
+          protos="$(git diff --name-only --no-renames HEAD^1 HEAD -- ':(top)*.proto' | grep -v '^vendor/' || true)"
+          if [ -n "${protos}" ]; then
+            bash _fork/tools/run-python.sh -c 'import proto_schema_parser'
+          fi
+
+      - name: Check target branch, kind, ledger metadata, API/schema impact, and core-file hygiene
         if: ${{ !contains(fromJSON(env.METADATA_EXEMPT_BOTS), github.event.pull_request.user.login) }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
@@ -142,22 +151,115 @@ jobs:
             let updatedDivergenceLedger = false;
 
             for (const f of files) {
-              if (f.filename === LEDGER) {
+              const name = f.filename;
+              if (name === LEDGER) {
                 updatedDivergenceLedger = true;
               }
               if (
-                f.filename.startsWith('rl/') ||
-                f.filename.startsWith('benchmarks/rl/') ||
-                f.filename.startsWith('benchmarking/rl/') ||
-                isSamePackageRlFile(f.filename)
+                name.startsWith('rl/') ||
+                name.startsWith('benchmarks/rl/') ||
+                name.startsWith('benchmarking/rl/') ||
+                isSamePackageRlFile(name)
               ) {
-                rlFiles.push(f.filename);
-              } else if (!isForkPath(f.filename)) {
-                coreFiles.push(f.filename);
+                rlFiles.push(name);
+              } else if (!isForkPath(name)) {
+                coreFiles.push(name);
               }
             }
 
-            await core.summary
+            // Audit only the PR diff against its target merging branch (HEAD^1..HEAD)
+            // without fetching upstream main; single source of truth lives in api_audit.
+            // Catch execution failures so metadata and ledger errors still report together.
+            const pythonBin = fs.existsSync('_fork/tools/venv/bin/python3')
+              ? '_fork/tools/venv/bin/python3'
+              : 'python3';
+            const auditArgs = [
+              '_fork/tools/api_audit',
+              'scan',
+              '--base',
+              'HEAD^1',
+              '--target',
+              'HEAD',
+            ];
+            let auditData = { findings: [], change_type: 'none' };
+            let auditError = '';
+            try {
+              auditData = JSON.parse(
+                execFileSync(pythonBin, [...auditArgs, '--format', 'json'], {
+                  encoding: 'utf8',
+                  maxBuffer: 10 * 1024 * 1024,
+                })
+              );
+            } catch (err) {
+              const rawErr = (err && (err.stderr || err.message)) || String(err);
+              auditError = String(rawErr).trim().replace(/\s+/g, ' ').slice(0, 400);
+            }
+            const findings = auditData.findings || [];
+            const changeType = auditError ? 'error' : auditData.change_type || 'none';
+            const pgFindings = findings.filter((f) => f.id.startsWith('pg:'));
+            const blockingApiFindings = findings.filter(
+              (f) =>
+                !f.id.startsWith('pg:') &&
+                (f.change_type === 'breaking' || f.change_type === 'addition')
+            );
+            const summarizeList = (items, fmt, sep = '; ') =>
+              items.slice(0, 5).map(fmt).join(sep) +
+              (items.length > 5 ? ` (+${items.length - 5} more)` : '');
+
+            // Strip HTML comments and Markdown fenced code blocks before checking markers
+            // so template placeholders and quoted examples cannot satisfy or trigger gates.
+            const cleanBody = body
+              .replace(/<!--[\s\S]*?-->/g, '')
+              .replace(/^[ \t]*(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^[ \t]*\1[ \t]*$/gm, '');
+            // Match horizontal whitespace only ([ \t]*) after the colon so a ticked box
+            // with an empty reason never captures the following line.
+            const parseMarker = (markerName) => {
+              const m = cleanBody.match(
+                new RegExp(`^[ \\t]*-[ \\t]*\\[[xX]\\][ \\t]*\`?${markerName}\`?[ \\t]*(?::[ \\t]*([^\\r\\n]*))?$`, 'm')
+              );
+              if (!m) return { checked: false, reason: '' };
+              return { checked: true, reason: (m[1] || '').trim() };
+            };
+            const pgOverride = parseMarker('fork-pg-migration');
+            const apiDecl = parseMarker('api-schema-divergence');
+
+            const pgSummary =
+              auditError
+                ? 'Audit failed (see job error)'
+                : pgFindings.length === 0
+                  ? 'None'
+                  : summarizeList(pgFindings, (f) => `\`${f.path}\` (${f.change_type})`, ', ');
+            const apiSummary =
+              auditError
+                ? 'Audit failed (see job error)'
+                : blockingApiFindings.length === 0
+                  ? findings.length > pgFindings.length
+                    ? 'Trivial only'
+                    : 'None'
+                  : summarizeList(blockingApiFindings, (f) => `[${f.change_type}] ${f.title}`);
+
+            const declParts = [];
+            if (pgOverride.checked) {
+              declParts.push(
+                pgOverride.reason
+                  ? `\`fork-pg-migration\`: ${pgOverride.reason}`
+                  : '`fork-pg-migration` (missing reason)'
+              );
+            } else if (pgFindings.length > 0) {
+              declParts.push('MISSING `fork-pg-migration` (blocks merge)');
+            }
+            if (apiDecl.checked) {
+              declParts.push(
+                apiDecl.reason
+                  ? `\`api-schema-divergence\`: ${apiDecl.reason}`
+                  : '`api-schema-divergence` (missing summary)'
+              );
+            } else if (blockingApiFindings.length > 0) {
+              declParts.push('MISSING `api-schema-divergence` (blocks merge)');
+            }
+            const declSummary = declParts.length > 0 ? declParts.join('; ') : 'None needed';
+
+            const summary = core.summary
               .addHeading('Fork Policy Check')
               .addTable([
                 [
@@ -172,10 +274,63 @@ jobs:
                 ['Core Upstream Files Modified', String(coreFiles.length)],
                 ['RL-Isolated Files Modified', String(rlFiles.length)],
                 ['`_fork/divergence.md` Updated', updatedDivergenceLedger ? 'Yes' : 'No'],
-              ])
-              .write();
+                ['Change Type', `\`${changeType}\``],
+                ['Postgres Migrations / DDL', pgSummary],
+                ['API / Schema Findings', apiSummary],
+                ['State / API Declaration', declSummary],
+              ]);
+            if (!auditError && findings.length > 0) {
+              try {
+                const reportMd = execFileSync(
+                  pythonBin,
+                  [...auditArgs, '--format', 'markdown'],
+                  { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 }
+                );
+                summary.addRaw(`\n${reportMd}\n`);
+              } catch (err) {
+                const rawErr = (err && (err.stderr || err.message)) || String(err);
+                auditError = String(rawErr).trim().replace(/\s+/g, ' ').slice(0, 400);
+              }
+            }
+            await summary.write();
 
-            // 4. Warn if a soft (upstream-bound) PR mixes RL-isolated files with core upstream edits
+            // 4. Enforce fail-closed gates on breaking/addition findings (silent on trivial)
+            const gateErrors = [];
+            if (auditError) {
+              gateErrors.push(`API/schema audit failed: ${auditError}`);
+            }
+            if (pgFindings.length > 0 && (!pgOverride.checked || !pgOverride.reason)) {
+              const list = summarizeList(pgFindings, (f) => `[${f.change_type}] ${f.path}`, ', ');
+              gateErrors.push(
+                `This PR modifies Postgres migrations or bootstrap DDL (${list}). ` +
+                'Fork-only sequential Goose migrations collide with upstream migrations on mainline upgrades. ' +
+                'Land migrations upstream first, or explicitly override by adding `- [x] `fork-pg-migration`: <reason>` to the PR description (see _fork/policy.md and the Job Summary report).'
+              );
+            }
+            if (blockingApiFindings.length > 0 && (!apiDecl.checked || !apiDecl.reason)) {
+              const apiChangeType = blockingApiFindings.some(
+                (f) => f.change_type === 'breaking'
+              )
+                ? 'breaking'
+                : 'addition';
+              const list = summarizeList(blockingApiFindings, (f) => `[${f.change_type}] ${f.title}`);
+              gateErrors.push(
+                `This PR has \`${apiChangeType}\` state, schema, or API findings (${list}). ` +
+                'Add `- [x] `api-schema-divergence`: <changelog summary>` to the PR description so reviewers and release notes capture the impact (see the Job Summary report).'
+              );
+            }
+            if (!auditError && pgOverride.checked && pgFindings.length === 0) {
+              core.warning(
+                '`fork-pg-migration` is checked in the PR description, but this PR has no Postgres migration or `pkg/postgressetup/setup.sql` findings. Uncheck it so the PR summary stays accurate.'
+              );
+            }
+            if (!auditError && apiDecl.checked && blockingApiFindings.length === 0) {
+              core.warning(
+                '`api-schema-divergence` is checked in the PR description, but this PR has no `breaking` or `addition` API/schema findings. Uncheck it so changelog entries stay accurate.'
+              );
+            }
+
+            // 5. Warn if a soft (upstream-bound) PR mixes RL-isolated files with core upstream edits
             if (kind === 'soft' && coreFiles.length > 0 && rlFiles.length > 0) {
               core.warning(
                 'This `soft` PR modifies both core upstream files and RL-isolated files (`rl/`, `benchmarks/rl/`, or `rl_*`/`*_rl` files). ' +
@@ -183,7 +338,7 @@ jobs:
               );
             }
 
-            // 5. Protect _fork/divergence.md: regular PRs must never edit it, and even
+            // 6. Protect _fork/divergence.md: regular PRs must never edit it, and even
             // fork ops doc updates may never touch Divergences, Base, Checkpoints, or
             // add Checkpoint Queue table rows (only checkpoints write those).
             const problems = [...(meta.errors || [])];
@@ -233,6 +388,9 @@ jobs:
               }
             }
 
+            if (gateErrors.length > 0) {
+              problems.unshift(...gateErrors);
+            }
             if (problems.length > 0) {
               core.setFailed(`Fork policy check failed (see _fork/policy.md):\n- ${problems.join('\n- ')}`);
               return;

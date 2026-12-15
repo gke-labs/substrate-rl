@@ -41,11 +41,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Setup fork Python tools
+        run: bash _fork/tools/run-python.sh -c 'import proto_schema_parser'
+
       - name: Verify fork ledger
         run: python3 _fork/tools/checkpoint.py verify-ledger --ledger _fork/divergence.md
 
       - name: Run fork workflow tests
         run: node --test _fork/tests/workflows
 
-      - name: Run checkpoint helper tests
-        run: python3 _fork/tools/checkpoint_test.py -v
+      - name: Run fork Python tests
+        run: bash _fork/tools/run-python.sh -m unittest discover -s _fork/tools -p '*_test.py' -v
