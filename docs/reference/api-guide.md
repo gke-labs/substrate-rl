@@ -124,7 +124,7 @@ By default Substrate does not pass devices through to actors. A `nvidia.com/gpu`
 pool limit is an ordinary extended resource: it places the worker pod on a GPU
 node and reserves the device, and nothing else reads it.
 
-A `microvm` pool that requests `nvidia.com/gpu` is rejected: a micro-VM worker
+A `microvm` pool that requests `nvidia.com/gpu` is rejected: a microVM worker
 has no way to hand the device to a guest. This rule does not depend on a
 preview gate. Remove the limit from such a pool before the CRD update: after
 it, each change to the spec of the pool is rejected until the limit is gone.
@@ -170,8 +170,10 @@ What happens:
   worker stays unprivileged, with the same capabilities as any other gVisor
   worker.
 - Every application container of every actor on the worker gets all GPUs of the
-  pod. A GPU worker thus hosts one actor at a time: it registers a capacity of
-  one actor, whatever `--max-actors` says, and a second actor is refused.
+  pod, and actors that share a GPU are not isolated from each other. A GPU
+  worker thus hosts one actor at a time: it registers a capacity of one actor,
+  whatever `--max-actors` says, and a second actor is refused. Size the pool
+  with one replica per concurrent GPU actor.
 - `NVIDIA_VISIBLE_DEVICES` is removed from the env of each container.
 
 The device plugin puts the device nodes in the worker pod and mounts the
@@ -212,11 +214,6 @@ Requirements:
 - **`atelet` on the GPU nodes.** The `atelet` DaemonSet tolerates the
   `nvidia.com/gpu` taint that managed Kubernetes puts on GPU nodes. Add a
   toleration for any other taint of those nodes.
-
-A GPU worker hosts one actor at a time, whatever `--max-actors` says: each
-actor gets all GPUs of the worker pod, and actors that share a GPU are not
-isolated from each other. Size the pool with one replica per concurrent GPU
-actor.
 
 Limits:
 

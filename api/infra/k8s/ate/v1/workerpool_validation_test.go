@@ -281,7 +281,7 @@ func TestWorkerPoolValidation(t *testing.T) {
 		},
 		wantErr: false,
 	}, {
-		name: "gpu limit on a micro-VM pool",
+		name: "gpu limit on a microVM pool",
 		mutate: func(wp *WorkerPool) {
 			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
 			wp.Spec.Template = gpuTemplate(corev1.ResourceList{gpuResourceName: resource.MustParse("1")}, nil)
@@ -289,7 +289,7 @@ func TestWorkerPoolValidation(t *testing.T) {
 		wantErr: true,
 		errMsg:  "nvidia.com/gpu is not supported when the sandbox class is 'microvm'",
 	}, {
-		name: "gpu request on a micro-VM pool",
+		name: "gpu request on a microVM pool",
 		mutate: func(wp *WorkerPool) {
 			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
 			wp.Spec.Template = gpuTemplate(nil, corev1.ResourceList{gpuResourceName: resource.MustParse("1")})
@@ -304,7 +304,7 @@ func TestWorkerPoolValidation(t *testing.T) {
 		},
 		wantErr: false,
 	}, {
-		name: "gpu limit and request on a micro-VM pool",
+		name: "gpu limit and request on a microVM pool",
 		mutate: func(wp *WorkerPool) {
 			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
 			gpu := corev1.ResourceList{gpuResourceName: resource.MustParse("1")}
@@ -314,8 +314,8 @@ func TestWorkerPoolValidation(t *testing.T) {
 		errMsg:  "nvidia.com/gpu is not supported when the sandbox class is 'microvm'",
 	}, {
 		// The rule looks at the key, not the quantity: a zero GPU on a
-		// micro-VM pool is a mistake too.
-		name: "zero gpu limit on a micro-VM pool",
+		// microVM pool is a mistake too.
+		name: "zero gpu limit on a microVM pool",
 		mutate: func(wp *WorkerPool) {
 			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
 			wp.Spec.Template = gpuTemplate(corev1.ResourceList{gpuResourceName: resource.MustParse("0")}, nil)
@@ -323,7 +323,7 @@ func TestWorkerPoolValidation(t *testing.T) {
 		wantErr: true,
 		errMsg:  "nvidia.com/gpu is not supported when the sandbox class is 'microvm'",
 	}, {
-		name: "micro-VM pool with cpu and memory only",
+		name: "microVM pool with cpu and memory only",
 		mutate: func(wp *WorkerPool) {
 			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
 			wp.Spec.Template = gpuTemplate(corev1.ResourceList{
@@ -333,7 +333,7 @@ func TestWorkerPoolValidation(t *testing.T) {
 		},
 		wantErr: false,
 	}, {
-		name: "micro-VM pool with a template and no resources",
+		name: "microVM pool with a template and no resources",
 		mutate: func(wp *WorkerPool) {
 			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
 			wp.Spec.Template = &WorkerPoolPodTemplate{NodeSelector: map[string]string{"pool": "kvm"}}
@@ -341,7 +341,7 @@ func TestWorkerPoolValidation(t *testing.T) {
 		wantErr: false,
 	}, {
 		// Other extended resources are not interpreted: they only place the pod.
-		name: "other extended resource on a micro-VM pool",
+		name: "other extended resource on a microVM pool",
 		mutate: func(wp *WorkerPool) {
 			wp.Spec.SandboxClasses = []WorkerPoolSandboxClass{{Name: SandboxClassMicroVM}}
 			wp.Spec.Template = gpuTemplate(corev1.ResourceList{

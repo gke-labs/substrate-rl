@@ -279,7 +279,7 @@ func TestSubstrateCounterFixture(t *testing.T) {
 }
 
 // TestRenderGPUFixture pins the GPU probe fixture, which is not in
-// substrateFixtures because it has no micro-VM variant: only the gVisor class
+// substrateFixtures because it has no microVM variant: only the gVisor class
 // takes GPUs. The pool must ask for one GPU on one worker, tolerate the taint
 // of GPU nodes, and be the pool that the template selects.
 func TestRenderGPUFixture(t *testing.T) {
