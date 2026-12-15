@@ -1,0 +1,51 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Verifies the fork ledger and runs unit tests for fork workflows and the
+# checkpoint helper whenever fork tooling, workflows, or PR templates change.
+name: Fork Checks
+
+on:
+  pull_request:
+    paths:
+      - "_fork/**"
+      - ".github/workflows/fork-*.yml"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
+
+concurrency:
+  group: fork-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  fork-checks:
+    name: Verify Fork Ledger, Workflows & Tooling
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out PR to verify ledger and run fork unit tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Verify fork ledger
+        run: python3 _fork/tools/checkpoint.py verify-ledger --ledger _fork/divergence.md
+
+      - name: Run fork workflow tests
+        run: node --test _fork/tests/workflows
+
+      - name: Run checkpoint helper tests
+        run: python3 _fork/tools/checkpoint_test.py -v

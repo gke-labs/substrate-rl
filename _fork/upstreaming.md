@@ -63,7 +63,7 @@ Take the base from the ledger. Do not work it out with `git merge-base` against 
 
 ### From a commit the fork carries
 
-Use this for an `upstream-candidate` change that was developed here first.
+Use this for a `soft` (or `hard`) change that was developed here first.
 
 Each carried change is one commit on its version branch, so one cherry-pick brings all of it. The ledger's Divergences table names that commit. Upstream does not have the ledger, so an upstream branch must leave the ledger file out.
 
@@ -93,7 +93,7 @@ Upstream may want a large change as several PRs. Make one branch for each, and s
 
 ### Upstream first
 
-Use this for an `upstream-first` change: a general fix or improvement that belongs upstream from the start.
+Use this for a general fix or improvement that belongs upstream from the start.
 
 ```bash
 git fetch upstream
@@ -101,9 +101,9 @@ git checkout -b upstream/<short-topic> upstream/main
 # Implement, test, commit, push, and open the upstream PR
 ```
 
-If the fork needs the change before a Substrate release includes it, cherry-pick the same commits onto a branch cut from `dev`. Open a PR into `dev`, classified `upstream-first`, with a ledger row that holds the upstream PR's URL.
+If the fork needs the change before a Substrate release includes it, cherry-pick the same commits onto a branch cut from `dev`. Open a PR into `dev` with `Kind: soft` and the upstream PR's URL in `- **Upstream:**`.
 
 ### After the upstream PR is open
 
-1. Record the upstream PR's URL in the ledger. If the change's row is still in the Checkpoint Queue, a small PR into `dev` edits its Upstream cell. Otherwise open a small PR into `dev` that adds a `follow-up` row to the Checkpoint Queue, with the URL in Upstream and the hash of the change's row in Depends on. The next checkpoint copies the URL onto that row.
+1. Record the upstream PR's URL so the next checkpoint detects absorption. If the fork PR has not been checkpointed yet, edit `- **Upstream:**` directly in its GitHub PR description (no follow-up PR needed). If the change is already in Divergences, include the URL in any `follow-up` PR's `- **Upstream:**` field or hand it to the maintainer at the next checkpoint.
 2. When upstream merges it, nothing needs doing until the next checkpoint whose base includes the change. That checkpoint proposes dropping the fork's commit and its row, and compares the fork's change with what upstream merged. Read the comparison in the checkpoint report: upstream may have merged it in another shape. The maintainer confirms the drop.

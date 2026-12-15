@@ -1,0 +1,204 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Mirrors `- **Kind:**` from the `## Fork Ledger Metadata` section of a PR
+# description to `kind/*` labels (skipping exempt bots) and maintains the
+# `checkpoint/pending` label on PRs targeting `dev` or `substrate-*` until
+# archived under a checkpoint wave tag.
+#
+# Why this is separate from `fork-policy-check.yml`: `fork-policy-check.yml`
+# runs on `pull_request` (read-only token on external forks) so it can safely
+# check out the PR and run `_fork/tools/checkpoint.py` as the strict, blocking
+# validation gate.
+#
+# This workflow runs on `pull_request_target` with `issues: write` and
+# `pull-requests: write` so external fork PRs can still be labeled on a public
+# repo. To preserve a strict zero-checkout / zero-execution security boundary,
+# it intentionally uses a small inline parser instead of checking out or
+# executing `_fork/tools/checkpoint.py`, and warns (rather than failing) on
+# missing or invalid metadata because `fork-policy-check.yml` is the blocking
+# check.
+name: Fork PR Labels
+
+# Security invariant: NEVER check out or execute untrusted PR code in this workflow.
+on:
+  # zizmor: ignore[dangerous-triggers] - Required to label external fork PRs; never checks out or executes PR code.
+  pull_request_target:
+    types: [opened, edited, reopened, closed]
+
+concurrency:
+  group: fork-pr-labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+permissions: {}
+
+# Bots that write and overwrite their own PR descriptions and therefore cannot
+# carry Fork Ledger Metadata. Keep in sync across:
+# - .github/workflows/fork-policy-check.yml
+# - .github/workflows/fork-pr-labels.yml
+# - _fork/tools/checkpoint.py (METADATA_EXEMPT_BOTS)
+env:
+  METADATA_EXEMPT_BOTS: |-
+    ["dependabot[bot]"]
+
+jobs:
+  sync-pr-labels:
+    name: Sync Fork Kind & Checkpoint Labels
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write # create missing labels and update PR labels via Issues API
+      pull-requests: write # manage labels on pull requests
+    steps:
+      - name: Sync kind/* and checkpoint/pending labels from PR description
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const baseRef = pr.base.ref;
+            if (baseRef === 'upstream-main') {
+              return;
+            }
+
+            const KIND_LABELS = {
+              'fork ops': {
+                name: 'kind/fork-ops',
+                color: '5319e7',
+                description: 'Fork infrastructure, CI, docs, skills, or release automation',
+              },
+              soft: {
+                name: 'kind/soft',
+                color: '0e8a16',
+                description: 'Short-lived fork divergence planned to land upstream',
+              },
+              hard: {
+                name: 'kind/hard',
+                color: 'd93f0b',
+                description: 'Long-lived fork divergence requiring checkpoint sign-off',
+              },
+              override: {
+                name: 'kind/override',
+                color: 'fbca04',
+                description: 'Temporary dependency or security override',
+              },
+              'follow-up': {
+                name: 'kind/follow-up',
+                color: '1d76db',
+                description: 'Follow-up fix or update folded into an existing change at checkpoint',
+              },
+            };
+            const PENDING_LABEL = {
+              name: 'checkpoint/pending',
+              color: '0052cc',
+              description: 'Merged or open PR awaiting the next fork checkpoint',
+            };
+
+            const ensureLabel = async (spec) => {
+              try {
+                await github.rest.issues.createLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: spec.name,
+                  color: spec.color,
+                  description: spec.description,
+                });
+              } catch (err) {
+                if (err.status !== 422) throw err;
+              }
+            };
+
+            const existing = new Set((pr.labels || []).map((l) => l.name));
+            const toAdd = [];
+            const toRemove = [];
+
+            // 1. Sync kind/* label from `## Fork Ledger Metadata` (skip exempt bots).
+            // Intentionally simpler than fork-policy-check.yml: warn and clear stale
+            // labels instead of failing, since fork-policy-check.yml is the strict gate.
+            const exemptBots = new Set(JSON.parse(process.env.METADATA_EXEMPT_BOTS || '[]'));
+            const author = (pr.user && pr.user.login) || '';
+            if (!exemptBots.has(author)) {
+              const cleanBody = (pr.body || '')
+                .replace(/\r\n/g, '\n')
+                .replace(/<!--[\s\S]*?-->/g, '')
+                .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm, '');
+              const headMatch = cleanBody.match(/^##[ \t]+Fork Ledger Metadata(?:\b[^\n]*)?[ \t]*$/mi);
+              const metaSection = headMatch
+                ? cleanBody.slice(headMatch.index + headMatch[0].length).split(/^#{1,2}[ \t]+/m)[0]
+                : '';
+              const m = metaSection.match(
+                /^[ \t]*-[ \t]*(?:\*\*)?Kind(?:\*\*)?:(?:\*\*)?[ \t]*([^\n]*)$/mi
+              );
+              const rawKind = m
+                ? m[1].trim().replace(/^\*\*|\*\*$/g, '').trim().replace(/^`+|`+$/g, '').trim().toLowerCase()
+                : '';
+              const desiredKind = Object.prototype.hasOwnProperty.call(KIND_LABELS, rawKind)
+                ? KIND_LABELS[rawKind]
+                : null;
+              if (!desiredKind && (pr.state === 'open' || pr.merged)) {
+                core.warning(
+                  !headMatch
+                    ? `Missing "## Fork Ledger Metadata" section in PR #${pr.number} description; cleared any kind/* labels.`
+                    : rawKind
+                      ? `Unrecognized Kind "${rawKind}" in PR #${pr.number} description; cleared any kind/* labels.`
+                      : `Missing Kind in PR #${pr.number} description; cleared any kind/* labels.`
+                );
+              }
+              if (desiredKind && !existing.has(desiredKind.name)) {
+                toAdd.push(desiredKind);
+              }
+              for (const name of existing) {
+                if (name.startsWith('kind/') && (!desiredKind || name !== desiredKind.name)) {
+                  toRemove.push(name);
+                }
+              }
+            }
+
+            // 2. Sync checkpoint/pending for PRs targeting dev or substrate-*
+            const isCheckpointTarget = baseRef === 'dev' || baseRef.startsWith('substrate-');
+            const alreadyArchived = [...existing].some(
+              (name) => name.startsWith('checkpoint/') && name !== PENDING_LABEL.name
+            );
+            if (!alreadyArchived) {
+              if (isCheckpointTarget && (pr.state === 'open' || pr.merged)) {
+                if (!existing.has(PENDING_LABEL.name)) toAdd.push(PENDING_LABEL);
+              } else if (existing.has(PENDING_LABEL.name)) {
+                toRemove.push(PENDING_LABEL.name);
+              }
+            }
+
+            for (const spec of toAdd) {
+              await ensureLabel(spec);
+            }
+            if (toAdd.length > 0) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                labels: toAdd.map((s) => s.name),
+              });
+            }
+            for (const name of toRemove) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pr.number,
+                  name,
+                });
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+            }
+            core.info(
+              `PR #${pr.number}: added=[${toAdd.map((s) => s.name).join(', ')}] removed=[${toRemove.join(', ')}]`
+            );

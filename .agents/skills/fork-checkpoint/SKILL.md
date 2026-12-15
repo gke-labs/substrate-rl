@@ -1,13 +1,7 @@
 ---
 name: fork-checkpoint
 description: >-
-  Runs the mechanical side of a gke-labs/substrate-rl checkpoint with
-  _fork/tools/checkpoint.py. Plans the run, sorts the new commits on dev into
-  the stack's layers, rebases the stack onto a new Substrate release, leaves
-  out what upstream absorbed, checks the build, and writes the report and the
-  ledger in the checkpoint commit.
-  Use when a maintainer asks for a checkpoint, a dry run of one, or a move to
-  a new upstream release. Stops before anything is pushed or decided.
+  Runs the mechanical side of a gke-labs/substrate-rl checkpoint with _fork/tools/checkpoint.py. Plans the run, sorts the new commits on dev into the stack's layers, rebases the stack onto a new Substrate release, leaves out what upstream absorbed, checks the build, and writes the report and the ledger in the checkpoint commit. Use when a maintainer asks for a checkpoint, a dry run of one, or a move to a new upstream release. Stops before anything is pushed or decided.
 ---
 
 # Fork checkpoint
@@ -20,7 +14,7 @@ A checkpoint moves a version branch (`substrate-X.Y`) forward. You do the mechan
 
 - Never push, and never move or delete a branch or tag on a remote. The maintainer pushes.
 - Never decide a flagged item. Resolve what is mechanical, flag the rest, and say what you did.
-- Never pick or change a PR's classification, or a row's Kind or maintainer. If a row is missing, draft one and flag it.
+- Never pick or change a row's Kind or maintainer. If a row is missing, draft one and flag it.
 - Never drop an upstream fix to make a conflict go away.
 - Never post on GitHub. Give the report to the maintainer.
 - Never add `Signed-off-by` to the checkpoint commit. That line is the maintainer's sign-off on the checkpoint, and only they add it.
@@ -30,9 +24,9 @@ A checkpoint moves a version branch (`substrate-X.Y`) forward. You do the mechan
 
 [`_fork/tools/checkpoint.py`](../../../_fork/tools/checkpoint.py) is the single source of truth for every checkpoint command's mechanics, flags, state files, and quirks (each function's docstring is rendered verbatim as its `--help` text). This skill only covers run order, human-judgment rules, and by-eye verification; if it ever disagrees with the helper on mechanics, follow the helper.
 
-Run `python3 _fork/tools/checkpoint.py --help` to list subcommands (`plan`, `regroup`, `rebase`, `check`, `report`, `seal`, plus `verify-ledger`, `verify-rebase`, `stamp`, and the human-only `sign-off`), and read `python3 _fork/tools/checkpoint.py <command> --help` before running an unfamiliar step.
+Run `python3 _fork/tools/checkpoint.py --help` to list subcommands (`populate-prs`, `plan`, `regroup`, `rebase`, `check`, `report`, `seal`, plus `parse-pr-meta`, `verify-ledger`, `verify-rebase`, `stamp`, and the human-only `sign-off`), and read `python3 _fork/tools/checkpoint.py <command> --help` before running an unfamiliar step.
 
-`plan` through `seal` never push, fetch, talk to GitHub, or add `Signed-off-by`. Never run `sign-off`: it is strictly for a human maintainer on an interactive terminal. The helper's checks do not replace yours: after every step, walk through the "Check the result" list by eye before continuing. A PR author never needs the helper; it is a checkpoint tool.
+Only `populate-prs` (and `plan` when `--prs` is omitted and the ledger has no legacy Checkpoint Queue table) reads GitHub via `gh`. `plan --prs <path>` through `seal` stay completely offline and never push, fetch, talk to GitHub, or add `Signed-off-by`. Never run `sign-off`: it is strictly for a human maintainer on an interactive terminal. The helper's checks do not replace yours: after every step, walk through the "Check the result" list by eye before continuing. A PR author never needs the helper; it is a checkpoint tool.
 
 Keep this file and `_fork/tools/checkpoint.py` in sync: editing subcommands, flags, output contracts, or handoff steps in one always means checking and updating the other.
 
@@ -47,7 +41,7 @@ Ask the maintainer for whatever is missing:
 - The new base, when it moves.
 
 | Kind | Base | Ends with |
-| :--- | :--- | :--- |
+| :-- | :-- | :-- |
 | Dry run | The same one, a new release, or the tip of upstream's `main` to look ahead | The report draft. Nothing is sealed or promoted. |
 | Routine checkpoint | The same one. Skip step 3. | The report, then sign-off |
 | Release checkpoint | A new upstream release | The report, then sign-off |
@@ -60,9 +54,16 @@ Ask the maintainer for whatever is missing:
 Fetch `origin` and `upstream`, with upstream's tags. Note the hash of `origin/dev` as `DEV_TIP` and use that hash from here on, not the moving branch.
 
 ```bash
+# Optional: pre-fetch PR metadata separately (plan runs this implicitly if --prs is omitted)
+python3 _fork/tools/checkpoint.py populate-prs \
+  --version-branch origin/substrate-X.Y --dev <DEV_TIP>
+
 python3 _fork/tools/checkpoint.py plan \
-  --version-branch origin/substrate-X.Y [--target-branch substrate-X.Z] --dev <DEV_TIP> [--new-base <upstream commit>]
+  --version-branch origin/substrate-X.Y [--target-branch substrate-X.Z] --dev <DEV_TIP> \
+  [--prs <path-to-prs.json>] [--new-base <upstream commit>]
 ```
+
+Pass `--prs <path>` to run `plan` fully offline from a saved `prs.json` snapshot (default output of `populate-prs` is `<git-dir>/fork-checkpoint/prs.json`). When `--prs` is omitted and `_fork/divergence.md` has no legacy Checkpoint Queue table, `plan` fetches PR metadata via `gh` and overwrites `fork-checkpoint/prs.json`.
 
 If the base stays and there are no new commits, report "no changes" and stop.
 
@@ -150,7 +151,7 @@ See `python3 _fork/tools/checkpoint.py report --help`, [`_fork/checkpoints/TEMPL
 
 Check the result, and fill in every place marked `**FILL IN**`:
 
-- Header: `Reason` (from the maintainer's request), `Status` (leave `draft` for a dry run; set `in progress` when sealing a preview awaiting confirmations, CI, and sign-off; never set `finalized` until all verdicts are confirmed and the maintainer approves promotion), and `Maintainer`.
+- Header: `Reason` (from the maintainer's request), `Status` (leave `draft` for a dry run; set `in progress` when sealing a preview awaiting confirmations, CI, and sign-off; never set `finalized` until all verdicts are confirmed and the maintainer approves promotion), `Maintainer`, and `Included PRs` (auto-populated from commits above the prior checkpoint; used by `.github/workflows/fork-checkpoint-labels.yml` on tag push).
 - Validation: `Tests` you ran (or note that none were run).
 - Absorbed by upstream: tighten `Changes in upstream` to one short line (cite a `[n]` note in `Additional Notes` if longer), and set `Final verdict`.
 - Dropped by decision: verify each item has the maintainer's `Reason`. If one has none, stop and ask.
@@ -174,10 +175,10 @@ Check the result. This is the longest check, and the helper's own `verify-ledger
 - Each row's Commit(s) is that commit's hash, and its Description fits that commit's title.
 - Each row's Kind fits its layer: `fork ops` rows first, then `soft` and `hard`, then `override`.
 - Each Depends on hash is the Commit(s) of the row it should point at.
-- Each Added Date is what the row had in the Checkpoint Queue, or in the old Divergences.
+- Each Added Date matches the PR's merge date (or its existing Added Date in Divergences).
 - A commit with others squashed in has their PR numbers at the start of Notes.
 - Numbered notes sit right under the table, and each one is used.
-- The Checkpoint Queue is empty.
+- The Checkpoint Queue section keeps its GitHub search links (and no legacy queue table rows remain).
 - Base names the right branch, the new upstream base, and today's date.
 - Every absorbed or dropped commit has no row.
 - The new row at the top of Checkpoints has today's date and the right bases. Its Absorbed and Dropped cells name the same changes as the report's two sections. Its link opens the report.
@@ -194,9 +195,9 @@ Tell the maintainer the preview branch and its hash, where the report is, and ea
 `plan` handles the first three by itself. The others come up as `UNPLACED`, or need your eye.
 
 | # | Case | How to spot it | What happens |
-| :-: | :--- | :--- | :--- |
+| :-: | :-- | :-- | :-- |
 | 1 | New change | Its row's Kind is `fork ops`, `soft`, `hard`, or `override` | `plan` picks it for the end of its layer |
-| 2 | Follow-up | Its row's Kind is `follow-up`, or its PR number was added to another row's PR cell | `plan` squashes it into the commit of the row it names. Flag as internal churn if it changed behavior or an API. |
+| 2 | Follow-up | Its PR's Kind is `follow-up` (naming its target hash or `#N` in `Depends on`) | `plan` squashes it into the target commit. Flag as internal churn if it changed behavior or an API. |
 | 3 | Ledger-only PR | Touches only `_fork/divergence.md` | `plan` marks it `ledger-only`, and `seal` copies a new upstream link onto the row. Any other row change shows as `NOT APPLIED`. A PR that edited Divergences or Base shows as `SUSPICIOUS`: flag it. |
 | 4 | Follow-up tangled with a later commit | Squashing it back conflicts in `regroup` | Do not force it. Abort, make it a `pick` with its own drafted row, and flag both rows. |
 | 5 | Feature with a fork ops piece | A feature PR that also adds a check, workflow, or script for itself | Keep the whole PR in the feature layer. If a fork ops commit then needs that piece, flag it for a split. |
@@ -206,13 +207,13 @@ Tell the maintainer the preview branch and its hash, where the report is, and ea
 | 9 | PR that was not squashed | Several commits for one PR, or no `(#N)` | `squash` the later commits into the first, and note it |
 | 10 | Absorbed upstream | `plan` prints `ABSORBED` or `PARTLY ABSORBED` for it | Absorbed: `rebase` leaves it out and writes a comparison. Read it, and say whether upstream's version works for the fork. Partly absorbed: it is replayed, and you keep only what the fork still adds. |
 | 11 | Upstream PR closed unmerged | The linked upstream PR is closed without a merge | Keep it building. Say so in the row's Notes. Flag it for the owner. Dropping it is the maintainer's decision, with a reason. |
-| 12 | Cherry-pick of an upstream PR | An `upstream-first` or `upstream-sync` PR | Feature layer. Flag it if its row's Upstream cell is N/A. |
+| 12 | Cherry-pick of an upstream PR | A `soft` PR cherry-picking an upstream commit | Feature layer. Flag it if its row's Upstream cell is N/A. |
 | 13 | Commit without a row | `UNPLACED`, and none of the cases above | Draft a row in the plan, `pick` it, and flag it. Leave its Kind for the owner to confirm. |
 
 ## When something stops you
 
 | What happened | What to do |
-| :--- | :--- |
+| :-- | :-- |
 | Conflict in `regroup` | Internal churn. If a squash conflicts with a later commit, use case 4. |
 | Conflict in `rebase` | Upstream drift. If the fix takes more than moving context, resolve it as well as you can, flag it, and describe the logic you changed. Never drop the commit to get past it. |
 | `check` fails | Fix the commit it names and amend it. Run `check` again. |
@@ -233,6 +234,6 @@ Promotion is the maintainer's. You may prepare it, and you do not run anything t
 - Check whether `origin/dev` moved past `DEV_TIP`. If it did, start again from step 1 with the new hash, and tell the maintainer.
 - If the maintainer signs the commits again, every hash changes. Run `stamp`, amend the checkpoint commit, and run `verify-ledger --tidy --base` again.
 - Once every verdict is confirmed and the maintainer approves promotion, the maintainer runs `python3 _fork/tools/checkpoint.py sign-off [branch ...]` interactively as the last change before pushing. It sets `- Status:` in the report to `finalized`, re-runs `verify-ledger --tidy --base`, prompts for confirmation, and amends the checkpoint commit with `Signed-off-by` (changing only the tip, so no hash in the ledger moves). Pass only the version branch(es) and reset `dev` to match afterward so they share the signed commit.
-- The order of promotion: tag the old tips of the version branch and `dev` under `archive/`, move the version branch to the approved SHA, tag it `substrate-rl-X.Y-YYYY-MM-DD`, and reset `dev` to it.
+- The order of promotion: tag the old tips of the version branch and `dev` under `archive/`, move the version branch to the approved SHA, tag it `substrate-rl-X.Y-YYYY-MM-DD` (which triggers `.github/workflows/fork-checkpoint-labels.yml` to swap `checkpoint/pending` to `checkpoint/<tag>` for the report's `Included PRs`), and reset `dev` to it.
 - For a new upstream minor, a new `substrate-X.Y` is cut from the result. The older version branch does not move.
 - The rebase command for each open PR is `git rebase --onto origin/dev <old-dev-sha>`.
