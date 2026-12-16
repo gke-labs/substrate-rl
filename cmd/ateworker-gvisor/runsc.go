@@ -48,6 +48,8 @@ type runsc struct {
 	flags *flagStore
 	// enableCoreTags enables Linux core scheduling tags (--enable-core-tags).
 	enableCoreTags bool
+	// gpu passes the worker's NVIDIA GPUs to the actor. Nil passes none.
+	gpu *gpuSupport
 }
 
 // buildArgs constructs the runsc argument vector for command, appending
@@ -60,10 +62,13 @@ func (r *runsc) buildArgs(command, containerName string, extraArgs ...string) []
 	subcommandFlags := cfg.subcommandFlags(command)
 
 	args := make([]string, 0,
-		len(globalFlags)+1+2+1+len(subcommandFlags)+len(extraArgs)+1)
+		len(globalFlags)+2+2+1+len(subcommandFlags)+len(extraArgs)+1)
 	args = append(args, globalFlags...)
 	if r.enableCoreTags {
 		args = append(args, "--enable-core-tags")
+	}
+	if r.gpu != nil && nvproxyCommand(command) {
+		args = append(args, "--nvproxy")
 	}
 	args = append(args, "-root", runscStateDir(r.actorDirs))
 	args = append(args, command)
@@ -73,6 +78,17 @@ func (r *runsc) buildArgs(command, containerName string, extraArgs ...string) []
 		args = append(args, containerName)
 	}
 	return args
+}
+
+// nvproxyCommand reports whether a runsc command of a GPU actor takes
+// --nvproxy. The flag must be set when the sandbox is created, with the _sandbox
+// container that holds no device, so the sentry sets up GPU support up front:
+// runsc's own detection never fires there, and a sentry without it crashes
+// when a container with NVIDIA devices joins. create and restore are the
+// commands that boot a sentry or add a container to it; the others act on what
+// already exists.
+func nvproxyCommand(command string) bool {
+	return command == "create" || command == "restore"
 }
 
 // command returns a command object that executes runsc with args.
@@ -135,6 +151,22 @@ func (r *runsc) writeSpec(containerName string) error {
 	return ocispec.Save(bundlePath, spec)
 }
 
+// prepareBundle writes the container's OCI spec and, on a GPU worker, merges
+// the GPUs into it. Only application containers get them: the sandbox
+// container runs no process.
+func (r *runsc) prepareBundle(ctx context.Context, containerName string) error {
+	if err := r.writeSpec(containerName); err != nil {
+		return err
+	}
+	if r.gpu == nil || containerName == ocispec.SandboxID {
+		return nil
+	}
+	if err := r.gpu.injectIntoBundle(ctx, ociBundlePath(r.actorDirs, containerName)); err != nil {
+		return fmt.Errorf("while injecting GPUs: %w", err)
+	}
+	return nil
+}
+
 // createArgs builds the argv for `runsc create <container>`. Factored out so
 // the argument construction can be unit-tested without executing runsc.
 func (r *runsc) createArgs(containerName string, additionalArgs []string) []string {
@@ -149,7 +181,7 @@ func (r *runsc) createArgs(containerName string, additionalArgs []string) []stri
 func (r *runsc) cmdCreate(ctx context.Context, out io.Writer, containerName string, additionalArgs []string) error {
 	slog.InfoContext(ctx, "About to run runsc create", slog.String("container", containerName))
 
-	if err := r.writeSpec(containerName); err != nil {
+	if err := r.prepareBundle(ctx, containerName); err != nil {
 		return fmt.Errorf("while writing the OCI spec for %q: %w", containerName, err)
 	}
 
@@ -245,7 +277,7 @@ func (r *runsc) restoreArgs(containerName, checkpointPath string) []string {
 func (r *runsc) cmdRestore(ctx context.Context, out io.Writer, containerName, checkpointPath string) error {
 	slog.InfoContext(ctx, "About to run runsc restore", slog.String("container", containerName))
 
-	if err := r.writeSpec(containerName); err != nil {
+	if err := r.prepareBundle(ctx, containerName); err != nil {
 		return fmt.Errorf("while writing the OCI spec for %q: %w", containerName, err)
 	}
 

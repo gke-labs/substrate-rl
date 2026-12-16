@@ -118,15 +118,126 @@ spec:
       policy.example.com/exemption: sandbox-host
 ```
 
-### Devices (GPUs) — temporarily unsupported
+### Devices (GPUs)
 
-Substrate does not pass devices through to actors. A GPU worker pod's devices were
-injected into every actor container; that was removed while the device API is
-designed, since a resource name and a count cannot express which container gets a
-device, sharing one, or resuming onto compatible hardware.
+By default Substrate does not pass devices through to actors. A `nvidia.com/gpu`
+pool limit is an ordinary extended resource: it places the worker pod on a GPU
+node and reserves the device, and nothing else reads it.
 
-A `nvidia.com/gpu` pool limit is now an ordinary extended resource: it places the
-worker pod on a GPU node and reserves the device, and nothing else reads it.
+A `microvm` pool that requests `nvidia.com/gpu` is rejected: a microVM worker
+has no way to hand the device to a guest. This rule does not depend on a
+preview gate. Remove the limit from such a pool before the CRD update: after
+it, each change to the spec of the pool is rejected until the limit is gone.
+
+#### NVIDIA GPUs for gVisor actors (preview)
+
+With the [`ActorGPUs`](preview-gates.md#actorgpus) preview gate on, a `gvisor`
+pool with a non-zero `nvidia.com/gpu` limit passes the GPUs of each worker pod
+through to the actors on it. The API is interim: a resource name and a count
+cannot express which container gets a device, sharing one, or resuming onto
+compatible hardware. It will change when the device API is designed.
+
+```yaml
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: gpu-pool
+  namespace: ate-demo
+spec:
+  replicas: 2
+  workerImage: ko://go.ate.dev/substrate/cmd/ateworker-gvisor
+  sandboxClasses:
+  - name: gvisor
+  template:
+    nodeSelector:
+      cloud.google.com/gke-accelerator: nvidia-l4
+    tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+    resources:
+      limits:
+        cpu: "4"
+        memory: 16Gi
+        nvidia.com/gpu: "1"
+```
+
+What happens:
+
+- When the device plugin has assigned a GPU to the pod (a `/dev/nvidiaN` node
+  exists), `ateworker-gvisor` adds the GPUs to the OCI spec of each application
+  container and runs `runsc create` and `runsc restore` with `--nvproxy`. The
+  worker stays unprivileged, with the same capabilities as any other gVisor
+  worker.
+- Every application container of every actor on the worker gets all GPUs of the
+  pod, and actors that share a GPU are not isolated from each other. A GPU
+  worker thus hosts one actor at a time: it registers a capacity of one actor,
+  whatever `--max-actors` says, and a second actor is refused. Size the pool
+  with one replica per concurrent GPU actor.
+- `NVIDIA_VISIBLE_DEVICES` is removed from the env of each container.
+
+The device plugin puts the device nodes in the worker pod and mounts the
+driver into it at the driver root, `/usr/local/nvidia` (`lib64`, `bin`). GKE's
+device plugin does this. The worker passes that on and runs no other program,
+so the default worker image works and the node needs no NVIDIA container
+toolkit. Each application container gets:
+
+- the device nodes `/dev/nvidiactl`, `/dev/nvidia-uvm` and each `/dev/nvidiaN`
+  of the pod. Other NVIDIA nodes of the pod (`nvidia-uvm-tools`,
+  `nvidia-modeset`) are not passed on: gVisor does not support them;
+- the driver root, mounted read-only at the same path;
+- `/usr/local/nvidia/lib64` at the front of `LD_LIBRARY_PATH`. An
+  `LD_LIBRARY_PATH` of the image that already has this directory is not
+  changed;
+- `/usr/local/nvidia/bin` at the end of `PATH`, so `nvidia-smi` runs by name
+  and shadows no program of the image.
+
+Set `--worker-nvidia-driver-root` (or `ATE_NVIDIA_DRIVER_ROOT`) on
+`atecontroller` when the device plugin mounts the driver elsewhere. The value
+must be an absolute path and not `/`: `atecontroller` does not start with
+another value, and neither does a GPU worker. An actor fails to start when:
+
+- the driver root has no `lib64` directory;
+- one of its containers has a mount at the driver root or under it.
+
+A cluster whose device plugin mounts no driver into the pod is not supported.
+
+Requirements:
+
+- **The gate on `atecontroller`.** It forwards its gates to the workers of
+  each pool. Turning the gate on or off rolls the worker pods.
+- **A worker image that knows the gate, in each pool.** A worker stops at
+  startup on a gate name that it does not know. Update the `workerImage` of
+  each pool before you turn the gate on.
+- **A driver version that the pinned `runsc` supports**
+  (`runsc nvproxy list-supported-drivers`).
+- **`atelet` on the GPU nodes.** The `atelet` DaemonSet tolerates the
+  `nvidia.com/gpu` taint that managed Kubernetes puts on GPU nodes. Add a
+  toleration for any other taint of those nodes.
+
+Limits:
+
+- Placement does not know about GPUs. Each actor that lands on a GPU worker
+  gets the GPUs of that worker, whether its template wants one or not. A
+  worker selector matches each pool that carries its labels, so give a GPU
+  pool a label that no other pool has, select that label in GPU templates, and
+  do not put labels on a GPU pool that templates of other actors select.
+- A memory snapshot of an actor with an open CUDA context fails, and the
+  sandbox exits. Set `snapshotConfig.preferredFidelity` to `ROOTFS` (or
+  `VOLUMES`) on a template whose actors hold a CUDA context, and use a golden
+  snapshot at that fidelity or none: the files survive a suspend, and the
+  process starts again on resume. An actor with no open CUDA context suspends
+  and resumes with its memory.
+- A memory snapshot taken on a GPU worker records the number of GPUs
+  (`nvidia_gpu_count`) and restores only on a worker with the same number. On
+  a worker with another number, or after the gate is turned off, the actor
+  cold boots with its files. The snapshot does not record the driver version,
+  the GPU model or the device number. A memory restore on another GPU worker,
+  or after a driver upgrade, is not tested. A memory snapshot taken on a worker with no GPU records no such
+  value, so nothing but the worker selector keeps it off a GPU worker, and a
+  memory restore there is not supported. The label rule above is thus a
+  requirement when GPU pools and other gVisor pools share a cluster.
+- No Multi-Instance GPU (MIG), no GPU time-sharing, no non-NVIDIA devices.
 
 
 ### Status (`WorkerPoolStatus`)

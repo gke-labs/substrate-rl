@@ -36,6 +36,14 @@ Using a gated feature in the Control API requires enabling the gate on the serve
 <!-- BEGIN GENERATED: preview-gates -->
 <!-- Do not edit this section by hand. Edit internal/preview/preview.go and run hack/update/codegen.sh. -->
 
+### `ActorGPUs`
+
+Passes the NVIDIA GPUs of a `gvisor` `WorkerPool` that requests `nvidia.com/gpu` through to its actors (`runsc --nvproxy`). The device API is interim and will change.
+
+- Enable: `--preview=ActorGPUs` on the server (no client opt-in required).
+- Version: introduced in v1.1 (off by default).
+- Docs: [Devices (GPUs)](api-guide.md#devices-gpus)
+
 ### `ActorIPv6`
 
 Adds IPv6 to actor networks on workers whose Pods have an IPv6 address (required on IPv6-only clusters). Actor networks retain their private IPv4 link for ingress, DNS, and wakeup probes, so applications must listen on IPv4 or a dual-stack socket.

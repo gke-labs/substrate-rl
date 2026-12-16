@@ -277,3 +277,67 @@ func TestSubstrateCounterFixture(t *testing.T) {
 		}
 	})
 }
+
+// TestRenderGPUFixture pins the GPU probe fixture, which is not in
+// substrateFixtures because it has no microVM variant: only the gVisor class
+// takes GPUs. The pool must ask for one GPU on one worker, tolerate the taint
+// of GPU nodes, and be the pool that the template selects.
+func TestRenderGPUFixture(t *testing.T) {
+	t.Setenv(sandboxClassEnv, "")
+	pool := renderPool(t, "internal/e2e/fixtures/gpuprobe/gpuprobe.yaml.tmpl")
+	if !strings.HasSuffix(pool.Spec.WorkerImage, "/cmd/ateworker-gvisor") {
+		t.Errorf("WorkerPool workerImage = %q, want the gVisor worker", pool.Spec.WorkerImage)
+	}
+	if pool.Spec.DefaultSandboxClass() != atev1.SandboxClassGvisor {
+		t.Errorf("WorkerPool runtime = class %q, want gvisor", pool.Spec.DefaultSandboxClass())
+	}
+	// The suite relies on one worker with room for one actor.
+	if pool.Spec.Replicas != 1 {
+		t.Errorf("WorkerPool replicas = %d, want 1", pool.Spec.Replicas)
+	}
+	if pool.Spec.Template == nil || pool.Spec.Template.Resources == nil {
+		t.Fatal("WorkerPool has no template resources")
+	}
+	if q := pool.Spec.Template.Resources.Limits["nvidia.com/gpu"]; q.Value() != 1 {
+		t.Errorf("WorkerPool nvidia.com/gpu limit = %s, want 1", q.String())
+	}
+	var tolerates bool
+	for _, tol := range pool.Spec.Template.Tolerations {
+		if tol.Key == "nvidia.com/gpu" && tol.Operator == "Exists" && tol.Effect == "NoSchedule" {
+			tolerates = true
+		}
+	}
+	if !tolerates {
+		t.Errorf("WorkerPool tolerations = %+v, want one for the nvidia.com/gpu taint", pool.Spec.Template.Tolerations)
+	}
+
+	templates := renderTemplates(t, "internal/e2e/fixtures/gpuprobe/gpuprobe-template.yaml.tmpl", nil)
+	if len(templates) != 1 {
+		t.Fatalf("the GPU fixture yields %d templates, want 1", len(templates))
+	}
+	tmpl := templates[0]
+	if got, want := tmpl.GetMetadata().GetAtespace(), pool.Namespace; got != want {
+		t.Errorf("template atespace = %q, want the pool namespace %q", got, want)
+	}
+	if len(tmpl.GetWorkerSelector().GetMatchLabels()) == 0 {
+		t.Error("template has no worker selector; it must select the GPU pool")
+	}
+	for k, v := range tmpl.GetWorkerSelector().GetMatchLabels() {
+		if pool.Labels[k] != v {
+			t.Errorf("template selects %s=%s, which the pool labels %v do not carry", k, v, pool.Labels)
+		}
+	}
+	if tmpl.GetResources().GetLimits().GetMemoryBytes() == 0 {
+		t.Error("template declares no memory limit")
+	}
+	// The worker must remove this variable; the suite checks that it does.
+	var visible bool
+	for _, e := range tmpl.GetContainers()[0].GetEnv() {
+		if e.GetName() == "NVIDIA_VISIBLE_DEVICES" {
+			visible = true
+		}
+	}
+	if !visible {
+		t.Error("template does not set NVIDIA_VISIBLE_DEVICES")
+	}
+}

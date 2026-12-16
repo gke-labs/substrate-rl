@@ -104,6 +104,46 @@ S3-compatible service. A lane that is meant to be GCS sets
 `E2E_REQUIRE_GCS=true`, which turns that skip into a failure, so a lane
 misconfigured as S3 cannot pass by running nothing.
 
+## GPU suite
+
+`internal/e2e/suites/gpu` covers NVIDIA GPU passthrough to gVisor actors (the
+`ActorGPUs` preview gate).
+
+* `TestWorkerPoolGPUAdmission` needs no GPU and no gate. It runs in each lane.
+* `TestGPUActor` needs the gate on in the install (`--preview`) and a node
+  with an allocatable `nvidia.com/gpu`. It skips otherwise, and on the microVM
+  lane. A lane that is meant to cover GPUs sets `E2E_GPU_REQUIRED=true`, which
+  turns each of those skips into a failure.
+
+`TestGPUActor` deploys a WorkerPool of one worker with one GPU and the
+`gpuprobe` fixture, and checks from inside the actor: the device nodes, the
+read-only driver mount, the library and program paths, and `nvidia-smi` by
+name. It then checks that a second actor on the worker is refused, that the
+GPU works after a suspend and a resume, and that a suspended actor frees the
+GPU.
+
+```shell
+$ E2E_GPU_REQUIRED=true hack/run-e2e.sh ./internal/e2e/suites/gpu -v -args --no-color --preview=ActorGPUs
+```
+
+Knobs:
+
+* `E2E_GPU_CUDA_IMAGE` adds a step that runs a CUDA process: an image, pinned
+  by digest, with the HTTP surface of the `gpu-snapshot-probe` of the
+  agent-sandbox
+  [gpu-l4-snapshot-sandbox](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/gpu-l4-snapshot-sandbox)
+  example (`GET /healthz`, `GET /state`, `POST /bump` on port 8888). The step
+  also suspends the actor at `ROOTFS` fidelity with its CUDA context open, and
+  checks that the process starts again with a working GPU. Unset, the step
+  skips: the image is large and not built from this repository.
+* `E2E_GPU_WORKER_READY_TIMEOUT` replaces the 10 minute wait for the GPU
+  worker to take its first actor.
+
+The cluster must have a GPU node pool with the NVIDIA driver and device plugin
+installed, and a driver version that the pinned `runsc` supports. The suite
+needs one free GPU. It expects the driver at the default driver root,
+`/usr/local/nvidia`.
+
 ## After a failure
 
 A suite deletes the namespaces it created only when it passed. A failed run
