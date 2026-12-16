@@ -201,8 +201,15 @@ func TestMemoryWatchConfigAndBooking(t *testing.T) {
 
 	svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
 	svc.throttleMemory = true
-	if got := svc.leafMemoryHigh(512 << 20); got != actorBooking(512<<20, 512<<20) {
-		t.Errorf("leafMemoryHigh = %d", got)
+	for _, mem := range []int64{256 << 20, 512 << 20, 1 << 30, 2 << 30, 4 << 30} {
+		got := svc.leafMemoryHigh(mem)
+		vmmFloor := mem + leafGuardBaseOverhead + mem/(1<<30)*leafGuardPerGiB + mem%(1<<30)*leafGuardPerGiB/(1<<30)
+		if got-got/16 < vmmFloor {
+			t.Errorf("leafMemoryHigh(%d) = %d: stall threshold %d < vmmFloor %d", mem, got, got-got/16, vmmFloor)
+		}
+		if got <= actorBooking(mem, mem) {
+			t.Errorf("leafMemoryHigh(%d) = %d must exceed actorBooking %d", mem, got, actorBooking(mem, mem))
+		}
 	}
 	svc.throttleMemory = false
 	if got := svc.leafMemoryHigh(512 << 20); got != 0 {

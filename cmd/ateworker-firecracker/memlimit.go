@@ -33,6 +33,11 @@ const (
 	// per-actor Go/netns/VMM overhead scales via actorOverhead (4 MiB/actor).
 	workerBaseReserveBytes = 64 << 20
 	memoryReservedBytes    = workerBaseReserveBytes + snapshotWriteSlots*snapshotWriteHeadroom
+	// Host-side VMM RSS, read-only pmem guest-image mappings (file_mapped), and
+	// KVM kernel slab overhead above guest MemMiB when the guest fills 100% of
+	// guest RAM with guest page cache (for example, buffered writes to /root).
+	leafGuardBaseOverhead = 64 << 20
+	leafGuardPerGiB       = 16 << 20
 )
 
 var (
@@ -65,7 +70,14 @@ func (s *AteWorkerService) leafMemoryHigh(memoryBytes int64) int64 {
 	if !s.throttleMemory || memoryBytes <= 0 {
 		return 0
 	}
-	return actorBooking(memoryBytes, memoryBytes)
+	const gib = 1 << 30
+	// Guest physical RAM is already hard-capped at MemMiB by KVM; MemoryGuard
+	// protects the worker pod against host-side VMM leaks. Size memory.high so
+	// (15/16)*limit stays above MemMiB + VMM/pmem/KVM overhead, keeping normal
+	// full-guest page cache (such as buffered /root writes) below MemoryWatch's
+	// 1/16 stall band while still catching runaway host-side memory growth.
+	vmmFloor := memoryBytes + leafGuardBaseOverhead + memoryBytes/gib*leafGuardPerGiB + memoryBytes%gib*leafGuardPerGiB/gib
+	return (vmmFloor*16 + 14) / 15
 }
 
 func (s *AteWorkerService) armMemoryGuard(ra *runningActor, memoryBytes int64) {
