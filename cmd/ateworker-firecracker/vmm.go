@@ -37,6 +37,7 @@ import (
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
 	"go.ate.dev/substrate/internal/netns"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -278,13 +279,20 @@ func finalizeSnapshotFiles(ctx context.Context, stage, checkpointDir string, ful
 		}
 		return nil
 	}
-	if full {
+	if full || !merge {
 		return sparsifyInPlace(ctx, filepath.Join(checkpointDir, memoryRangesFile))
 	}
 	return nil
 }
 
 func sparsifyInPlace(ctx context.Context, path string) error {
+	err := fc.PunchZeroPages(ctx, path)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.ENOSYS) {
+		return err
+	}
 	tmp := path + ".sparse.tmp"
 	_ = os.Remove(tmp)
 	if err := fc.CopySparseFile(ctx, path, tmp); err != nil {

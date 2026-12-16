@@ -21,6 +21,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -157,5 +158,76 @@ func TestWriteNonZeroAndCopySparseErrors(t *testing.T) {
 	}
 	if err := MergeSparseOverlay(context.Background(), filepath.Join(dir, "missing"), other, dst); err == nil {
 		t.Error("expected missing base error")
+	}
+}
+
+func fileBlocks(t *testing.T, path string) int64 {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Sys().(*syscall.Stat_t).Blocks
+}
+
+func TestPunchZeroPagesReclaimsBlocks(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mem")
+	const pages = 64
+	buf := make([]byte, pages*4096)
+	// Keep pages 0 and 63 non-zero; pages 1..62 are explicitly written zeros.
+	copy(buf[:4096], bytes.Repeat([]byte("A"), 4096))
+	copy(buf[63*4096:], bytes.Repeat([]byte("Z"), 4096))
+	if err := os.WriteFile(path, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := fileBlocks(t, path)
+	if err := PunchZeroPages(context.Background(), path); err != nil {
+		t.Fatalf("PunchZeroPages: %v", err)
+	}
+	after := fileBlocks(t, path)
+	if after >= before {
+		t.Errorf("expected allocated blocks to drop after punching zero pages: before=%d after=%d", before, after)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, buf) {
+		t.Fatalf("content mismatch after PunchZeroPages: err=%v len=%d", err, len(got))
+	}
+}
+
+func TestMergeDeltaIntoBasePunchesZeroOverrideBlocks(t *testing.T) {
+	dir := t.TempDir()
+	const pages = 64
+	base := filepath.Join(dir, "base")
+	delta := filepath.Join(dir, "delta")
+
+	// Base has 64 non-zero pages.
+	if err := os.WriteFile(base, bytes.Repeat([]byte("X"), pages*4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := fileBlocks(t, base)
+	// Delta explicitly zeroes pages 1..62 while leaving pages 0 and 63 untouched.
+	writeSparseTestFile(t, delta, pages*4096, map[int64][]byte{
+		4096: make([]byte, 62*4096),
+	})
+	if err := MergeDeltaIntoBase(context.Background(), base, delta); err != nil {
+		t.Fatalf("MergeDeltaIntoBase: %v", err)
+	}
+	after := fileBlocks(t, delta)
+	if after >= before {
+		t.Errorf("expected merged delta to reclaim blocks for zeroed pages: before=%d after=%d", before, after)
+	}
+	got, err := os.ReadFile(delta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got[:4096], bytes.Repeat([]byte("X"), 4096)) {
+		t.Error("page 0 did not preserve base data")
+	}
+	if !bytes.Equal(got[4096:63*4096], make([]byte, 62*4096)) {
+		t.Error("pages 1..62 were not zeroed")
+	}
+	if !bytes.Equal(got[63*4096:], bytes.Repeat([]byte("X"), 4096)) {
+		t.Error("page 63 did not preserve base data")
 	}
 }
