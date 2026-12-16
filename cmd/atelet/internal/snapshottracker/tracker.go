@@ -165,6 +165,15 @@ type Tracker struct {
 	// this node before atelet detaches it: DefaultDetachDelay unless
 	// WithDetachDelay sets it.
 	detachDelay time.Duration
+	// detachHighWatermark is the snapshot filesystem used ratio (0 < r < 1)
+	// above which atelet expedites detaching the oldest parked actors early.
+	// Zero disables space-pressure eviction.
+	detachHighWatermark float64
+	// spacePressureInterval is how often the space-pressure monitor polls
+	// snapshot filesystem usage when detachHighWatermark > 0.
+	spacePressureInterval time.Duration
+	// spaceUsage returns the snapshot filesystem used ratio, injectable in tests.
+	spaceUsage spaceUsageFunc
 	// uploadTimeout is how long one upload attempt may run, on
 	// top of the time its snapshot takes at uploadEstThroughput (see
 	// uploadTimeoutFor), before it is canceled and retried:

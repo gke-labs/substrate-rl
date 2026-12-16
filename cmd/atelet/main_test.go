@@ -116,6 +116,26 @@ func TestValidateSnapshotDelayFlags(t *testing.T) {
 	}
 }
 
+func TestValidateSnapshotDetachHighWatermark(t *testing.T) {
+	t.Cleanup(func() { *snapshotDetachHighWater = 0 })
+	for _, tc := range []struct {
+		ratio   float64
+		wantErr bool
+	}{
+		{0, false},
+		{0.75, false},
+		{0.99, false},
+		{-0.1, true},
+		{1.0, true},
+		{1.5, true},
+	} {
+		*snapshotDetachHighWater = tc.ratio
+		if err := validateSnapshotDelayFlags(); (err != nil) != tc.wantErr {
+			t.Errorf("ratio=%v: err = %v, wantErr %v", tc.ratio, err, tc.wantErr)
+		}
+	}
+}
+
 // --snapshot-upload-est-throughput-mib must be between 0, which adds no time
 // for a snapshot's size, and maxSnapshotUploadEstMiBps, so its rate in bytes
 // cannot overflow, and defaults to the tracker's default throughput in MiB/s.
