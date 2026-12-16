@@ -143,6 +143,9 @@ jobs:
         echo "${inspect_out}"
         grep -q 'Platform:.*linux/amd64' <<<"${inspect_out}"
         grep -q 'Platform:.*linux/arm64' <<<"${inspect_out}"
+    # FORK-ONLY(substrate-rl): build and push the amd64 Firecracker worker.
+    - name: Publish ateworker-firecracker
+      run: .github/scripts/release/publish-firecracker.sh
   # The same build and checks against a registry that exists only for the
   # duration of this job. Runs only when started manually with dry_run_images.
   images-dry-run:
@@ -216,6 +219,9 @@ jobs:
         echo "${inspect_out}"
         grep -q 'Platform:.*linux/amd64' <<<"${inspect_out}"
         grep -q 'Platform:.*linux/arm64' <<<"${inspect_out}"
+    # FORK-ONLY(substrate-rl): build and push the amd64 Firecracker worker.
+    - name: Publish ateworker-firecracker
+      run: .github/scripts/release/publish-firecracker.sh
   draft:
     needs: images
     # Runs after images succeeded, or when images was skipped (any repository
