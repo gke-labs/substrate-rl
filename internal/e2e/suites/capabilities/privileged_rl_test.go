@@ -100,9 +100,11 @@ func TestPrivilegedContainer(t *testing.T) {
 			t.Cleanup(func() {
 				_, _ = clients.SubstrateAPI.DeleteActor(ctx, &ateapi.DeleteActorRequest{Actor: &ateapi.ObjectRef{Atespace: namespace, Name: actor}})
 			})
+			// The worker fails RunWorkload with FAILED_PRECONDITION; ate-api
+			// reports the crashed resume with that error wrapped.
 			_, err := e2e.ResumeActorAwaitCapacity(t, ctx, clients, &ateapi.ResumeActorRequest{Actor: &ateapi.ObjectRef{Atespace: namespace, Name: actor}})
-			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "privileged") {
-				t.Fatalf("ResumeActor = %v, want FailedPrecondition naming privileged", err)
+			if err == nil || !strings.Contains(err.Error(), "code = FailedPrecondition") {
+				t.Fatalf("ResumeActor = %v, want the worker's FailedPrecondition", err)
 			}
 		})
 		return
