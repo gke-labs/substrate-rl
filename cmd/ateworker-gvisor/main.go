@@ -294,12 +294,12 @@ func do(ctx context.Context) error {
 	}
 	// A GPU worker hosts one actor: each actor gets all GPUs of the pod.
 	actorLimit := gpu.actorLimit(ctx, *maxActors)
-	ateworkerService := NewService(tunnel, actorLogger, actorLimit, flags, bootID, families)
-	ateworkerService.gpu = gpu
-	if !*enableCoreTagsFlag {
-		ateworkerService.enableCoreTags = false
+	enableCoreTags := *enableCoreTagsFlag
+	if !enableCoreTags {
 		slog.WarnContext(ctx, "Linux core scheduling tags disabled via --enable-core-tags=false; sandboxes may share SMT sibling hyperthreads")
 	}
+	ateworkerService := NewService(tunnel, actorLogger, actorLimit, flags, bootID, families, enableCoreTags)
+	ateworkerService.gpu = gpu
 	ateworkerService.throttleMemory = cgroup.PSIEnabled(defaultCgroupRoot)
 	if !ateworkerService.throttleMemory {
 		slog.WarnContext(ctx, "Kernel has no cgroup memory pressure (PSI), so sandboxes keep memory.max and an OOM kill in one can restart the worker")
@@ -480,7 +480,7 @@ type AteWorkerService struct {
 var _ ateworkerpb.WorkerServer = (*AteWorkerService)(nil)
 
 // NewService creates a new AteWorkerService.
-func NewService(tunnel *atunnel.Tunnel, actorLogger *actorlog.ActorLogger, maxActors int, flags *flagStore, bootID string, families actornet.IPFamilies) *AteWorkerService {
+func NewService(tunnel *atunnel.Tunnel, actorLogger *actorlog.ActorLogger, maxActors int, flags *flagStore, bootID string, families actornet.IPFamilies, enableCoreTags bool) *AteWorkerService {
 	s := &AteWorkerService{
 		locks:            actorlock.New(),
 		inFlight:         actorlock.NewInFlight(),
@@ -495,7 +495,7 @@ func NewService(tunnel *atunnel.Tunnel, actorLogger *actorlog.ActorLogger, maxAc
 		checkpointWrites: make(chan struct{}, checkpointWriteSlots),
 		exitChecks:       make(chan struct{}, containerExitChecks),
 		bootID:           bootID,
-		enableCoreTags:   checkCoreTagsSupported(),
+		enableCoreTags:   enableCoreTags && checkCoreTagsSupported(),
 	}
 	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory}
 	return s
