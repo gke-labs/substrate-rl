@@ -59,6 +59,7 @@ assert_contains "${notes_out}" "cd substrate-rl" "dry-run checkout dir"
 assert_contains "${notes_out}" "_fork/checkpoints/2026-12-11-substrate-1.1.md" "dry-run checkpoint report link"
 assert_contains "${notes_out}" "_fork/divergence.md" "dry-run divergence ledger link"
 assert_contains "${notes_out}" "image-provider-riptide" "dry-run riptide image mention"
+assert_contains "${notes_out}" "ateworker-firecracker" "dry-run firecracker image mention"
 
 # Numeric suffix still resolves the date's checkpoint report.
 suffix_out="$("${DRAFT_SCRIPT}" --dry-run "substrate-rl-1.1-2026-12-11-2")"

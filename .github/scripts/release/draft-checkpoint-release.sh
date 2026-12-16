@@ -69,7 +69,7 @@ _TODO: summarize notable changes and breaking notes from the checkpoint report b
 
 ## Images
 
-Container images for this release are published as `__IMAGE_REPO__/<image>:__TAG__` for `linux/amd64` and `linux/arm64`. They cover the images listed in [Release images](https://github.com/__REPO__/blob/__TAG__/docs/dev/releasing.md#release-images) and `image-provider-riptide`.
+Container images for this release are published as `__IMAGE_REPO__/<image>:__TAG__` for `linux/amd64` and `linux/arm64`. They cover the images listed in [Release images](https://github.com/__REPO__/blob/__TAG__/docs/dev/releasing.md#release-images) and `image-provider-riptide`, plus `ateworker-firecracker` (`linux/amd64` only).
 
 ## Install
 
