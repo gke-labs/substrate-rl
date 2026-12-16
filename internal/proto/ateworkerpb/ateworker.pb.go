@@ -893,6 +893,8 @@ type ContainerSpec struct {
 	Cwd string `protobuf:"bytes,6,opt,name=cwd,proto3" json:"cwd,omitempty"`
 	// privileged gives the container the whole micro-VM. Only micro-VM workers
 	// accept it, and only for an actor with one container.
+	// FORK-ONLY(substrate-rl): field 8 is free on upstream main; check it at
+	// each checkpoint.
 	Privileged    bool `protobuf:"varint,8,opt,name=privileged,proto3" json:"privileged,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

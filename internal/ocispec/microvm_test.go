@@ -320,6 +320,9 @@ func TestShapeMicroVM_Privileged(t *testing.T) {
 	if !slices.Equal(spec.Process.Capabilities.Effective, allCapabilities) {
 		t.Errorf("effective capabilities = %v, want all", spec.Process.Capabilities.Effective)
 	}
+	if got := spec.Process.Capabilities.Inheritable; len(got) != 0 {
+		t.Errorf("inheritable capabilities = %v, want empty (CVE-2022-24769)", got)
+	}
 	if len(spec.Linux.MaskedPaths) != 0 || len(spec.Linux.ReadonlyPaths) != 0 {
 		t.Errorf("MaskedPaths = %v, ReadonlyPaths = %v, want both empty", spec.Linux.MaskedPaths, spec.Linux.ReadonlyPaths)
 	}

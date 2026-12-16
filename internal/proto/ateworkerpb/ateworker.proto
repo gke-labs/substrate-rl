@@ -368,6 +368,8 @@ message ContainerSpec {
 
   // privileged gives the container the whole micro-VM. Only micro-VM workers
   // accept it, and only for an actor with one container.
+  // FORK-ONLY(substrate-rl): field 8 is free on upstream main; check it at
+  // each checkpoint.
   bool privileged = 8;
 }
 // ProcessUser is a resolved process identity.

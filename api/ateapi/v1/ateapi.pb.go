@@ -4352,8 +4352,15 @@ type SecurityContext struct {
 	// then runs unchanged. The micro-VM stays the isolation boundary, and root
 	// in the container is root in the guest kernel, so the actor may have only
 	// this one container. gVisor workers fail such an actor with
-	// `FAILED_PRECONDITION`.
+	// `FAILED_PRECONDITION`. It grants every capability itself, so it cannot be
+	// combined with `capabilities`, and the capabilities apply only to a process
+	// running as uid 0.
 	//
+	// FORK-ONLY(substrate-rl): Docker-in-Docker in micro-VM actors. Field 5 and 7
+	// are left unused; upstream's draft (substrate#4034) uses 2 and 7, so check
+	// the numbers at each checkpoint.
+	//
+	// +k8s:ifDisabled(PrivilegedContainers)=+k8s:forbidden
 	// +k8s:optional
 	Privileged    bool `protobuf:"varint,6,opt,name=privileged,proto3" json:"privileged,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -12834,15 +12841,17 @@ const file_api_ateapi_v1_ateapi_proto_rawDesc = "" +
 	"\fwakeup_probe\x18\x06 \x01(\v2 .substrate.ateapi.v1.WakeupProbeR\vwakeupProbe\x12E\n" +
 	"\rvolume_mounts\x18\a \x03(\v2 .substrate.ateapi.v1.VolumeMountR\fvolumeMounts\x12O\n" +
 	"\x10security_context\x18\b \x01(\v2$.substrate.ateapi.v1.SecurityContextR\x0fsecurityContext\x12G\n" +
-	"\tresources\x18\t \x01(\v2).substrate.ateapi.v1.ResourceRequirementsR\tresources\"\x96\x02\n" +
+	"\tresources\x18\t \x01(\v2).substrate.ateapi.v1.ResourceRequirementsR\tresources\"\xb4\x02\n" +
 	"\x0fSecurityContext\x12E\n" +
 	"\fcapabilities\x18\x01 \x01(\v2!.substrate.ateapi.v1.CapabilitiesR\fcapabilities\x12#\n" +
 	"\vrun_as_user\x18\x02 \x01(\x05H\x00R\trunAsUser\x88\x01\x01\x12%\n" +
 	"\frun_as_group\x18\x03 \x01(\x05H\x01R\n" +
 	"runAsGroup\x88\x01\x01\x12/\n" +
-	"\x13supplemental_groups\x18\x04 \x03(\x05R\x12supplementalGroups\x12\x1e\n" +
+	"\x13supplemental_groups\x18\x04 \x03(\x05R\x12supplementalGroups\x12<\n" +
 	"\n" +
-	"privileged\x18\x06 \x01(\bR\n" +
+	"privileged\x18\x06 \x01(\bB\x1c\x82\xb5\x18\x18\n" +
+	"\x16\n" +
+	"\x14PrivilegedContainersR\n" +
 	"privilegedB\x0e\n" +
 	"\f_run_as_userB\x0f\n" +
 	"\r_run_as_group\"4\n" +

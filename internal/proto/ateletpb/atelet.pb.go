@@ -3203,6 +3203,8 @@ type SecurityContext struct {
 	// +k8s:eachVal=+k8s:minimum=0
 	SupplementalGroups []int32 `protobuf:"varint,4,rep,packed,name=supplemental_groups,json=supplementalGroups,proto3" json:"supplemental_groups,omitempty"`
 	// privileged is the template's privileged.
+	// FORK-ONLY(substrate-rl): field 6 is free on upstream main; check it at
+	// each checkpoint (upstream's draft substrate#4034 uses 7).
 	Privileged    bool `protobuf:"varint,6,opt,name=privileged,proto3" json:"privileged,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

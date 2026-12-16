@@ -80,6 +80,11 @@ const (
 	// GateExternalVolumes controls whether external volumes are supported.
 	GateExternalVolumes Gate = "ExternalVolumes"
 
+	// GatePrivilegedContainers controls securityContext.privileged on
+	// micro-VM containers.
+	// FORK-ONLY(substrate-rl): Docker-in-Docker in micro-VM actors.
+	GatePrivilegedContainers Gate = "PrivilegedContainers"
+
 	// GateGoldenEgressPolicy controls configuring a golden actor's egress policy on its template.
 	GateGoldenEgressPolicy Gate = "GoldenEgressPolicy"
 
@@ -147,6 +152,16 @@ var realGates = map[Gate]GateInfo{
 		Description:  "Lets an `ActorTemplate` define outbound network rules (`golden_egress_policy`) for the temporary golden actor while building its golden snapshot, without granting that network access to actors at runtime.",
 		Docs: []DocLink{
 			{Title: "Golden Egress Policy", Path: "api-guide.md#golden-egress-policy-goldenegresspolicy"},
+		},
+	},
+	// FORK-ONLY(substrate-rl): Docker-in-Docker in micro-VM actors.
+	GatePrivilegedContainers: {
+		IntroducedIn: "v1.1",
+		ClientOptIn:  true,
+		Description: "Lets a micro-VM container set `security_context.privileged` to own its whole guest (every capability, all devices, writable `/sys`), " +
+			"so a stock `docker:dind` runs unchanged. Root in the container is root in the guest kernel; the micro-VM stays the boundary.",
+		Docs: []DocLink{
+			{Title: "Privileged Containers", Path: "api-guide.md#privileged-containers-securitycontextprivileged"},
 		},
 	},
 	GateImageProviderPlugin: {

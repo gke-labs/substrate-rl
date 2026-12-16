@@ -46,11 +46,13 @@ var allCapabilities = []string{
 // container engines use, since /dev is a fresh tmpfs.
 func shapePrivileged(spec *specs.Spec) {
 	if spec.Process != nil {
+		// Inheritable stays empty, as runc and containerd leave it for
+		// privileged containers since CVE-2022-24769. The capabilities reach
+		// only a process running as uid 0, as in any container.
 		spec.Process.Capabilities = &specs.LinuxCapabilities{
-			Bounding:    slices.Clone(allCapabilities),
-			Effective:   slices.Clone(allCapabilities),
-			Permitted:   slices.Clone(allCapabilities),
-			Inheritable: slices.Clone(allCapabilities),
+			Bounding:  slices.Clone(allCapabilities),
+			Effective: slices.Clone(allCapabilities),
+			Permitted: slices.Clone(allCapabilities),
 		}
 	}
 	spec.Linux.MaskedPaths = nil

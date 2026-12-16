@@ -80,6 +80,31 @@ func ValidateCustom_CreateActorTemplateRequest_ActorTemplate(_ context.Context, 
 			}
 		}
 	}
+	errs = append(errs, validatePrivilegedContainers(fldPath, value)...)
+	return errs
+}
+
+// validatePrivilegedContainers rejects at admission what every micro-VM
+// worker would reject at boot: a privileged container that shares the actor
+// with another container, or that also lists capabilities, which privileged
+// replaces with the full set.
+// FORK-ONLY(substrate-rl): Docker-in-Docker in micro-VM actors.
+func validatePrivilegedContainers(fldPath *field.Path, value *ateapi.ActorTemplate) field.ErrorList {
+	var errs field.ErrorList
+	ctrs := value.GetContainers()
+	for i, ctr := range ctrs {
+		sc := ctr.GetSecurityContext()
+		if !sc.GetPrivileged() {
+			continue
+		}
+		p := fldPath.Child("containers").Index(i).Child("security_context")
+		if len(ctrs) > 1 {
+			errs = append(errs, field.Forbidden(p.Child("privileged"), "a privileged container must be the actor's only container"))
+		}
+		if sc.GetCapabilities() != nil {
+			errs = append(errs, field.Forbidden(p.Child("capabilities"), "may not be set with privileged, which grants every capability"))
+		}
+	}
 	return errs
 }
 

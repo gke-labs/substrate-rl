@@ -936,6 +936,8 @@ message SecurityContext {
   repeated int32 supplemental_groups = 4;
 
   // privileged is the template's privileged.
+  // FORK-ONLY(substrate-rl): field 6 is free on upstream main; check it at
+  // each checkpoint (upstream's draft substrate#4034 uses 7).
   bool privileged = 6;
 }
 

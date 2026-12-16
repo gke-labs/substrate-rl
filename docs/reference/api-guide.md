@@ -504,7 +504,7 @@ A container running as root has that set as its effective capabilities. A contai
       add: ["NET_BIND_SERVICE"]
   ```
 
-- **Allowed capabilities.** `add` accepts only `AUDIT_WRITE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `NET_BIND_SERVICE`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID` and `SYS_CHROOT`. Any other name, including `ALL`, `DAC_READ_SEARCH`, `MKNOD`, `NET_RAW`, `SYS_ADMIN` and `SYS_PTRACE`, is rejected at admission. These capabilities act on the microVM guest kernel and its devices, not just on the container. `drop` accepts any capability name.
+- **Allowed capabilities.** `add` accepts only `AUDIT_WRITE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `NET_BIND_SERVICE`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID` and `SYS_CHROOT`. Any other name, including `ALL`, `DAC_READ_SEARCH`, `MKNOD`, `NET_RAW`, `SYS_ADMIN` and `SYS_PTRACE`, is rejected at admission. These capabilities act on the microVM guest kernel and its devices, not just on the container. `drop` accepts any capability name. A [privileged container](#privileged-containers-securitycontextprivileged) gets every capability without this allowlist, so `capabilities` can't be set together with `privileged`.
 - **Ambient capabilities are not supported** ([gvisor#3166](https://github.com/google/gvisor/issues/3166)).
 - **Low ports.** A container may bind a port below 1024 without `NET_BIND_SERVICE` on both runtimes: gVisor's network stack has no privileged-port limit, and the microVM guest sets `net.ipv4.ip_unprivileged_port_start=0` to match.
 - **`ping` without `NET_RAW`.** `NET_RAW` can't be added. Both runtimes let any user open ICMP echo sockets, which is what `ping` uses: gVisor's network stack allows them, and the microVM guest sets `net.ipv4.ping_group_range=0 2147483647` to match.
@@ -523,7 +523,14 @@ The sandbox — gVisor or microVM — remains the isolation boundary; capabiliti
 
 A stock `docker:dind` image then runs unchanged, with bridge networks and `--memory`/`--cpus`. Nested containers reach the network through the actor's own interface, so the actor's egress policy applies to them. For `https` (intercepting) rules, nested containers must trust the egress gateway's CA; see [MITM Trust Bundle](../guides/egress-trust-bundle.md).
 
-The micro-VM stays the isolation boundary. Root in a privileged container is root in the guest kernel, so a privileged container must be the actor's only container: a micro-VM worker fails an actor that has other containers with `INVALID_ARGUMENT`. gVisor workers can't give a container a whole guest and fail the actor with `FAILED_PRECONDITION`.
+The micro-VM stays the isolation boundary. Root in a privileged container is root in the guest kernel, so a privileged container must be the actor's only container.
+
+- **Preview.** The field is behind the `PrivilegedContainers` [preview gate](preview-gates.md): the operator enables it on ate-api-server, and clients opt in. Without both, `CreateActorTemplate` rejects it. A template created while the gate was on keeps working after the operator turns it off.
+- **Admission.** `CreateActorTemplate` rejects a privileged container that shares the actor with another container, or that also sets `capabilities`. Micro-VM workers check the one-container rule again at boot (`INVALID_ARGUMENT`).
+- **Capabilities bypass the allowlist.** `privileged` grants every capability, including those [`capabilities.add`](#container-capabilities-securitycontextcapabilities) can't. They reach only a process running as uid 0: a non-root `runAsUser` loses them at `execve`, as in any container. Inheritable capabilities stay empty.
+- **gVisor.** gVisor workers can't give a container a whole guest and fail the actor with `FAILED_PRECONDITION`. A worker built before the field ignores it and runs the container unprivileged.
+
+See [Security](../security/security.md#privileged-containers) for what root in the guest can and can't reach.
 
 ```yaml
 containers:
