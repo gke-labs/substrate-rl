@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -128,6 +129,9 @@ func TestValidateSnapshotDetachHighWatermark(t *testing.T) {
 		{-0.1, true},
 		{1.0, true},
 		{1.5, true},
+		{math.NaN(), true},
+		{math.Inf(1), true},
+		{math.Inf(-1), true},
 	} {
 		*snapshotDetachHighWater = tc.ratio
 		if err := validateSnapshotDelayFlags(); (err != nil) != tc.wantErr {

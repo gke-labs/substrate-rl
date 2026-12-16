@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -679,7 +680,7 @@ func validateSnapshotDelayFlags() error {
 	if *snapshotReportGiveUpAfter <= 0 {
 		return fmt.Errorf("--snapshot-report-give-up-after %v must be > 0", *snapshotReportGiveUpAfter)
 	}
-	if *snapshotDetachHighWater < 0 || *snapshotDetachHighWater >= 1 {
+	if math.IsNaN(*snapshotDetachHighWater) || *snapshotDetachHighWater < 0 || *snapshotDetachHighWater >= 1 {
 		return fmt.Errorf("--snapshot-detach-high-watermark %v must be 0 or in (0, 1)", *snapshotDetachHighWater)
 	}
 	return nil

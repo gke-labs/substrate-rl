@@ -16,7 +16,9 @@ package snapshottracker
 
 import (
 	"cmp"
+	"errors"
 	"log/slog"
+	"os"
 	"slices"
 	"time"
 
@@ -83,7 +85,9 @@ func (t *Tracker) checkSpacePressure() {
 	}
 	ratio, err := usageFn()
 	if err != nil {
-		slog.WarnContext(t.ctx, "Failed to read snapshot filesystem usage", slog.Any("err", err))
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.WarnContext(t.ctx, "Failed to read snapshot filesystem usage", slog.Any("err", err))
+		}
 		return
 	}
 	if ratio < t.detachHighWatermark {
@@ -103,29 +107,59 @@ type detachCandidate struct {
 	due time.Time
 }
 
+func (t *Tracker) trackedAndSavedActorUIDs() ([]string, error) {
+	uids, err := savedActorUIDs()
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(uids))
+	for _, uid := range uids {
+		seen[uid] = struct{}{}
+	}
+	t.mu.Lock()
+	for uid := range t.actors {
+		if _, ok := seen[uid]; !ok {
+			uids = append(uids, uid)
+			seen[uid] = struct{}{}
+		}
+	}
+	t.mu.Unlock()
+	return uids, nil
+}
+
 func (t *Tracker) expediteOldestDetaches(limit int) int {
 	// Idle parked actors are dropped from t.actors by requeueLocked once saved
-	// on disk, so scan savedActorUIDs() (as Start does) rather than t.actors.
-	uids, err := savedActorUIDs()
+	// on disk, so scan both savedActorUIDs() and any in-memory t.actors entries.
+	uids, err := t.trackedAndSavedActorUIDs()
 	if err != nil {
 		slog.WarnContext(t.ctx, "Failed to list actors for space-pressure snapshot eviction", slog.Any("err", err))
 		return 0
 	}
 
 	now := t.clock.Now()
+	inFlight := 0
 	candidates := make([]detachCandidate, 0, len(uids))
 	for _, uid := range uids {
 		if !t.locks.Lock(t.ctx, uid) {
 			return 0
 		}
-		if a := t.findLocked(uid); a != nil && a.op == nil && a.hold == holdNone && a.detachScheduled() {
-			if due, ok := t.detachDueLocked(a); ok && due.After(now) {
-				candidates = append(candidates, detachCandidate{uid: uid, due: due})
+		if a := t.findLocked(uid); a != nil {
+			if a.runningDetach() != nil {
+				inFlight++
+			} else if a.op == nil && a.hold == holdNone && a.detachScheduled() {
+				if due, ok := t.detachDueLocked(a); ok {
+					if !due.After(now) {
+						inFlight++
+					} else if !a.retryAt.After(now) && a.DetachAt.After(now) {
+						candidates = append(candidates, detachCandidate{uid: uid, due: a.DetachAt})
+					}
+				}
 			}
 		}
 		t.unlock(uid)
 	}
-	if len(candidates) == 0 {
+	limit -= inFlight
+	if limit <= 0 || len(candidates) == 0 {
 		return 0
 	}
 	slices.SortFunc(candidates, func(a, b detachCandidate) int {
@@ -144,7 +178,8 @@ func (t *Tracker) expediteOldestDetaches(limit int) int {
 			break
 		}
 		if a := t.findLocked(c.uid); a != nil && a.op == nil && a.hold == holdNone && a.detachScheduled() {
-			if due, ok := t.detachDueLocked(a); ok && due.After(now) {
+			if _, ok := t.detachDueLocked(a); ok && !a.retryAt.After(now) && a.DetachAt.After(now) {
+				t.addLocked(a)
 				a.DetachAt = now
 				t.saveLocked(a)
 				t.requeueLocked(a)
