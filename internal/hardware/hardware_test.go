@@ -102,6 +102,9 @@ func TestMatchesCompat(t *testing.T) {
 	amd64 := &ateapi.AttributeEntry{Key: AttrArchitecture, Value: "amd64"}
 	arm64 := &ateapi.AttributeEntry{Key: AttrArchitecture, Value: "arm64"}
 	hash := &ateapi.AttributeEntry{Key: AttrSandboxBundleHash, Value: "sha256:abc"}
+	gpus := func(count string) *ateapi.AttributeEntry {
+		return &ateapi.AttributeEntry{Key: AttrNvidiaGPUCount, Value: count}
+	}
 	cpuBits := func(val string) *ateapi.AttributeEntry {
 		return &ateapi.AttributeEntry{Key: AttrCPUFeatures, Value: val}
 	}
@@ -142,6 +145,14 @@ func TestMatchesCompat(t *testing.T) {
 		{"cpu_features invalid snapshot bitmask fails", compat("v1", amd64, cpuBits("7")), compat("v1", amd64, cpuBits("-1")), false},
 		{"cpu_features non-canonical bitmask fails", compat("v1", amd64, cpuBits("07")), compat("v1", amd64, cpuBits("7")), false},
 		{"cpu_features uppercase hex fails", compat("v1", amd64, cpuBits("1F")), compat("v1", amd64, cpuBits("7")), false},
+		// A GPU worker reports nvidia_gpu_count; a worker with no GPU reports
+		// no such key.
+		{"gpu snapshot on a worker with the same gpu count", compat("v1", amd64, gpus("1")), compat("v1", amd64, gpus("1")), true},
+		{"gpu snapshot on a worker with another gpu count", compat("v1", amd64, gpus("2")), compat("v1", amd64, gpus("1")), false},
+		{"gpu snapshot on a worker with no gpu", compat("v1", amd64), compat("v1", amd64, gpus("1")), false},
+		// Not kept apart by this attribute: the worker selector keeps actors
+		// with no GPU off GPU pools.
+		{"snapshot with no gpu on a gpu worker", compat("v1", amd64, gpus("1")), compat("v1", amd64), true},
 		{"schema version differs", compat("v2", amd64), compat("v1", amd64), false},
 		{"both schema versions empty", compat("", amd64), compat("", amd64), false},
 		{"no attributes on either", compat("v1"), compat("v1"), true},
@@ -442,5 +453,27 @@ func TestBestRuntime(t *testing.T) {
 				t.Errorf("BestRuntime() = (%v, %v), want (%v, %v)", gotRT, gotFidelity, tc.wantRuntime, tc.wantFidelity)
 			}
 		})
+	}
+}
+
+func TestCleanHostDir(t *testing.T) {
+	for _, tc := range []struct {
+		dir, want string
+		wantErr   bool
+	}{
+		{dir: "/usr/local/nvidia", want: "/usr/local/nvidia"},
+		{dir: "/usr/local//nvidia/", want: "/usr/local/nvidia"},
+		{dir: "/usr/local/x/../nvidia", want: "/usr/local/nvidia"},
+		{dir: "", wantErr: true},
+		{dir: "nvidia", wantErr: true},
+		{dir: "./nvidia", wantErr: true},
+		{dir: "/", wantErr: true},
+		{dir: "//", wantErr: true},
+		{dir: "/usr/..", wantErr: true},
+	} {
+		got, err := CleanHostDir(tc.dir)
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Errorf("CleanHostDir(%q) = %q, %v; want %q, error %v", tc.dir, got, err, tc.want, tc.wantErr)
+		}
 	}
 }

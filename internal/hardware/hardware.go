@@ -17,6 +17,8 @@
 package hardware
 
 import (
+	"fmt"
+	"path/filepath"
 	"runtime"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
@@ -30,6 +32,12 @@ const (
 	// AttrActorIPFamilies identifies the address families configured in a
 	// microVM guest network.
 	AttrActorIPFamilies = "actor_ip_families"
+
+	// AttrNvidiaGPUCount is the number of NVIDIA GPUs that a gVisor worker
+	// passes to its actors. Only a worker that passes GPUs reports it, so a
+	// memory snapshot taken on one restores only on a worker with the same
+	// number of GPUs, and never on a worker with none.
+	AttrNvidiaGPUCount = "nvidia_gpu_count"
 
 	// AttrArchitecture is the CPU architecture ("amd64", "arm64", etc.).
 	AttrArchitecture = "architecture"
@@ -326,4 +334,19 @@ func WorkerMatches(status *ateapi.WorkerStatus, snap *ateapi.ActorSandboxRuntime
 // RuntimeFor is NewRequirement(snap).RuntimeFor(status).
 func RuntimeFor(status *ateapi.WorkerStatus, snap *ateapi.ActorSandboxRuntime) *ateapi.ActorSandboxRuntime {
 	return NewRequirement(snap).RuntimeFor(status)
+}
+
+// CleanHostDir returns the clean form of dir, the path of a host directory
+// that a component mounts or reads on behalf of a GPU worker. It rejects a
+// relative path and the filesystem root: either would widen what the caller
+// confines to that directory.
+func CleanHostDir(dir string) (string, error) {
+	if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("%q is not an absolute path", dir)
+	}
+	clean := filepath.Clean(dir)
+	if clean == "/" {
+		return "", fmt.Errorf("%q is the filesystem root", dir)
+	}
+	return clean, nil
 }

@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -646,5 +648,171 @@ func TestStageSonameSymlinks_HostConfinement(t *testing.T) {
 	}
 	if _, err := elfSoname(allowedDir, "libescape.so.1.0"); err == nil {
 		t.Fatal("expected elfSoname to reject symlink escaping allowedDir")
+	}
+}
+
+// StatDevice supplies the numbers of a device the spec gives none for, and
+// does not widen where a device path may point.
+func TestIntoBundle_StatDevice(t *testing.T) {
+	newBundle := func(t *testing.T) string {
+		t.Helper()
+		bundle := filepath.Join(t.TempDir(), "bundle")
+		if err := os.MkdirAll(filepath.Join(bundle, "rootfs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(&specs.Spec{Version: "1.0.0", Process: &specs.Process{Args: []string{"true"}}})
+		if err := os.WriteFile(filepath.Join(bundle, "config.json"), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return bundle
+	}
+	specFor := func(devs ...cdi.Dev) *cdi.Spec {
+		return &cdi.Spec{Devices: []cdi.Device{{Name: "all", ContainerEdits: cdi.Edits{DeviceNodes: devs}}}}
+	}
+	var statted []string
+	stat := func(path string) (int64, int64, error) {
+		statted = append(statted, path)
+		if path == "/dev/ate-test-missing" {
+			return 0, 0, os.ErrNotExist
+		}
+		return 195, 7, nil
+	}
+
+	bundle := newBundle(t)
+	// The second device carries its numbers, so it is not statted through the seam.
+	spec := specFor(cdi.Dev{Path: "/dev/ate-test-gpu7"}, cdi.Dev{Path: "/dev/ate-test-ctl", Major: 195, Minor: 255})
+	if err := IntoBundle(context.Background(), bundle, spec, Options{Devices: []string{"all"}, StatDevice: stat}); err != nil {
+		t.Fatalf("IntoBundle() = %v", err)
+	}
+	out, _ := os.ReadFile(filepath.Join(bundle, "config.json"))
+	var got specs.Spec
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []specs.LinuxDevice{
+		{Path: "/dev/ate-test-gpu7", Type: "c", Major: 195, Minor: 7},
+		{Path: "/dev/ate-test-ctl", Type: "c", Major: 195, Minor: 255},
+	}
+	if !reflect.DeepEqual(got.Linux.Devices, want) {
+		t.Errorf("devices = %+v, want %+v", got.Linux.Devices, want)
+	}
+	if !reflect.DeepEqual(statted, []string{"/dev/ate-test-gpu7"}) {
+		t.Errorf("StatDevice calls = %v, want only the device with no numbers", statted)
+	}
+
+	for _, dev := range []cdi.Dev{
+		{Path: "/etc/shadow"},
+		{Path: "/dev/../etc/shadow"},
+		{Path: "/dev/ate-test-missing"},
+	} {
+		if err := IntoBundle(context.Background(), newBundle(t), specFor(dev), Options{Devices: []string{"all"}, StatDevice: stat}); err == nil {
+			t.Errorf("IntoBundle() = nil for device %q, want an error", dev.Path)
+		}
+	}
+}
+
+// A mount of an allowed host directory itself passes, as a mount of anything
+// under it does. Its parent, and a path that only shares its prefix, do not.
+func TestIntoBundle_MountOfAllowedHostDir(t *testing.T) {
+	dir := t.TempDir()
+	allowedDir := filepath.Join(dir, "driver")
+	sibling := filepath.Join(dir, "driver-other")
+	for _, d := range []string{filepath.Join(allowedDir, "lib64"), sibling} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		hostPath string
+		wantErr  bool
+	}{
+		{name: "the allowed directory", hostPath: allowedDir},
+		{name: "a directory under it", hostPath: filepath.Join(allowedDir, "lib64")},
+		{name: "its parent", hostPath: dir, wantErr: true},
+		{name: "a sibling with the same prefix", hostPath: sibling, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle := filepath.Join(t.TempDir(), "bundle")
+			if err := os.MkdirAll(filepath.Join(bundle, "rootfs"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			data, _ := json.Marshal(&specs.Spec{Version: "1.0.0", Process: &specs.Process{Args: []string{"true"}}})
+			if err := os.WriteFile(filepath.Join(bundle, "config.json"), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			spec := &cdi.Spec{Devices: []cdi.Device{{Name: "all", ContainerEdits: cdi.Edits{
+				DeviceNodes: []cdi.Dev{{Path: "/dev/null"}},
+				Mounts:      []cdi.Mount{{HostPath: tc.hostPath, ContainerPath: "/usr/local/nvidia", Options: []string{"ro", "bind"}}},
+			}}}}
+			err := IntoBundle(context.Background(), bundle, spec, Options{Devices: []string{"all"}, AllowedHostDirs: []string{allowedDir}})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("IntoBundle() = %v, want an error: %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			out, _ := os.ReadFile(filepath.Join(bundle, "config.json"))
+			var got specs.Spec
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatal(err)
+			}
+			want := specs.Mount{Destination: "/usr/local/nvidia", Type: "bind", Source: tc.hostPath, Options: []string{"ro", "bind"}}
+			if len(got.Mounts) != 1 || !reflect.DeepEqual(got.Mounts[0], want) {
+				t.Errorf("mounts = %+v, want %+v", got.Mounts, want)
+			}
+		})
+	}
+}
+
+func TestAppendPath(t *testing.T) {
+	dirs := []string{"/usr/local/nvidia/bin"}
+	for _, tc := range []struct {
+		name string
+		env  []string
+		dirs []string
+		want []string
+	}{
+		{name: "no dirs", env: []string{"PATH=/usr/bin"}, want: []string{"PATH=/usr/bin"}},
+		{name: "appended after the image path", env: []string{"A=b", "PATH=/usr/bin"}, dirs: dirs,
+			want: []string{"A=b", "PATH=/usr/bin:/usr/local/nvidia/bin"}},
+		{name: "already present", env: []string{"PATH=/usr/local/nvidia/bin:/usr/bin"}, dirs: dirs,
+			want: []string{"PATH=/usr/local/nvidia/bin:/usr/bin"}},
+		{name: "no PATH keeps the default", env: []string{"A=b"}, dirs: dirs,
+			want: []string{"A=b", "PATH=" + defaultPath + ":/usr/local/nvidia/bin"}},
+		{name: "last PATH wins", env: []string{"PATH=/a", "PATH=/b"}, dirs: dirs,
+			want: []string{"PATH=/b:/usr/local/nvidia/bin"}},
+		{name: "an empty directory is not added", env: []string{"PATH=/usr/bin"}, dirs: []string{"", "/usr/local/nvidia/bin", ""},
+			want: []string{"PATH=/usr/bin:/usr/local/nvidia/bin"}},
+		{name: "only empty directories", env: []string{"PATH=/usr/bin"}, dirs: []string{""},
+			want: []string{"PATH=/usr/bin"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := appendPath(tc.env, tc.dirs)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("appendPath() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The filesystem root is not an allowed host directory: each host path is
+// inside it, so it allows no mount.
+func TestResolveAllowedHostPath_RejectsRootAsAllowedDir(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "libcuda.so.1")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, allowed := range [][]string{{"/"}, {"//"}, {"/.."}, {"/", ""}} {
+		for _, hostPath := range []string{file, dir, "/etc/passwd", "/"} {
+			if root, rel, err := resolveAllowedHostPath(hostPath, allowed); err == nil {
+				t.Errorf("resolveAllowedHostPath(%q, %q) = %q, %q; want an error", hostPath, allowed, root, rel)
+			}
+		}
+	}
+	// A real directory next to the root still allows its own files.
+	if _, _, err := resolveAllowedHostPath(file, []string{"/", dir}); err != nil {
+		t.Errorf("resolveAllowedHostPath(%q, [/ %q]) = %v, want no error", file, dir, err)
 	}
 }

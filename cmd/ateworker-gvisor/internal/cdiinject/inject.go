@@ -55,15 +55,25 @@ type Options struct {
 	HookBinary string
 
 	// AllowedHostDirs are the host directories from which CDI mounts may be
-	// sourced. Every mount's HostPath must resolve inside one of these
-	// directories without escaping via symlinks.
+	// sourced. Every mount's HostPath must be one of these directories or
+	// resolve inside one without escaping via symlinks.
 	AllowedHostDirs []string
 
 	// LibraryDirs are prepended to the container's LD_LIBRARY_PATH.
 	LibraryDirs []string
 
+	// PathDirs are appended to the container's PATH, after what the image
+	// set, so they shadow no program of the image.
+	PathDirs []string
+
 	// DropEnv are environment variables to remove from the container.
 	DropEnv []string
+
+	// StatDevice returns the numbers of the host device node at path, for a
+	// device whose numbers the spec omits. Nil stats the host. It is a seam
+	// for tests, which have no NVIDIA device nodes; path is confined to the
+	// device root before the call either way.
+	StatDevice func(path string) (major, minor int64, err error)
 }
 
 // IntoBundle merges a CDI spec into the OCI config.json in bundleDir: device
@@ -103,7 +113,7 @@ func IntoBundle(ctx context.Context, bundleDir string, spec *cdi.Spec, opts Opti
 		ociSpec.Linux.Resources = &specs.LinuxResources{}
 	}
 	for _, dn := range edits.DeviceNodes {
-		major, minor, err := resolveDevNumbers(dn.Path, dn.Major, dn.Minor)
+		major, minor, err := resolveDevNumbers(dn.Path, dn.Major, dn.Minor, opts.StatDevice)
 		if err != nil {
 			return err
 		}
@@ -141,6 +151,7 @@ func IntoBundle(ctx context.Context, bundleDir string, spec *cdi.Spec, opts Opti
 			ociSpec.Process.Env = dropEnvVar(ociSpec.Process.Env, key)
 		}
 		ociSpec.Process.Env = prependLibraryPath(ociSpec.Process.Env, opts.LibraryDirs)
+		ociSpec.Process.Env = appendPath(ociSpec.Process.Env, opts.PathDirs)
 	}
 
 	if ociSpec.Hooks == nil {
@@ -209,8 +220,9 @@ var devRoot = "/dev"
 // devRoot and fills its major/minor from the host when the CDI spec omitted
 // them. CDI delegates that to the OCI runtime, which stats the host; the merge
 // happens here instead, so the stat happens here too. Otherwise the container
-// gets bogus 0,0 char devices that reach no driver.
-func resolveDevNumbers(path string, major, minor int64) (int64, int64, error) {
+// gets bogus 0,0 char devices that reach no driver. A non-nil stat replaces
+// the host stat for a device whose numbers the spec omitted.
+func resolveDevNumbers(path string, major, minor int64, stat func(string) (int64, int64, error)) (int64, int64, error) {
 	cleanDevRoot := filepath.Clean(devRoot)
 	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return 0, 0, fmt.Errorf("CDI device path %q must be a clean absolute path", path)
@@ -218,6 +230,13 @@ func resolveDevNumbers(path string, major, minor int64) (int64, int64, error) {
 	rel, err := filepath.Rel(cleanDevRoot, path)
 	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return 0, 0, fmt.Errorf("CDI device path %q is outside %s", path, cleanDevRoot)
+	}
+	if stat != nil && major == 0 {
+		major, minor, err := stat(path)
+		if err != nil {
+			return 0, 0, fmt.Errorf("stat device %s: %w", path, err)
+		}
+		return major, minor, nil
 	}
 	root, err := os.OpenRoot(cleanDevRoot)
 	if err != nil {
@@ -263,9 +282,12 @@ func validateMount(m cdi.Mount, allowedHostDirs []string) error {
 	return err
 }
 
-// resolveAllowedHostPath verifies that hostPath is a clean absolute path inside
-// one of allowedDirs and that resolving it through os.Root does not escape that
-// directory via symlinks. It returns the matched root directory and relative path.
+// resolveAllowedHostPath verifies that hostPath is a clean absolute path that
+// is one of allowedDirs or inside one, and that resolving it through os.Root
+// does not escape that directory via symlinks. An allowed directory itself
+// passes: mounting all of it exposes nothing that mounting each entry under it
+// would not. It returns the matched root directory and relative path, "." for
+// the directory itself.
 func resolveAllowedHostPath(hostPath string, allowedDirs []string) (string, string, error) {
 	if hostPath == "" || !filepath.IsAbs(hostPath) || filepath.Clean(hostPath) != hostPath {
 		return "", "", fmt.Errorf("CDI mount hostPath %q must be a clean absolute path", hostPath)
@@ -275,11 +297,13 @@ func resolveAllowedHostPath(hostPath string, allowedDirs []string) (string, stri
 			continue
 		}
 		cleanDir := filepath.Clean(dir)
-		if !filepath.IsAbs(cleanDir) {
+		// The filesystem root as an allowed directory would allow each path
+		// of the host, so it allows none.
+		if !filepath.IsAbs(cleanDir) || cleanDir == "/" {
 			continue
 		}
 		rel, err := filepath.Rel(cleanDir, hostPath)
-		if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		if err != nil || !filepath.IsLocal(rel) {
 			continue
 		}
 		root, err := os.OpenRoot(cleanDir)
@@ -345,4 +369,48 @@ func prependLibraryPath(env, dirs []string) []string {
 		val += ":" + existing
 	}
 	return append(dropEnvVar(env, "LD_LIBRARY_PATH"), "LD_LIBRARY_PATH="+val)
+}
+
+// defaultPath is the PATH that container runtimes give a process whose image
+// sets none.
+const defaultPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+// appendPath puts dirs at the end of PATH, keeping whatever the image already
+// set. An image that sets no PATH gets the runtime default first, so that
+// adding dirs does not take the default away. Directories already on the path
+// are left alone.
+func appendPath(env, dirs []string) []string {
+	if len(dirs) == 0 {
+		return env
+	}
+	existing, found := "", false
+	for _, e := range env {
+		if v, ok := strings.CutPrefix(e, "PATH="); ok {
+			existing, found = v, true // OCI semantics: a later entry wins.
+		}
+	}
+	if !found {
+		existing = defaultPath
+	}
+	have := map[string]bool{}
+	for _, d := range strings.Split(existing, ":") {
+		have[d] = true
+	}
+	val := existing
+	added := false
+	for _, d := range dirs {
+		if d == "" || have[d] {
+			continue
+		}
+		have[d] = true
+		added = true
+		if val != "" {
+			val += ":"
+		}
+		val += d
+	}
+	if !added {
+		return env
+	}
+	return append(dropEnvVar(env, "PATH"), "PATH="+val)
 }
