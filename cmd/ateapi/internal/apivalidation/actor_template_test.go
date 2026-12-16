@@ -1265,3 +1265,47 @@ func validActorTemplate(mutations ...func(*ateapi.ActorTemplate)) *ateapi.ActorT
 	}
 	return template
 }
+
+// FORK-ONLY(substrate-rl): Docker-in-Docker in micro-VM actors.
+func TestValidateCreateActorTemplateRequest_Privileged(t *testing.T) {
+	privileged := func(mut ...func(*ateapi.ActorTemplate)) *ateapi.CreateActorTemplateRequest {
+		return &ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(append([]func(*ateapi.ActorTemplate){func(tmpl *ateapi.ActorTemplate) {
+			tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{Privileged: true}
+		}}, mut...)...)}
+	}
+	sc := field.NewPath("actor_template", "containers").Index(0).Child("security_context")
+	on := previewForTest(t, "PrivilegedContainers")
+	for _, tc := range []struct {
+		name  string
+		gates *preview.Gates
+		ctx   context.Context
+		req   *ateapi.CreateActorTemplateRequest
+		want  field.ErrorList
+	}{{
+		name: "allowed", gates: on, ctx: context.Background(), req: privileged(),
+	}, {
+		name: "gate off on the server", gates: previewForTest(t, ""), ctx: context.Background(), req: privileged(),
+		want: field.ErrorList{field.Forbidden(sc.Child("privileged"), "")},
+	}, {
+		name: "client did not opt in", gates: on, ctx: preview.ContextWithOptOut(context.Background()), req: privileged(),
+		want: field.ErrorList{field.Forbidden(sc.Child("privileged"), "")},
+	}, {
+		name: "with a sidecar", gates: on, ctx: context.Background(),
+		req: privileged(func(tmpl *ateapi.ActorTemplate) {
+			side := proto.Clone(tmpl.Containers[0]).(*ateapi.Container)
+			side.Name, side.SecurityContext = "sidecar", nil
+			tmpl.Containers = append(tmpl.Containers, side)
+		}),
+		want: field.ErrorList{field.Forbidden(sc.Child("privileged"), "")},
+	}, {
+		name: "with capabilities", gates: on, ctx: context.Background(),
+		req: privileged(func(tmpl *ateapi.ActorTemplate) {
+			tmpl.Containers[0].SecurityContext.Capabilities = &ateapi.Capabilities{Drop: []string{"ALL"}}
+		}),
+		want: field.ErrorList{field.Forbidden(sc.Child("capabilities"), "")},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertValidateErr(t, ValidateCreateActorTemplateRequest(tc.ctx, tc.gates, tc.req), tc.want)
+		})
+	}
+}

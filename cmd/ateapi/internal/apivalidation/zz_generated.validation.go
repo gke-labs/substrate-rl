@@ -9675,6 +9675,44 @@ func Validate_SecurityContext(
 		errs = append(errs, fn(fldPath.Child("supplemental_groups"), obj.SupplementalGroups, oldVal, oldObj != nil)...)
 	}
 
+	{ // field v1.SecurityContext.Privileged
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *bool,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.IfOption(ctx, op, fldPath, obj, oldObj, "PrivilegedContainers", false,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *bool) field.ErrorList {
+					return validate.ForbiddenValue(ctx, op, fldPath, obj, oldObj)
+				}).MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if e := validate.IfOption(ctx, op, fldPath, obj, oldObj, "PrivilegedContainers", false, validate.OptionalValue).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1.SecurityContext) *bool {
+				return &oldObj.Privileged
+			})
+		errs = append(errs, fn(fldPath.Child("privileged"), &obj.Privileged, oldVal, oldObj != nil)...)
+	}
+
 	return errs
 }
 

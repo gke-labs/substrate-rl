@@ -38,6 +38,7 @@ import (
 	"go.ate.dev/substrate/cmd/ate-setup/internal/kube"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/log"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/render"
+	"sigs.k8s.io/yaml"
 )
 
 const (
@@ -62,6 +63,9 @@ type FirecrackerOptions struct {
 	BinaryPath string
 	BinaryURL  string
 	SHA256     string
+	// JailerPath is a local jailer binary. When set, it is staged and added to
+	// the SandboxConfig as the jailer asset.
+	JailerPath string
 }
 
 func (o FirecrackerOptions) Validate() error {
@@ -102,8 +106,9 @@ func isSHA256Hex(s string) bool {
 }
 
 type firecrackerPrepared struct {
-	bucket  string
-	digests map[string]string
+	bucket    string
+	digests   map[string]string
+	jailerSHA string
 }
 
 // DeployFirecrackerSandboxConfig stages amd64 Firecracker and Kata guest assets
@@ -163,7 +168,18 @@ func (e *Env) prepareFirecrackerDeps(ctx context.Context, opts FirecrackerOption
 			return nil, err
 		}
 	}
-	return &firecrackerPrepared{bucket: bucket, digests: digests}, nil
+	prep := &firecrackerPrepared{bucket: bucket, digests: digests}
+	if opts.JailerPath != "" {
+		if e.Cfg.Kind {
+			return nil, fmt.Errorf("--jailer-binary is not supported on Kind yet")
+		}
+		sha, err := e.stageJailerToGCS(ctx, bucket, opts.JailerPath)
+		if err != nil {
+			return nil, err
+		}
+		prep.jailerSHA = sha
+	}
+	return prep, nil
 }
 
 func (e *Env) applyFirecrackerSandboxConfig(ctx context.Context, prep *firecrackerPrepared) error {
@@ -189,6 +205,12 @@ func (e *Env) applyFirecrackerSandboxConfig(ctx context.Context, prep *firecrack
 	)
 	if err != nil {
 		return err
+	}
+	if prep.jailerSHA != "" {
+		url := fmt.Sprintf("%s://%s/%s/%s/%s", e.microVMBucketScheme(), prep.bucket, microvmAssetsPrefix, firecrackerArch, prep.jailerSHA)
+		if rendered, err = addFirecrackerJailerAsset(rendered, url, prep.jailerSHA); err != nil {
+			return err
+		}
 	}
 	if err := e.Kube.ApplyBytes(ctx, rendered); err != nil {
 		return err
@@ -746,4 +768,44 @@ func (e *Env) stageFirecrackerAssetsToGCS(ctx context.Context, bucket string, di
 		}
 	}
 	return e.runCmd(ctx, nil, "gcloud", lsArgs...)
+}
+
+// stageJailerToGCS uploads the jailer binary to the asset bucket under its
+// digest and returns the digest.
+func (e *Env) stageJailerToGCS(ctx context.Context, bucket, path string) (string, error) {
+	sha, err := fileSHA256(path)
+	if err != nil {
+		return "", err
+	}
+	dst := fmt.Sprintf("gs://%s/%s/%s/%s", bucket, microvmAssetsPrefix, firecrackerArch, sha)
+	log.Infof("   %s/jailer -> %s", firecrackerArch, dst)
+	args := append(append([]string{"storage", "cp"}, e.gcloudProjectFlag()...), path, dst)
+	if err := e.runCmd(ctx, nil, "gcloud", args...); err != nil {
+		return "", fmt.Errorf("while uploading the jailer to GCS: %w", err)
+	}
+	return sha, nil
+}
+
+// addFirecrackerJailerAsset adds the jailer asset to every version of the
+// rendered firecracker SandboxConfig.
+func addFirecrackerJailerAsset(rendered []byte, url, sha string) ([]byte, error) {
+	var obj map[string]any
+	if err := yaml.Unmarshal(rendered, &obj); err != nil {
+		return nil, fmt.Errorf("parsing the firecracker SandboxConfig: %w", err)
+	}
+	spec, _ := obj["spec"].(map[string]any)
+	versions, _ := spec["versions"].([]any)
+	if len(versions) == 0 {
+		return nil, fmt.Errorf("the firecracker SandboxConfig has no versions")
+	}
+	for _, v := range versions {
+		ver, _ := v.(map[string]any)
+		assets, _ := ver["assets"].(map[string]any)
+		arch, _ := assets[firecrackerArch].(map[string]any)
+		if arch == nil {
+			return nil, fmt.Errorf("the firecracker SandboxConfig has no %s assets", firecrackerArch)
+		}
+		arch["jailer"] = map[string]any{"url": url, "sha256": sha}
+	}
+	return yaml.Marshal(obj)
 }

@@ -1860,6 +1860,24 @@ message SecurityContext {
   // +k8s:listType=set
   // +k8s:eachVal=+k8s:minimum=0
   repeated int32 supplemental_groups = 4;
+
+  // privileged gives the container the whole micro-VM, as if it ran directly
+  // in the guest: every capability, all devices, writable /sys and cgroups, and
+  // no masked or read-only paths. A container engine such as `docker:dind`
+  // then runs unchanged. The micro-VM stays the isolation boundary, and root
+  // in the container is root in the guest kernel, so the actor may have only
+  // this one container. gVisor workers fail such an actor with
+  // `FAILED_PRECONDITION`. It grants every capability itself, so it cannot be
+  // combined with `capabilities`, and the capabilities apply only to a process
+  // running as uid 0.
+  //
+  // FORK-ONLY(substrate-rl): Docker-in-Docker in micro-VM actors. Field 5 and 7
+  // are left unused; upstream's draft (substrate#4034) uses 2 and 7, so check
+  // the numbers at each checkpoint.
+  //
+  // +k8s:ifDisabled(PrivilegedContainers)=+k8s:forbidden
+  // +k8s:optional
+  bool privileged = 6 [ (field).preview_gate.name = "PrivilegedContainers" ];
 }
 
 // Capabilities adjusts a container's Linux capabilities relative to the

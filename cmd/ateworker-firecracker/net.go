@@ -47,16 +47,19 @@ type tapOps struct {
 	configure   func(name string) error
 }
 
-// setupActorTap creates a persistent single-queue tap owned by the current UID/GID
-// and closes the worker's FD synchronously so Firecracker opens it by name without CAP_NET_ADMIN.
-func setupActorTap(ctx context.Context, actorNetNS netns.Handle) error {
+// setupActorTap creates a persistent single-queue tap owned by uid and gid and
+// closes the worker's FD synchronously so Firecracker opens it by name without
+// CAP_NET_ADMIN. A jailed VMM runs as its jail uid, so the tap must be its.
+func setupActorTap(ctx context.Context, actorNetNS netns.Handle, uid, gid int) error {
 	return buildTapWith(ctx, actorTapName, tapOps{
 		inNS: func(ctx context.Context, fn func(context.Context) error) error {
 			return netns.Do(ctx, actorNetNS, fn)
 		},
 		delExisting: deleteExistingLink,
-		addTap:      addSingleQueueTap,
-		configure:   configureGatewayTap,
+		addTap: func(name string, mtu int) error {
+			return addSingleQueueTapOwnedBy(name, mtu, uid, gid)
+		},
+		configure: configureGatewayTap,
 	})
 }
 
@@ -87,6 +90,10 @@ type tunIfReq struct {
 // inheriting the open /dev/net/tun fd and causing EBUSY in Firecracker's TUNSETIFF)
 // and closes the raw fd synchronously without registering it in Go's epoll poller.
 func addSingleQueueTap(name string, mtu int) error {
+	return addSingleQueueTapOwnedBy(name, mtu, os.Geteuid(), os.Getegid())
+}
+
+func addSingleQueueTapOwnedBy(name string, mtu, uid, gid int) error {
 	if len(name) >= unix.IFNAMSIZ {
 		return fmt.Errorf("tap name %q exceeds IFNAMSIZ-1", name)
 	}
@@ -105,13 +112,13 @@ func addSingleQueueTap(name string, mtu int) error {
 		syscall.ForkLock.RUnlock()
 		return fmt.Errorf("TUNSETIFF %q: %w", name, errno)
 	}
-	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETOWNER), uintptr(os.Geteuid()))
+	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETOWNER), uintptr(uid))
 	if errno != 0 {
 		_ = unix.Close(fd)
 		syscall.ForkLock.RUnlock()
 		return fmt.Errorf("TUNSETOWNER %q: %w", name, errno)
 	}
-	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETGROUP), uintptr(os.Getegid()))
+	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETGROUP), uintptr(gid))
 	if errno != 0 {
 		_ = unix.Close(fd)
 		syscall.ForkLock.RUnlock()

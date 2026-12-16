@@ -228,12 +228,17 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		return err
 	}
 	defer leaf.Close()
-	if err := setupActorTap(ctx, s.sandboxNetNS(p.actorUID)); err != nil {
+	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), rootfsUpperDir(p.actorDirs), p.assetPaths[assetKernel], image, restoreDir, disks.drivePaths())
+	if err != nil {
+		return err
+	}
+	tapUID, tapGID := jail.owner(p.actorUID)
+	if err := setupActorTap(ctx, s.sandboxNetNS(p.actorUID), tapUID, tapGID); err != nil {
 		return fmt.Errorf("while building restore tap: %w", err)
 	}
 	tTap := time.Now()
 
-	fcProc, client, apiSocket, err := launchFirecracker(ctx, s.selfExe, fcBin, p.actorUID, s.sandboxNetNS(p.actorUID), leaf.SysProcAttr())
+	fcProc, client, apiSocket, err := launchFirecracker(ctx, s.selfExe, fcBin, p.actorUID, s.sandboxNetNS(p.actorUID), leaf.SysProcAttr(), jail)
 	if err != nil {
 		return fmt.Errorf("while launching firecracker for restore: %w", err)
 	}
@@ -271,6 +276,8 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		})
 
 	ra := &runningActor{
+		snapshotStage:         p.jailSnapshotStage(),
+		jailUID:               jailUIDInt(p.actorUID),
 		executionUID:          p.executionUID,
 		fcProc:                fcProc,
 		apiSocket:             apiSocket,

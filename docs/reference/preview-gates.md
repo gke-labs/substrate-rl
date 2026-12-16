@@ -100,4 +100,12 @@ Lets each `ActorTemplate` store actor snapshots under its own object-storage URI
 - Version: introduced in v1.0 (off by default).
 - Docs: [Snapshot Storage Layout](api-guide.md#snapshot-storage-layout), [Snapshot storage](../guides/operator-install.md#snapshot-storage)
 
+### `PrivilegedContainers`
+
+Lets a micro-VM container set `security_context.privileged` to own its whole guest (every capability, all devices, writable `/sys`), so a stock `docker:dind` runs unchanged. Root in the container is root in the guest kernel; the micro-VM stays the boundary.
+
+- Enable: `--preview=PrivilegedContainers` on the server and client opt-in (`kubectl ate --preview` or `Ate-Preview-Allowed: true`).
+- Version: introduced in v1.1 (off by default).
+- Docs: [Privileged Containers](api-guide.md#privileged-containers-securitycontextprivileged)
+
 <!-- END GENERATED: preview-gates -->

@@ -118,7 +118,11 @@ const (
 // Deployment managed by a WorkerPool. Only fields owned by this controller
 // are declared here. otel and pprof are propagated to the worker container
 // (see workerContainerEnv).
-func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, pprof WorkerPprofSettings, systemNamespace, ateletServiceAccount, routerServiceAccount, dnsEgressPolicy string, previewGates []string) *appsv1ac.DeploymentApplyConfiguration {
+func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, pprof WorkerPprofSettings, systemNamespace, ateletServiceAccount, routerServiceAccount, dnsEgressPolicy string, previewGates []string, opts ...deploymentOption) *appsv1ac.DeploymentApplyConfiguration {
+	var o deploymentOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	labels := map[string]string{}
 	annotations := map[string]string{}
 	if wp.Spec.Template != nil {
@@ -187,7 +191,7 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, p
 			WithHTTPGet(corev1ac.HTTPGetAction().
 				WithPath("/readyz").
 				WithPort(intstr.FromString("readyz")))).
-		WithSecurityContext(workerSecurityContext(wp.Spec.DefaultSandboxClass())).
+		WithSecurityContext(workerSecurityContext(wp.Spec.DefaultSandboxClass(), o.jailer)).
 		WithEnv(workerContainerEnv(otel, pprof)...).
 		WithVolumeMounts(
 			corev1ac.VolumeMount().
@@ -432,10 +436,11 @@ var workerGvisorCapabilities = []corev1.Capability{
 // (virtiofsdArgs in cmd/ateworker-microvm/internal/kata drops MKNOD with
 // --modcaps=-mknod and turns file handles off so DAC_READ_SEARCH is not
 // requested), plus NET_ADMIN and SYS_ADMIN for worker networking and mounts.
-// FSETID preserves setgid files. MKNOD is not granted: guest containers cannot
-// add MKNOD, the virtio-fs share is mounted nodev, and 0:0 overlay whiteouts
-// have not required CAP_MKNOD since Linux 5.8. Unlike gVisor, this runtime
-// does not need NET_RAW.
+// FSETID preserves setgid files. The worker needs no MKNOD of its own: the
+// virtio-fs share is mounted nodev, so even a privileged guest container's
+// device nodes on it don't open on the host, and 0:0 overlay whiteouts have
+// not required CAP_MKNOD since Linux 5.8. Unlike gVisor, this runtime does not
+// need NET_RAW.
 //
 // SETPCAP stays because virtiofsd's serving child drops its bounding set with
 // PR_CAPBSET_DROP, which libcap-ng only issues while CAP_SETPCAP is effective.
@@ -451,11 +456,36 @@ var workerMicroVMCapabilities = []corev1.Capability{
 	"FOWNER", "CHOWN", "SETFCAP", "FSETID", "SETPCAP",
 }
 
+// workerJailerCapabilities are added only for a micro-VM pool whose
+// SandboxConfig has a "jailer" asset (see sandboxConfigsUseJailer). The
+// Firecracker jailer creates /dev/kvm and /dev/net/tun inside each VMM's
+// chroot (MKNOD) and pivots into it (SYS_CHROOT). The jailed VMM then runs as
+// an unprivileged uid with no capabilities, so the worker needs KILL to stop
+// it. Cloud Hypervisor pools and Firecracker pools without the jailer don't
+// get them.
+// FORK-ONLY(substrate-rl): Firecracker jailer.
+var workerJailerCapabilities = []corev1.Capability{"MKNOD", "SYS_CHROOT", "KILL"}
+
+// deploymentOptions are the inputs to buildDeploymentApplyConfig that come
+// from outside the WorkerPool.
+type deploymentOptions struct {
+	// jailer adds workerJailerCapabilities to a micro-VM pool.
+	jailer bool
+}
+
+// deploymentOption sets a deploymentOptions field.
+type deploymentOption func(*deploymentOptions)
+
+// withJailer marks the pool as using the Firecracker jailer.
+func withJailer(jailer bool) deploymentOption {
+	return func(o *deploymentOptions) { o.jailer = jailer }
+}
+
 // workerSecurityContext returns the worker container security context for a sandbox
 // class. Neither class runs privileged; they differ in their capability set.
 // Both declare seccomp Unconfined because their sandbox child pivot_root()s,
 // which the default profile denies. An empty class defaults to gVisor.
-func workerSecurityContext(class atev1.SandboxClass) *corev1ac.SecurityContextApplyConfiguration {
+func workerSecurityContext(class atev1.SandboxClass, jailer bool) *corev1ac.SecurityContextApplyConfiguration {
 	// Both runtimes mount inside the worker — runsc pivots root and the worker
 	// remounts /sys/fs/cgroup to nest per-actor cgroups; the micro-VM worker
 	// shares /run/kata-containers and remounts /proc/sys — and the default
@@ -480,10 +510,14 @@ func workerSecurityContext(class atev1.SandboxClass) *corev1ac.SecurityContextAp
 		// trust. Both guest-facing processes confine themselves anyway, virtiofsd
 		// with its own seccomp filter and seven capabilities, cloud-hypervisor with
 		// per-thread filters.
+		caps := slices.Clone(workerMicroVMCapabilities)
+		if jailer {
+			caps = append(caps, workerJailerCapabilities...)
+		}
 		return sc.
 			WithCapabilities(corev1ac.Capabilities().
 				WithDrop("ALL").
-				WithAdd(workerMicroVMCapabilities...)).
+				WithAdd(caps...)).
 			WithSeccompProfile(corev1ac.SeccompProfile().
 				WithType(corev1.SeccompProfileTypeUnconfined))
 	}

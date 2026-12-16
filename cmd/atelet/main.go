@@ -2382,6 +2382,7 @@ func (s *Atelet) prepareOCIBundlesForRuntime(
 				Resources:    toAteworkerResources(ctr.GetResources()),
 				User:         user,
 				Cwd:          cwd,
+				Privileged:   ctr.GetSecurityContext().GetPrivileged(),
 			}
 			return nil
 		})
