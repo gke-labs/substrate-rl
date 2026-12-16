@@ -170,6 +170,8 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, p
 	// worker gets preview features when the controller has them. Sort the
 	// gates so the arg is stable and avoids needless rollouts.
 	args = append(args, "--preview="+strings.Join(slices.Sorted(slices.Values(previewGates)), ","))
+	// FORK-ONLY(substrate-rl): per-pool Firecracker disk size.
+	args = append(args, blockDiskBytesArgs(wp)...)
 
 	containerAC := corev1ac.Container().
 		WithName("worker").

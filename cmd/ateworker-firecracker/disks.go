@@ -49,6 +49,12 @@ const (
 	// fallbackBlockDiskBytes sizes writable disks when the node filesystem
 	// can't be measured.
 	fallbackBlockDiskBytes = 8 << 30
+	// minNodeDiskBytes is the smallest node-derived size: a node filesystem
+	// smaller than this still gets disks of this size.
+	minNodeDiskBytes = 8 << 30
+	// staleTempAge is how old a template's leftover .tmp-* file must be
+	// before startup deletes it, so it never races a format in progress.
+	staleTempAge = time.Hour
 	// maxBlockDiskBytes is the largest ext4 image formatSparseExt4 can lay
 	// out with 4 KiB blocks, rounded down to whole block groups.
 	maxBlockDiskBytes     = (0xFFFFFFFF &^ (ext4BlocksPerGroup - 1)) * ext4BlockSize
@@ -104,39 +110,107 @@ type diskStore struct {
 
 // newDefaultDiskStore sizes each writable disk (rootfs upper and durable-dir
 // volumes) at diskBytes, or at the node filesystem holding them when diskBytes
-// is 0.
+// is 0. diskBytes must have passed validateBlockDiskBytes.
 func newDefaultDiskStore(diskBytes int64) *diskStore {
-	if diskBytes <= 0 {
-		diskBytes = nodeDiskBytes(nodepath.BasePath)
-	}
+	size, source := resolveBlockDiskBytes(diskBytes, nodepath.BasePath)
+	cacheDir := filepath.Join(nodepath.BasePath, "fc-disk-cache")
+	slog.Info("Sizing actor writable disks", slog.Int64("bytes", size), slog.String("source", source))
+	removeStaleUpperTemplates(cacheDir, size, time.Now())
 	return &diskStore{
-		cacheDir:   filepath.Join(nodepath.BasePath, "fc-disk-cache"),
-		upperBytes: diskBytes,
+		cacheDir:   cacheDir,
+		upperBytes: size,
 		podResolv:  "/etc/resolv.conf",
 	}
 }
 
+// validateBlockDiskBytes checks --block-disk-bytes at startup, so a bad value
+// stops the worker instead of failing every actor's disk preparation later.
+func validateBlockDiskBytes(n int64) error {
+	if n < 0 {
+		return fmt.Errorf("must not be negative, got %d", n)
+	}
+	if n == 0 {
+		return nil
+	}
+	if _, err := computeExt4Layout(n); err != nil {
+		return fmt.Errorf("%d bytes is not a size the worker can format (up to %d): %w", n, int64(maxBlockDiskBytes), err)
+	}
+	return nil
+}
+
+// resolveBlockDiskBytes returns the writable disk size and where it came
+// from: the flag, the node filesystem, or the fallback.
+func resolveBlockDiskBytes(flag int64, dir string) (int64, string) {
+	if flag > 0 {
+		return flag, "flag"
+	}
+	if n, ok := nodeDiskBytes(dir); ok {
+		return n, "node filesystem"
+	}
+	return fallbackBlockDiskBytes, "fallback"
+}
+
 // nodeDiskBytes returns the size of the filesystem holding dir, so an actor's
 // writable disks are bounded only by the node, as gVisor and Cloud Hypervisor
-// actors writing to host directories are. The images are sparse, so the size
-// costs nothing until the guest writes, and snapshot uploads skip the holes.
-func nodeDiskBytes(dir string) int64 {
+// actors writing to host directories are. The size is the filesystem's total,
+// with no reserve, so a full node gives the guests I/O errors. The images are
+// sparse: until the guest writes, a disk allocates only ext4 metadata, about
+// 69 MiB per TiB of size, and snapshot uploads skip the holes.
+func nodeDiskBytes(dir string) (int64, bool) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(dir, &st); err != nil {
 		slog.Warn("Can't measure the node filesystem; using the fallback disk size",
 			slog.String("dir", dir), slog.Int64("bytes", fallbackBlockDiskBytes), slog.Any("err", err))
-		return fallbackBlockDiskBytes
+		return 0, false
 	}
-	return clampBlockDiskBytes(int64(st.Blocks) * int64(st.Bsize))
+	return clampBlockDiskBytes(int64(st.Blocks) * int64(st.Bsize)), true
 }
 
-// clampBlockDiskBytes rounds n down to whole MiB within what ext4 supports.
+// clampBlockDiskBytes rounds n down to whole MiB, within minNodeDiskBytes and
+// the largest image ext4 supports.
 func clampBlockDiskBytes(n int64) int64 {
 	n = min(n, maxBlockDiskBytes) &^ (1<<20 - 1)
-	if n < fallbackBlockDiskBytes {
-		return fallbackBlockDiskBytes
+	return max(n, minNodeDiskBytes)
+}
+
+// removeStaleUpperTemplates deletes cached upper templates of other sizes,
+// left by an earlier version or a different node disk, and template temp
+// files older than staleTempAge. An actor copying a template keeps its open
+// file, and buildCachedFile rebuilds a missing template on demand.
+func removeStaleUpperTemplates(cacheDir string, size int64, now time.Time) {
+	keep := fmt.Sprintf("upper-template-%d.ext4", size)
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return
 	}
-	return n
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "upper-template-") || name == keep {
+			continue
+		}
+		if strings.Contains(name, ".tmp-") {
+			info, err := e.Info()
+			if err != nil || now.Sub(info.ModTime()) < staleTempAge {
+				continue
+			}
+		}
+		if err := os.Remove(filepath.Join(cacheDir, name)); err == nil {
+			slog.Info("Removed a stale disk template", slog.String("file", name))
+		}
+	}
+}
+
+// logRestoredDiskSize notes a restored disk whose size differs from the
+// configured one. A restore keeps the size the snapshot has, so actors from a
+// golden snapshot taken before a size change keep the old size until the
+// golden snapshot is rebuilt.
+func (st *diskStore) logRestoredDiskSize(path string) {
+	info, err := os.Stat(path)
+	if err != nil || info.Size() == st.upperBytes {
+		return
+	}
+	slog.Info("Restored disk keeps the snapshot's size",
+		slog.String("disk", filepath.Base(path)), slog.Int64("bytes", info.Size()), slog.Int64("configuredBytes", st.upperBytes))
 }
 
 func newDiskStore(cacheDir string, imageStore *imagecache.Store, upperBytes int64) *diskStore {
@@ -419,7 +493,11 @@ func (st *diskStore) stageDurableDisk(ctx context.Context, dst, vol string, from
 		return err
 	}
 	if _, err := os.Stat(filepath.Join(from.dir, ext4Snap)); err == nil {
-		return stageSnapshotDisk(ctx, filepath.Join(from.dir, ext4Snap), dst)
+		if err := stageSnapshotDisk(ctx, filepath.Join(from.dir, ext4Snap), dst); err != nil {
+			return err
+		}
+		st.logRestoredDiskSize(dst)
+		return nil
 	}
 	// Fallback for legacy CHV ROOTFS/VOLUMES snapshots carrying per-volume tar archives.
 	tarSnap, err := durableTarSnapshotFile(vol)
@@ -452,7 +530,11 @@ func (st *diskStore) prepareUpperDisk(
 	}
 	snapPath := filepath.Join(from.dir, upperSnapshotFile)
 	if _, err := os.Stat(snapPath); err == nil {
-		return stageSnapshotDisk(ctx, snapPath, dst)
+		if err := stageSnapshotDisk(ctx, snapPath, dst); err != nil {
+			return err
+		}
+		st.logRestoredDiskSize(dst)
+		return nil
 	}
 	// Fallback for legacy CHV ROOTFS snapshots carrying rootfs-upper-<container>.tar files.
 	return st.stageLegacyTarUppers(ctx, dst, containers, from.dir)
