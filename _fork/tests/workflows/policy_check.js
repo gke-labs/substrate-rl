@@ -42,6 +42,11 @@ test("fork-policy-check.yml", async (t) => {
     path.join(ROOT, "_fork/tools/checkpoint.py"),
     path.join(dir, "_fork/tools/checkpoint.py"),
   );
+  fs.cpSync(
+    path.join(ROOT, "_fork/tools/api_audit"),
+    path.join(dir, "_fork/tools/api_audit"),
+    { recursive: true },
+  );
   fs.copyFileSync(
     path.join(ROOT, "_fork/divergence.md"),
     path.join(dir, "_fork/divergence.md"),
@@ -143,19 +148,98 @@ test("fork-policy-check.yml", async (t) => {
       ),
       fail: /"Checkpoint Queue" must not contain a Markdown table/,
     },
+    {
+      name: "blocks undeclared Postgres migration",
+      body:
+        HDR + "- **Kind:** hard\n- **Upstream:** N/A\n- **Notes:** PG test\n",
+      commitFiles: {
+        "cmd/ateapi/internal/store/atepg/migrations/999999_fork.sql":
+          "-- +goose Up\nSELECT 1;\n",
+      },
+      fail: /`fork-pg-migration`/,
+    },
+    {
+      name: "allows declared Postgres migration",
+      body:
+        HDR +
+        "- **Kind:** hard\n- **Upstream:** N/A\n- **Notes:** PG test\n\n" +
+        "- [x] `fork-pg-migration`: Unmodified upstream cherry-pick\n",
+      commitFiles: {
+        "cmd/ateapi/internal/store/atepg/migrations/999999_fork.sql":
+          "-- +goose Up\nSELECT 1;\n",
+      },
+    },
+    {
+      name: "blocks undeclared preview gate addition",
+      body: HDR + "- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** Gate\n",
+      commitFiles: {
+        "internal/preview/preview.go":
+          'package preview\ntype Gate string\nconst (\n\tGateAlpha Gate = "Alpha"\n)\n',
+      },
+      fail: /`api-schema-divergence`/,
+    },
+    {
+      name: "allows declared preview gate addition",
+      body:
+        HDR +
+        "- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** Gate\n\n" +
+        "- [x] `api-schema-divergence`: Adds Alpha preview gate\n",
+      commitFiles: {
+        "internal/preview/preview.go":
+          'package preview\ntype Gate string\nconst (\n\tGateAlpha Gate = "Alpha"\n)\n',
+      },
+    },
+    {
+      name: "warns on spurious api-schema-divergence declaration",
+      body:
+        HDR +
+        "- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** No API\n\n" +
+        "- [x] `api-schema-divergence`: Nothing changed\n",
+      warn: /`api-schema-divergence` is checked/,
+    },
+    {
+      name: "truncates gate error list to five findings",
+      body: HDR + "- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** Many gates\n",
+      commitFiles: {
+        "internal/preview/preview.go":
+          "package preview\ntype Gate string\nconst (\n" +
+          '\tGateA Gate = "A"\n\tGateB Gate = "B"\n\tGateC Gate = "C"\n' +
+          '\tGateD Gate = "D"\n\tGateE Gate = "E"\n\tGateF Gate = "F"\n' +
+          '\tGateG Gate = "G"\n)\n',
+      },
+      fail: [/\(\+2 more\)/, /Added preview gate `E`/],
+    },
+    {
+      name: "reports api_audit crash alongside metadata errors",
+      body: HDR + "- **Kind:** bogus\n- **Upstream:** N/A\n- **Notes:** Bad\n",
+      commitFiles: {
+        "api/ateapi/v1/broken.proto": 'syntax = "proto3";\nmessage Bad { string = ; }\n',
+      },
+      fail: [/API\/schema audit failed:/, /Invalid `- \*\*Kind:\*\*`/],
+    },
   ];
 
   for (const [i, c] of cases.entries()) {
     await t.test(c.name, async () => {
       git("checkout", "-q", "-B", "case", baseSha);
-      if (c.ledgerEdit)
+      if (c.ledgerEdit) {
         fs.writeFileSync(path.join(dir, "_fork/divergence.md"), c.ledgerEdit);
-      else fs.writeFileSync(path.join(dir, "dummy.txt"), `${i}\n`);
+      } else if (c.commitFiles) {
+        for (const [rel, content] of Object.entries(c.commitFiles)) {
+          const full = path.join(dir, rel);
+          fs.mkdirSync(path.dirname(full), { recursive: true });
+          fs.writeFileSync(full, content);
+        }
+      } else {
+        fs.writeFileSync(path.join(dir, "dummy.txt"), `${i}\n`);
+      }
       git("add", "-A");
       git("commit", "-q", "-m", c.name);
+      const changedFiles =
+        c.files ||
+        (c.commitFiles ? Object.keys(c.commitFiles) : ["cmd/ateapi/foo.go"]);
       const github = {
-        paginate: async () =>
-          (c.files || ["cmd/ateapi/foo.go"]).map((filename) => ({ filename })),
+        paginate: async () => changedFiles.map((filename) => ({ filename })),
         rest: { pulls: { listFiles: "listFiles" } },
       };
       const context = {
