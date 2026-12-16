@@ -849,12 +849,37 @@ func TestUnpackLayer_SkipsDeviceNodes(t *testing.T) {
 	}
 }
 
-func TestUnpackLayer_RejectFifo(t *testing.T) {
-	_, _, err := runUnpack(t, []tarEntry{{name: "weird", typeflag: tar.TypeFifo}})
+func TestUnpackLayer_SkipsFifo(t *testing.T) {
+	dir, wh, err := runUnpack(t, []tarEntry{
+		{name: "tmp/", typeflag: tar.TypeDir},
+		{name: "tmp/clr-debug-pipe-1", typeflag: tar.TypeFifo},
+		{name: "undeclared/pipe", typeflag: tar.TypeFifo},
+		{name: "tmp/replaced", typeflag: tar.TypeReg, body: "stale"},
+		{name: "tmp/replaced", typeflag: tar.TypeFifo},
+		{name: "etc/hostname", typeflag: tar.TypeReg, body: "ok"},
+	})
+	if err != nil {
+		t.Fatalf("unpackLayer: %v", err)
+	}
+	for _, name := range []string{"tmp/clr-debug-pipe-1", "undeclared", "undeclared/pipe", "tmp/replaced"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Lstat(%q) = %v, want not exist", name, err)
+		}
+	}
+	if want := []string{"etc"}; !slices.Equal(wh.ImplicitDirs, want) {
+		t.Errorf("ImplicitDirs = %v, want %v", wh.ImplicitDirs, want)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "etc/hostname")); err != nil {
+		t.Errorf("entry after FIFO not extracted: %v", err)
+	}
+}
+
+func TestUnpackLayer_RejectUnknownTypeflag(t *testing.T) {
+	_, _, err := runUnpack(t, []tarEntry{{name: "weird", typeflag: 'Z'}})
 	if err == nil {
 		t.Fatalf("unpackLayer succeeded, want unhandled-typeflag error")
 	}
-	if want := `unhandled tar entry typeflag "6" at "weird"`; !strings.Contains(err.Error(), want) {
+	if want := `unhandled tar entry typeflag "Z" at "weird"`; !strings.Contains(err.Error(), want) {
 		t.Errorf("error = %q, want it to contain %q", err.Error(), want)
 	}
 }

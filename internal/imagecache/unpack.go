@@ -200,13 +200,15 @@ func unpackLayer(ctx context.Context, tarData io.Reader, root *os.Root) (*whiteo
 			continue
 		}
 
-		// Skip device nodes like rootless containerd does: an image must never
-		// grant device access, and the runtime provides /dev.
-		if hdr.Typeflag == tar.TypeChar || hdr.Typeflag == tar.TypeBlock {
-			if err := replaceExisting(name, "device node"); err != nil {
+		// Skip device nodes and named pipes (FIFOs) like rootless containerd:
+		// an image must never grant device access (the runtime provides /dev),
+		// and stale FIFOs (such as .NET Core diagnostic pipes in /tmp) cannot
+		// be created via os.Root and should not abort layer extraction.
+		if hdr.Typeflag == tar.TypeChar || hdr.Typeflag == tar.TypeBlock || hdr.Typeflag == tar.TypeFifo {
+			if err := replaceExisting(name, "special file"); err != nil {
 				return nil, 0, err
 			}
-			slog.DebugContext(ctx, "Skipping device node in image layer", slog.String("name", name))
+			slog.DebugContext(ctx, "Skipping special file in image layer", slog.String("name", name), slog.String("typeflag", string([]byte{hdr.Typeflag})))
 			continue
 		}
 
