@@ -250,3 +250,78 @@ func TestMemoryWatchIncludeMappedFilePages(t *testing.T) {
 		t.Errorf("IncludeMappedFilePages Check() = %v, %v, want true", got, err)
 	}
 }
+
+// Reclaimable slab that buffered block I/O grows with the page cache is left
+// out of used when ExcludeReclaimableSlab is set, but never below zero.
+func TestMemoryUsedExcludeReclaimableSlab(t *testing.T) {
+	dir := t.TempDir()
+	writeCgroupFiles(t, dir, map[string]string{
+		"memory.stat": "anon 1\nfile 104\nfile_mapped 40\nkernel 30\nsock 4\nshmem 8\nslab_reclaimable 20\n",
+	})
+	cfg := MemoryWatchConfig{IncludeMappedFilePages: true, ExcludeReclaimableSlab: true}
+	if got, err := memoryUsedFor(dir, cfg); err != nil || got != 1+40+(30-20)+4 {
+		t.Errorf("memoryUsedFor(ExcludeReclaimableSlab) = %d, %v, want 55", got, err)
+	}
+	writeCgroupFiles(t, dir, map[string]string{
+		"memory.stat": "anon 1\nfile_mapped 40\nkernel 10\nsock 4\nslab_reclaimable 20\n",
+	})
+	if got, err := memoryUsedFor(dir, cfg); err != nil || got != 1+40+4 {
+		t.Errorf("memoryUsedFor(stale kernel) = %d, %v, want 45", got, err)
+	}
+}
+
+// A guest whose RAM is full and that writes to disk must not be killed for
+// the reclaimable slab its host page cache brings along.
+func TestMemoryWatchExcludeReclaimableSlab(t *testing.T) {
+	const limit uint64 = 8 << 30
+	dir := t.TempDir()
+	slab := uint64(225 << 20)
+	writeCgroupFiles(t, dir, map[string]string{
+		"memory.current":      fmt.Sprint(limit),
+		"memory.stat":         fmt.Sprintf("anon %d\nfile %d\nfile_mapped 0\nkernel %d\nsock 0\nshmem 0\nslab_reclaimable %d\n", limit-64<<20, 32<<20, slab+12<<20, slab),
+		"memory.pressure":     "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+		"memory.events.local": "high 0\n",
+	})
+	counting := NewMemoryWatch(MemoryWatchConfig{IncludeMappedFilePages: true})
+	if got, _, err := counting.Check(dir, limit, time.Now()); err != nil || !got {
+		t.Errorf("Check() counting reclaimable slab = %v, %v, want true", got, err)
+	}
+	excluding := NewMemoryWatch(fcLikeConfig)
+	if got, _, err := excluding.Check(dir, limit, time.Now()); err != nil || got {
+		t.Errorf("Check() excluding reclaimable slab = %v, %v, want false", got, err)
+	}
+}
+
+var fcLikeConfig = MemoryWatchConfig{IncludeMappedFilePages: true, ExcludeReclaimableSlab: true}
+
+// A guest that has filled its fixed RAM stalls at the limit while its disk
+// writes reclaim the VMM's host page cache. SkipStallKill keeps it alive, and
+// still kills it for going over.
+func TestMemoryWatchSkipStallKill(t *testing.T) {
+	const limit = 256 << 20
+	dir := t.TempDir()
+	start := time.Now()
+	write := func(current, stallMs uint64) {
+		writeCgroupFiles(t, dir, map[string]string{
+			"memory.events.local": fmt.Sprintf("low 0\nhigh %d\nmax 0\noom 0\noom_kill 0\n", stallMs),
+			"memory.current":      fmt.Sprint(current),
+			"memory.stat":         memoryStat(current, 0),
+			"memory.pressure":     fmt.Sprintf("some avg10=0.00 avg60=0.00 avg300=0.00 total=%d\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n", stallMs*1000),
+		})
+	}
+	stalling, skipping := NewMemoryWatch(MemoryWatchConfig{}), NewMemoryWatch(MemoryWatchConfig{SkipStallKill: true})
+	var stalledKill, skippedKill bool
+	for i, ms := range []uint64{0, 400, 900} {
+		write(limit-1<<20, ms)
+		now := start.Add(time.Duration(i) * 500 * time.Millisecond)
+		stalledKill, _, _ = stalling.Check(dir, limit, now)
+		skippedKill, _, _ = skipping.Check(dir, limit, now)
+	}
+	if !stalledKill || skippedKill {
+		t.Errorf("stalled at the limit: default kill = %v, SkipStallKill kill = %v, want true, false", stalledKill, skippedKill)
+	}
+	write(limit+limit/16+1, 900)
+	if got, _, err := skipping.Check(dir, limit, start.Add(2*time.Second)); err != nil || !got {
+		t.Errorf("SkipStallKill over the limit: Check() = %v, %v, want true", got, err)
+	}
+}

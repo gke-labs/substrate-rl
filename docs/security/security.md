@@ -25,6 +25,18 @@ The numbered tags mark the boundaries Substrate holds:
 
 Your application is outside these boundaries: it authenticates end users and decides which actors they can reach. A more detailed diagram is available in the [threat model](threat-model.md#architecture-of-substrate).
 
+## Privileged Containers
+
+<!-- FORK-ONLY(substrate-rl): Docker-in-Docker in micro-VM actors. -->
+
+A micro-VM container with [`securityContext.privileged`](../reference/api-guide.md#privileged-containers-securitycontextprivileged) gives up the protection inside the guest so that a container engine can run in it. It sits behind the `PrivilegedContainers` preview gate, so an operator decides whether template authors may use it. Before enabling the gate for untrusted template authors, note:
+
+- **Inside the guest, nothing is protected.** Root in the container controls the guest kernel, the guest agent and the actor's own raw disks. Treat the guest as fully under the workload's control.
+- **The host keeps its controls.** Shared image drives and the guest image are attached read-only to the VMM. The egress policy is enforced in the actor's network namespace on the host, so nested containers can't bypass it. Snapshots are moved by the node supervisor, which the guest can't reach.
+- **The VMM is the next boundary.** Firecracker's optional jailer confines each VMM to its own chroot, uid and seccomp filter. Without the jailer, a VMM escape reaches the worker process, as it does for any micro-VM actor.
+- **Version skew.** A worker built before the field ignores it and runs the container unprivileged, without an error; this includes gVisor workers of that age. Current gVisor workers reject the field.
+- **Memory snapshots keep container state.** A restore from a memory snapshot resumes the guest as the privileged container left it.
+
 ## Security Scope
 
 Substrate provides the foundational base for agent security:

@@ -62,10 +62,10 @@ permissions described in [Security](../security/security.md).
 
 | Capability | `gvisor` | `microvm` |
 | --- | --- | --- |
-| `SYS_CHROOT`, `SYS_PTRACE` | Not granted; runsc's sandbox user namespace supplies its own | Not granted |
+| `SYS_CHROOT`, `SYS_PTRACE` | Not granted; runsc's sandbox user namespace supplies its own | Not granted, except `SYS_CHROOT` for a Firecracker pool whose SandboxConfig has a `jailer` asset: the jailer pivots each VMM into its chroot |
 | `SETPCAP` | Not granted | Retained so virtiofsd's serving child can drop its bounding set (`PR_CAPBSET_DROP` needs `CAP_SETPCAP`) |
 | `CHOWN`, `FOWNER` | Retained for worker filesystem ownership and mode operations | Same; also used by virtiofsd for guest filesystem operations |
-| `MKNOD` | Not granted; since Linux 5.8, 0:0 overlay whiteouts do not require it | Not granted; virtiofsd drops it with `--modcaps=-mknod` |
+| `MKNOD` | Not granted; since Linux 5.8, 0:0 overlay whiteouts do not require it | Not granted; virtiofsd drops it with `--modcaps=-mknod`. A Firecracker pool with the `jailer` asset gets it, and `KILL`, so the jailer can create `/dev/kvm` and `/dev/net/tun` in each chroot and the worker can stop a VMM that runs as its own uid |
 | `DAC_READ_SEARCH` | Not granted | Not granted; virtiofsd runs with file handles off (`--inode-file-handles=never`) and needs it only to open them |
 | `FSETID` | Not granted | Retained for virtiofsd's setgid-file behavior |
 | `NET_RAW` | Needed to open the sandbox's raw socket | Not granted |
@@ -453,7 +453,7 @@ Each entry in `containers` describes one process to run in the actor's sandbox.
 | `env` | `[]EnvVar` | Optional. Literal `value` entries. |
 | `wakeupProbe` | `WakeupProbe` | Optional. HTTP wakeup probe — see [Container Wakeup Probe](#container-wakeup-probe-wakeupprobe). |
 | `volumeMounts` | `[]VolumeMount` | Optional. Mounts a `volumes` entry (e.g. `durableDir`) into this container. |
-| `securityContext` | `SecurityContext` | Optional. Security settings for the container process — see [Container User](#container-user-securitycontextrunasuser) and [Container Capabilities](#container-capabilities-securitycontextcapabilities). |
+| `securityContext` | `SecurityContext` | Optional. Security settings for the container process — see [Container User](#container-user-securitycontextrunasuser), [Container Capabilities](#container-capabilities-securitycontextcapabilities) and [Privileged Containers](#privileged-containers-securitycontextprivileged). |
 | `resources` | `ResourceRequirements` | Optional. Compute limits for this container (`limits.cpuMillicores` and `limits.memoryBytes`), enforced inside the actor's sandbox. `requests` is rejected on containers. See [Per-container limits](#per-container-limits). |
 
 `command` and `args` resolve against the container image's `ENTRYPOINT`/`CMD` the same way [Kubernetes Pod `command`/`args`](https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/) resolve against `ENTRYPOINT`/`CMD`. If the resolved argv is empty — the image sets neither `ENTRYPOINT` nor `CMD`, and the container sets neither `command` nor `args` — `Run`/`Restore` fails.
@@ -504,7 +504,7 @@ A container running as root has that set as its effective capabilities. A contai
       add: ["NET_BIND_SERVICE"]
   ```
 
-- **Allowed capabilities.** `add` accepts only `AUDIT_WRITE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `NET_BIND_SERVICE`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID` and `SYS_CHROOT`. Any other name, including `ALL`, `DAC_READ_SEARCH`, `MKNOD`, `NET_RAW`, `SYS_ADMIN` and `SYS_PTRACE`, is rejected at admission. These capabilities act on the microVM guest kernel and its devices, not just on the container. `drop` accepts any capability name.
+- **Allowed capabilities.** `add` accepts only `AUDIT_WRITE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `NET_BIND_SERVICE`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID` and `SYS_CHROOT`. Any other name, including `ALL`, `DAC_READ_SEARCH`, `MKNOD`, `NET_RAW`, `SYS_ADMIN` and `SYS_PTRACE`, is rejected at admission. These capabilities act on the microVM guest kernel and its devices, not just on the container. `drop` accepts any capability name. A [privileged container](#privileged-containers-securitycontextprivileged) gets every capability without this allowlist, so `capabilities` can't be set together with `privileged`.
 - **Ambient capabilities are not supported** ([gvisor#3166](https://github.com/google/gvisor/issues/3166)).
 - **Low ports.** A container may bind a port below 1024 without `NET_BIND_SERVICE` on both runtimes: gVisor's network stack has no privileged-port limit, and the microVM guest sets `net.ipv4.ip_unprivileged_port_start=0` to match.
 - **`ping` without `NET_RAW`.** `NET_RAW` can't be added. Both runtimes let any user open ICMP echo sockets, which is what `ping` uses: gVisor's network stack allows them, and the microVM guest sets `net.ipv4.ping_group_range=0 2147483647` to match.
@@ -512,6 +512,33 @@ A container running as root has that set as its effective capabilities. A contai
 - **Image files owned by other users.** Image files keep the owner their image's layers record, as under containerd. A container running as its image's `USER` can use what the image gave that user, for example after `RUN chown -R app:app /app` and `USER app`. A container running as root, because its image sets no `USER` or `USER root`, has no `DAC_OVERRIDE` by default. On a file or directory another user owns, it gets only what the permission bits grant to others. Add `DAC_OVERRIDE` if it reads or writes such files.
 
 The sandbox — gVisor or microVM — remains the isolation boundary; capabilities constrain the workload *inside* it.
+
+### Privileged Containers (`securityContext.privileged`)
+
+`privileged: true` gives the container the whole micro-VM, as if the workload ran directly in the guest. It is for workloads that run their own containers, such as Docker Compose projects:
+
+- every capability, and access to every device;
+- no masked or read-only paths, a writable `/sys`, and a writable cgroup2 mount of the container's cgroup, so a nested engine can set per-container limits;
+- `/dev/net/tun` and `/dev/fuse`.
+
+A stock `docker:dind` image then runs unchanged, with bridge networks and `--memory`/`--cpus`. Nested containers reach the network through the actor's own interface, so the actor's egress policy applies to them. For `https` (intercepting) rules, nested containers must trust the egress gateway's CA; see [MITM Trust Bundle](../guides/egress-trust-bundle.md).
+
+The micro-VM stays the isolation boundary. Root in a privileged container is root in the guest kernel, so a privileged container must be the actor's only container.
+
+- **Preview.** The field is behind the `PrivilegedContainers` [preview gate](preview-gates.md): the operator enables it on ate-api-server, and clients opt in. Without both, `CreateActorTemplate` rejects it. A template created while the gate was on keeps working after the operator turns it off.
+- **Admission.** `CreateActorTemplate` rejects a privileged container that shares the actor with another container, or that also sets `capabilities`. Micro-VM workers check the one-container rule again at boot (`INVALID_ARGUMENT`).
+- **Capabilities bypass the allowlist.** `privileged` grants every capability, including those [`capabilities.add`](#container-capabilities-securitycontextcapabilities) can't. They reach only a process running as uid 0: a non-root `runAsUser` loses them at `execve`, as in any container. Inheritable capabilities stay empty.
+- **gVisor.** gVisor workers can't give a container a whole guest and fail the actor with `FAILED_PRECONDITION`. A worker built before the field ignores it and runs the container unprivileged.
+
+See [Security](../security/security.md#privileged-containers) for what root in the guest can and can't reach.
+
+```yaml
+containers:
+- name: dind
+  image: docker:dind@sha256:...
+  securityContext:
+    privileged: true
+```
 
 ### Per-container limits
 

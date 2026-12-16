@@ -934,6 +934,11 @@ message SecurityContext {
   // +k8s:listType=set
   // +k8s:eachVal=+k8s:minimum=0
   repeated int32 supplemental_groups = 4;
+
+  // privileged is the template's privileged.
+  // FORK-ONLY(substrate-rl): field 6 is free on upstream main; check it at
+  // each checkpoint (upstream's draft substrate#4034 uses 7).
+  bool privileged = 6;
 }
 
 // Capabilities adjusts a container's Linux capabilities relative to the default

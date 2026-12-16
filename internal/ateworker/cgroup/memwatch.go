@@ -49,6 +49,16 @@ type MemoryWatchConfig struct {
 	// RAM is accounted while unmapped buffered host page cache from virtio-blk I/O
 	// is excluded.
 	IncludeMappedFilePages bool
+	// ExcludeReclaimableSlab leaves memory.stat "slab_reclaimable" out of
+	// "kernel". Buffered virtio-blk I/O grows it alongside the host page cache
+	// (page cache tree nodes, buffer heads), and reclaim frees it the same way,
+	// so counting it can kill a guest whose RAM is full while it writes to disk.
+	ExcludeReclaimableSlab bool
+	// SkipStallKill kills only for going over the limit, never for stalling
+	// near it. For VMMs whose guest RAM is fixed: a guest that has filled its
+	// RAM sits at the limit, and its disk writes stall on reclaiming the
+	// VMM's own host page cache, which is not memory the guest can grow.
+	SkipStallKill bool
 }
 
 // MemoryWatch decides when a cgroup with memory.high at its limit is stuck
@@ -107,7 +117,7 @@ func (w *MemoryWatch) Check(dir string, limit uint64, now time.Time) (bool, uint
 	if used > limit+min(limit/16, memoryOvershootMax) {
 		return true, current, nil
 	}
-	if used < limit-limit/16 {
+	if used < limit-limit/16 || w.cfg.SkipStallKill {
 		w.samples = w.samples[:0]
 		return false, current, nil
 	}
@@ -161,10 +171,24 @@ func memoryUsed(dir string) (uint64, error) {
 }
 
 func memoryUsedFor(dir string, cfg MemoryWatchConfig) (uint64, error) {
+	keys := memoryUsedStats
 	if cfg.IncludeMappedFilePages {
-		return sumMemoryStat(dir, memoryUsedWithMappedFileStats...)
+		keys = memoryUsedWithMappedFileStats
 	}
-	return memoryUsed(dir)
+	if !cfg.ExcludeReclaimableSlab {
+		return sumMemoryStat(dir, keys...)
+	}
+	stats, err := readMemoryStat(dir, append(slices.Clone(keys), "slab_reclaimable")...)
+	if err != nil {
+		return 0, err
+	}
+	var sum uint64
+	for _, k := range keys {
+		sum += stats[k]
+	}
+	// slab_reclaimable is part of kernel, which memory.stat may report
+	// slightly stale, so don't let the difference go below zero
+	return sum - min(stats["slab_reclaimable"], stats["kernel"]), nil
 }
 
 // memoryUsedStats are the memory.stat keys memoryUsed sums
@@ -178,13 +202,26 @@ var memoryUsedWithMappedFileStats = []string{"anon", "file_mapped", "kernel", "s
 // sumMemoryStat sums keys from one read of dir's memory.stat, which must have
 // anon.
 func sumMemoryStat(dir string, keys ...string) (uint64, error) {
-	path := filepath.Join(dir, "memory.stat")
-	b, err := os.ReadFile(path)
+	stats, err := readMemoryStat(dir, keys...)
 	if err != nil {
 		return 0, err
 	}
 	var sum uint64
-	var anon bool
+	for _, v := range stats {
+		sum += v
+	}
+	return sum, nil
+}
+
+// readMemoryStat returns keys from one read of dir's memory.stat, which must
+// have anon. Keys the file lacks are left out.
+func readMemoryStat(dir string, keys ...string) (map[string]uint64, error) {
+	path := filepath.Join(dir, "memory.stat")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	stats := make(map[string]uint64, len(keys))
 	for line := range bytes.Lines(b) {
 		f := bytes.Fields(line)
 		if len(f) != 2 || !slices.Contains(keys, string(f[0])) {
@@ -192,15 +229,14 @@ func sumMemoryStat(dir string, keys ...string) (uint64, error) {
 		}
 		v, err := strconv.ParseUint(string(f[1]), 10, 64)
 		if err != nil {
-			return 0, fmt.Errorf("parsing %s in %q: %w", f[0], path, err)
+			return nil, fmt.Errorf("parsing %s in %q: %w", f[0], path, err)
 		}
-		sum += v
-		anon = anon || string(f[0]) == "anon"
+		stats[string(f[0])] = v
 	}
-	if !anon {
-		return 0, fmt.Errorf("no anon in %q", path)
+	if _, ok := stats["anon"]; !ok {
+		return nil, fmt.Errorf("no anon in %q", path)
 	}
-	return sum, nil
+	return stats, nil
 }
 
 // memoryStall is memory.pressure's some total: microseconds during which at

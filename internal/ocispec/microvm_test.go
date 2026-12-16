@@ -17,6 +17,7 @@ package ocispec
 import (
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -303,5 +304,70 @@ func TestShapeMicroVM_SystemMounts(t *testing.T) {
 		if got := mountFor(t, spec, want.Destination); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s after ShapeMicroVM =\n%+v\nwant\n%+v", want.Destination, got, want)
 		}
+	}
+}
+
+// A privileged container gets the whole guest: every capability and device,
+// no masks, and writable /sys and cgroups.
+func TestShapeMicroVM_Privileged(t *testing.T) {
+	spec := Build(parityOptions)
+	if err := ShapeMicroVM(spec, MicroVMOptions{ActorDirs: parityActorDirs, ContainerName: "app", Privileged: true}); err != nil {
+		t.Fatalf("ShapeMicroVM() = %v", err)
+	}
+	if got := len(spec.Process.Capabilities.Bounding); got != 41 {
+		t.Errorf("bounding capabilities = %d, want 41", got)
+	}
+	if !slices.Equal(spec.Process.Capabilities.Effective, allCapabilities) {
+		t.Errorf("effective capabilities = %v, want all", spec.Process.Capabilities.Effective)
+	}
+	if got := spec.Process.Capabilities.Inheritable; len(got) != 0 {
+		t.Errorf("inheritable capabilities = %v, want empty (CVE-2022-24769)", got)
+	}
+	if len(spec.Linux.MaskedPaths) != 0 || len(spec.Linux.ReadonlyPaths) != 0 {
+		t.Errorf("MaskedPaths = %v, ReadonlyPaths = %v, want both empty", spec.Linux.MaskedPaths, spec.Linux.ReadonlyPaths)
+	}
+	for _, m := range spec.Mounts {
+		if slices.Contains(guestMaskedDirPaths(runtime.GOARCH), m.Destination) {
+			t.Errorf("mount over masked directory %s, want none", m.Destination)
+		}
+		if m.Destination == "/sys" && slices.Contains(m.Options, "ro") {
+			t.Errorf("/sys options = %v, want writable", m.Options)
+		}
+	}
+	if !slices.ContainsFunc(spec.Mounts, func(m specs.Mount) bool { return m.Destination == "/sys/fs/cgroup" && m.Type == "cgroup2" }) {
+		t.Error("no cgroup2 mount at /sys/fs/cgroup")
+	}
+	for _, path := range []string{"/dev/net/tun", "/dev/fuse"} {
+		if !slices.ContainsFunc(spec.Linux.Devices, func(d specs.LinuxDevice) bool { return d.Path == path }) {
+			t.Errorf("Linux.Devices = %+v, want %s", spec.Linux.Devices, path)
+		}
+	}
+	if want := []specs.LinuxDeviceCgroup{{Allow: true, Access: "rwm"}}; !reflect.DeepEqual(spec.Linux.Resources.Devices, want) {
+		t.Errorf("device cgroup = %+v, want %+v", spec.Linux.Resources.Devices, want)
+	}
+}
+
+func TestCheckAndRejectPrivileged(t *testing.T) {
+	ctr := func(name string, privileged bool) *ateworkerpb.Container {
+		return &ateworkerpb.Container{Name: name, ContainerSpec: &ateworkerpb.ContainerSpec{Privileged: privileged}}
+	}
+	for _, tc := range []struct {
+		name                  string
+		containers            []*ateworkerpb.Container
+		wantCheck, wantReject bool
+	}{
+		{name: "one plain container", containers: []*ateworkerpb.Container{ctr("a", false)}},
+		{name: "two plain containers", containers: []*ateworkerpb.Container{ctr("a", false), ctr("b", false)}},
+		{name: "one privileged container", containers: []*ateworkerpb.Container{ctr("a", true)}, wantReject: true},
+		{name: "privileged with a sidecar", containers: []*ateworkerpb.Container{ctr("a", true), ctr("b", false)}, wantCheck: true, wantReject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := CheckPrivileged(tc.containers); (err != nil) != tc.wantCheck {
+				t.Errorf("CheckPrivileged() = %v, want error %v", err, tc.wantCheck)
+			}
+			if err := RejectPrivileged(tc.containers); (err != nil) != tc.wantReject {
+				t.Errorf("RejectPrivileged() = %v, want error %v", err, tc.wantReject)
+			}
+		})
 	}
 }

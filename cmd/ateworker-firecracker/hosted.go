@@ -109,6 +109,9 @@ func (s *AteWorkerService) cleanupSandboxState(ctx context.Context, actorUID str
 		slog.WarnContext(ctx, "Failed to kill the actor's leftover processes", slog.Any("err", killErr))
 	}
 	cancel()
+	if err := teardownActorJails(actorUID); err != nil {
+		slog.WarnContext(ctx, "Failed to remove the actor's jail", slog.Any("err", err))
+	}
 	kata.CleanupSandboxDirs(ctx, actorUID)
 	// Only fall back to scanning /proc when O(1) cgroup.kill is unavailable or failed.
 	if killErr != nil || !s.cgroupKillAvailable {

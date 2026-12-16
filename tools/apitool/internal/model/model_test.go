@@ -342,6 +342,7 @@ func TestBuild_Annotations(t *testing.T) {
 		"ActorTemplate.golden_egress_policy":            {Name: "GoldenEgressPolicy"},
 		"HttpsRule.tls_effects":                         {Name: "EgressClientCertificates"},
 		"MintActorJwtRequest.client_certificate_sha256": {Name: "EgressClientCertificates"},
+		"SecurityContext.privileged":                    {Name: "PrivilegedContainers"},
 		"SnapshotConfig.storage_location":               {Name: "PerTemplateSnapshotLocation"},
 		"Volume.external":                               {Name: "ExternalVolumes"},
 	}

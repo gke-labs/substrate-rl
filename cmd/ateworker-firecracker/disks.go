@@ -775,3 +775,12 @@ func verifyDiskImages(checkpointDir string, images []lowerImage, imgVols []image
 	}
 	return nil
 }
+
+// drivePaths returns the host files of the actor's drives.
+func (d *actorDisks) drivePaths() []string {
+	var out []string
+	for _, drv := range d.fcDrives() {
+		out = append(out, drv.PathOnHost)
+	}
+	return out
+}

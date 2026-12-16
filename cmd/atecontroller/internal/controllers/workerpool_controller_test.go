@@ -580,7 +580,7 @@ func TestWorkerPoolCapabilitiesRepairDrift(t *testing.T) {
 			// Apply synchronously so failure reports the surviving capabilities
 			// rather than timing out waiting for background reconciliation.
 			r := &WorkerPoolReconciler{Client: k8sClient}
-			if err := r.applyDeployment(ctx, wp); err != nil {
+			if err := r.applyDeployment(ctx, wp, false); err != nil {
 				t.Fatal(err)
 			}
 			dep, err := getDeployment(ctx, wp)

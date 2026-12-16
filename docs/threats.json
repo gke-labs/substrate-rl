@@ -117,7 +117,7 @@
     "threat": "Malicious actor gains access to the underlying node or other actors via container breakout (Linux local privilege escalation)",
     "mitigating_invariants": "Actors are always sandboxed using a hardened sandbox solution like gvisor or microvm. Traditional containers are not a secure sandbox.",
     "suggested_concrete_mitigations": "gVisor or microVM sandboxes. Defense in depth around the sandbox runtime: user namespace, pivot_root, seccomp, minimal capabilities. Low-privilege sidecars. Control sandbox lifecycle from outside the sandbox.",
-    "notes": ""
+    "notes": "A [privileged container](security.md#privileged-containers) (preview, micro-VM only) removes the in-guest layers on purpose: root in it is root in the guest, and the micro-VM, the VMM (jailed on Firecracker when configured) and host-side egress remain."
   },
   {
     "threat_id": "T-16",

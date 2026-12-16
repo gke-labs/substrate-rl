@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sync/atomic"
@@ -78,6 +79,10 @@ type runningActor struct {
 	guestAgent            *kata.AgentClient
 	workloadIDs           []string
 	stopSysInfo           func()
+	// snapshotStage and jailUID are set when the VMM is jailed: it writes
+	// snapshots into snapshotStage, owned by jailUID.
+	snapshotStage string
+	jailUID       int
 }
 
 func (ra *runningActor) stopSystemInfo() {
@@ -154,6 +159,7 @@ func launchFirecracker(
 	selfExe, fcBinary, actorUID string,
 	actorNetNS netns.Handle,
 	procAttr *syscall.SysProcAttr,
+	jail *jailLaunch,
 ) (*child.Process, *fc.Client, string, error) {
 	vmDir := kata.VMDir(actorUID)
 	if err := os.MkdirAll(vmDir, 0o700); err != nil {
@@ -168,7 +174,17 @@ func launchFirecracker(
 	}
 	// Keep actorUID in argv (--id and --api-sock) so sandboxkill tests match the VMM process.
 	args := []string{"--api-sock", apiSocket, "--id", actorUID, "--level", "Warning"}
-	cmd, cleanup, err := fc.CommandInNetNS(selfExe, fcBinary, args, actorNetNS, procAttr)
+	var cmd *exec.Cmd
+	var cleanup func()
+	var err error
+	if jail != nil {
+		if err := prepareJail(fcBinary, actorUID, jail.uid, jail.spec); err != nil {
+			return nil, nil, "", fmt.Errorf("preparing jail: %w", err)
+		}
+		cmd, cleanup, err = commandInJail(jail.jailer, fcBinary, actorUID, jail.uid, args, actorNetNS, procAttr)
+	} else {
+		cmd, cleanup, err = fc.CommandInNetNS(selfExe, fcBinary, args, actorNetNS, procAttr)
+	}
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -211,11 +227,19 @@ func waitFCAPISocket(ctx context.Context, proc *child.Process, apiSocket, consol
 // snapshotFirecrackerVM writes a Diff snapshot on the first attempt and switches to Full on retries
 // because Firecracker clears its dirty-page bitmap on every /snapshot/create call.
 func snapshotFirecrackerVM(ctx context.Context, client *fc.Client, ra *runningActor, checkpointDir, stagingDir string) error {
+	if ra != nil && ra.snapshotStage != "" {
+		stagingDir = ra.snapshotStage
+	}
 	stage, cleanup, err := resolveSnapshotStage(checkpointDir, stagingDir)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
+	if ra != nil && ra.snapshotStage != "" {
+		if err := os.Chown(stage, ra.jailUID, jailGID); err != nil {
+			return fmt.Errorf("giving the snapshot stage to the jail: %w", err)
+		}
+	}
 
 	full, take := chooseSnapshotFn(client, ra)
 	if err := take(ctx, filepath.Join(stage, vmStateFile), filepath.Join(stage, memoryRangesFile)); err != nil {
