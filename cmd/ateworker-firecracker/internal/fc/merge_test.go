@@ -231,3 +231,53 @@ func TestMergeDeltaIntoBasePunchesZeroOverrideBlocks(t *testing.T) {
 		t.Error("page 63 did not preserve base data")
 	}
 }
+
+func TestWriteOrPunchExtentUnalignedPrefixPunchesFollowingZeroBlocks(t *testing.T) {
+	dir := t.TempDir()
+	const pages = 64
+	path := filepath.Join(dir, "dst")
+
+	// Start with 64 non-zero pages so allocated blocks are measurable.
+	initial := bytes.Repeat([]byte("X"), pages*4096)
+	if err := os.WriteFile(path, initial, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := fileBlocks(t, path)
+
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	// Write an extent starting at an unaligned offset (100):
+	//   [100, 4096):     non-zero prefix ('Y')
+	//   [4096, 63*4096): 62 aligned zero pages (must be hole-punched)
+	//   [63*4096, 63*4096+500): non-zero tail ('Z')
+	const startOff = 100
+	prefixLen := 4096 - startOff
+	zeroLen := 62 * 4096
+	tailLen := 500
+	p := make([]byte, prefixLen+zeroLen+tailLen)
+	copy(p[:prefixLen], bytes.Repeat([]byte("Y"), prefixLen))
+	copy(p[prefixLen+zeroLen:], bytes.Repeat([]byte("Z"), tailLen))
+
+	canPunch := true
+	if err := writeOrPunchExtent(f, int(f.Fd()), p, startOff, &canPunch); err != nil {
+		t.Fatalf("writeOrPunchExtent: %v", err)
+	}
+	after := fileBlocks(t, path)
+	if after >= before {
+		t.Errorf("expected allocated blocks to drop after unaligned writeOrPunchExtent: before=%d after=%d", before, after)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append([]byte(nil), initial...)
+	copy(want[startOff:], p)
+	if !bytes.Equal(got, want) {
+		t.Fatal("content mismatch after unaligned writeOrPunchExtent")
+	}
+}

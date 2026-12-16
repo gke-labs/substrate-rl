@@ -161,10 +161,30 @@ func PunchZeroPages(ctx context.Context, path string) error {
 	return closeF()
 }
 
+// punchHole releases the allocated blocks for [off, off+length) while keeping
+// the file's logical size unchanged, retrying if interrupted by a signal
+// (such as Go async preemption).
+func punchHole(fd int, off, length int64) error {
+	for {
+		err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, length)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
 func punchZeroExtent(ctx context.Context, f *os.File, fd int, ds, de int64, buf []byte) error {
 	for pos := ds; pos < de; {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Align to the next sparseBlock boundary so hole punches only cover
+		// full aligned blocks and ReadAt chunks stay block-aligned.
+		if rem := pos % sparseBlock; rem != 0 {
+			pos += sparseBlock - rem
+			if pos >= de {
+				return nil
+			}
 		}
 		n := min(int64(len(buf)), de-pos)
 		if _, err := f.ReadAt(buf[:n], pos); err != nil {
@@ -179,7 +199,7 @@ func punchZeroExtent(ctx context.Context, f *os.File, fd int, ds, de int64, buf 
 			for end+sparseBlock <= n && allZero(buf[end:end+sparseBlock]) {
 				end += sparseBlock
 			}
-			if err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, pos+i, end-i); err != nil {
+			if err := punchHole(fd, pos+i, end-i); err != nil {
 				return err
 			}
 			i = end
@@ -238,7 +258,7 @@ func writeOrPunchExtent(dst *os.File, dfd int, p []byte, off int64, canPunch *bo
 			for end+sparseBlock <= len(p) && allZero(p[end:end+sparseBlock]) {
 				end += sparseBlock
 			}
-			err := unix.Fallocate(dfd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off+int64(i), int64(end-i))
+			err := punchHole(dfd, off+int64(i), int64(end-i))
 			if err == nil {
 				i = end
 				continue
@@ -248,7 +268,14 @@ func writeOrPunchExtent(dst *os.File, dfd int, p []byte, off int64, canPunch *bo
 			}
 			*canPunch = false
 		}
-		end := min(i+sparseBlock, len(p))
+		// Align the first step to the next sparseBlock boundary so an
+		// unaligned prefix does not prevent punching aligned zero pages later
+		// in p.
+		step := sparseBlock
+		if rem := (off + int64(i)) % sparseBlock; rem != 0 {
+			step = int(sparseBlock - rem)
+		}
+		end := min(i+step, len(p))
 		for end < len(p) {
 			if *canPunch && (off+int64(end))%sparseBlock == 0 && end+sparseBlock <= len(p) && allZero(p[end:end+sparseBlock]) {
 				break
