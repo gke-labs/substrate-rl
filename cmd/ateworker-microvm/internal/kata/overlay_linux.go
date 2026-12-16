@@ -146,8 +146,9 @@ func virtiofsdArgs(o VirtiofsdOptions) []string {
 		// references an inode with no findable path, such as a live-rewritten
 		// trust bundle. guest-error returns EIO on those inodes instead.
 		"--migration-on-error", "guest-error",
-		// The worker does not grant MKNOD (workerMicroVMCapabilities), and
-		// virtiofsd exits at startup if its child set requests it.
+		// Cloud Hypervisor workers don't get MKNOD (workerMicroVMCapabilities;
+		// only Firecracker pools with the jailer do), and virtiofsd exits at
+		// startup if its child set requests it.
 		"--modcaps=-mknod",
 	}
 }

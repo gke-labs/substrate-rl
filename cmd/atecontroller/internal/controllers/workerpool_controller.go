@@ -179,20 +179,27 @@ func (r *WorkerPoolReconciler) reconcileWorkerPool(ctx context.Context, wp *atev
 		}
 		existing = nil
 	}
-	// Worker pods take nothing from the SandboxConfig, so an existing
-	// Deployment is applied first. A SandboxConfig error never holds back a
-	// scale.
+	var list atev1.SandboxConfigList
+	listErr := r.List(ctx, &list)
+	configs := list.Items
+
+	// Worker pods take nothing else from the SandboxConfig, so an existing
+	// Deployment is applied first. Only whether the pool uses the jailer
+	// comes from the config it already uses; when the configs can't be read,
+	// the Deployment keeps the jailer capabilities it has. A SandboxConfig
+	// error never holds back a scale.
 	if existing != nil {
-		if err := r.applyDeployment(ctx, wp); err != nil {
+		jailer := deploymentHasJailerCapabilities(existing)
+		if listErr == nil {
+			jailer = sandboxConfigsUseJailer(wp.Status.SandboxClasses, configs)
+		}
+		if err := r.applyDeployment(ctx, wp, jailer); err != nil {
 			return err
 		}
 	}
-
-	var list atev1.SandboxConfigList
-	if err := r.List(ctx, &list); err != nil {
-		return fmt.Errorf("failed to list SandboxConfigs: %w", err)
+	if listErr != nil {
+		return fmt.Errorf("failed to list SandboxConfigs: %w", listErr)
 	}
-	configs := list.Items
 
 	classes, _ := resolveSandboxClasses(wp, configs)
 	if err := protectSandboxConfigs(ctx, r.Client, classes, configs); err != nil {
@@ -216,7 +223,7 @@ func (r *WorkerPoolReconciler) reconcileWorkerPool(ctx context.Context, wp *atev
 	// A pool without a Deployment gets one only once every sandbox class has
 	// a config.
 	if existing == nil && everyClassHasConfig(classes) {
-		return r.applyDeployment(ctx, wp)
+		return r.applyDeployment(ctx, wp, sandboxConfigsUseJailer(classes, configs))
 	}
 	return nil
 }
@@ -334,7 +341,7 @@ func (r *WorkerPoolReconciler) recordSandboxConfigEvents(wp *atev1.WorkerPool, p
 	}
 }
 
-func (r *WorkerPoolReconciler) applyDeployment(ctx context.Context, wp *atev1.WorkerPool) error {
+func (r *WorkerPoolReconciler) applyDeployment(ctx context.Context, wp *atev1.WorkerPool, jailer bool) error {
 	if wp.Spec.Template == nil || wp.Spec.Template.ServiceAccountName == nil {
 		if err := r.applyWorkerServiceAccount(ctx, wp.Namespace); err != nil {
 			return err
@@ -349,7 +356,7 @@ func (r *WorkerPoolReconciler) applyDeployment(ctx context.Context, wp *atev1.Wo
 		LogsExporter:         r.OTelLogsExporter,
 		TracesExporter:       r.OTelTracesExporter,
 		MetricsExporter:      r.OTelMetricsExporter,
-	}, r.WorkerPprof, r.SystemNamespace, r.AteletServiceAccount, r.RouterServiceAccount, r.DNSEgressPolicy, r.PreviewGates)
+	}, r.WorkerPprof, r.SystemNamespace, r.AteletServiceAccount, r.RouterServiceAccount, r.DNSEgressPolicy, r.PreviewGates, withJailer(jailer))
 	applyGPUWorkerSettings(depAC, wp, r.PreviewGates, r.NvidiaDriverRoot)
 	if err := r.Apply(ctx, depAC, client.FieldOwner(workerPoolFieldOwner), client.ForceOwnership); err != nil {
 		return fmt.Errorf("failed to apply Deployment: %w", err)

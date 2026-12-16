@@ -228,7 +228,10 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		return err
 	}
 	defer leaf.Close()
-	jail := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), rootfsUpperDir(p.actorDirs), p.assetPaths[assetKernel], image, restoreDir, disks.drivePaths())
+	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), rootfsUpperDir(p.actorDirs), p.assetPaths[assetKernel], image, restoreDir, disks.drivePaths())
+	if err != nil {
+		return err
+	}
 	tapUID, tapGID := jail.owner(p.actorUID)
 	if err := setupActorTap(ctx, s.sandboxNetNS(p.actorUID), tapUID, tapGID); err != nil {
 		return fmt.Errorf("while building restore tap: %w", err)
@@ -274,7 +277,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 
 	ra := &runningActor{
 		snapshotStage:         p.jailSnapshotStage(),
-		jailUID:               int(jailUID(p.actorUID)),
+		jailUID:               jailUIDInt(p.actorUID),
 		executionUID:          p.executionUID,
 		fcProc:                fcProc,
 		apiSocket:             apiSocket,

@@ -277,7 +277,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 
 	ra := &runningActor{
 		snapshotStage: p.jailSnapshotStage(),
-		jailUID:       int(jailUID(p.actorUID)),
+		jailUID:       jailUIDInt(p.actorUID),
 		executionUID:  p.executionUID,
 		fcProc:        fcProc,
 		apiSocket:     apiSocket,
@@ -302,7 +302,10 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 		return nil, "", nil, err
 	}
 	defer leaf.Close()
-	jail := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), rootfsUpperDir(p.actorDirs), kernel, image, "", disks.drivePaths())
+	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), rootfsUpperDir(p.actorDirs), kernel, image, "", disks.drivePaths())
+	if err != nil {
+		return nil, "", nil, err
+	}
 	tapUID, tapGID := jail.owner(p.actorUID)
 	if err := setupActorTap(ctx, s.sandboxNetNS(p.actorUID), tapUID, tapGID); err != nil {
 		return nil, "", nil, fmt.Errorf("while building tap: %w", err)

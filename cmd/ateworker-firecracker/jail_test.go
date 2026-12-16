@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -28,29 +29,75 @@ import (
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/kata"
 )
 
-func TestJailUIDIsStableAndInRange(t *testing.T) {
-	a, b := jailUID("actor-a"), jailUID("actor-b")
-	if a != jailUID("actor-a") {
-		t.Error("jailUID is not deterministic")
+// useTempJailState points the jail uid registry at a temp dir and makes the
+// worker look like it holds the jailer capabilities.
+func useTempJailState(t *testing.T, capEff string) {
+	t.Helper()
+	oldDir, oldRead := jailUIDDir, readProcStatus
+	jailUIDDir = t.TempDir()
+	readProcStatus = func() ([]byte, error) { return []byte("Name:\tw\nCapEff:\t" + capEff + "\n"), nil }
+	t.Cleanup(func() { jailUIDDir, readProcStatus = oldDir, oldRead })
+}
+
+func TestClaimJailUIDIsUniqueStableAndInRange(t *testing.T) {
+	useTempJailState(t, "000001ffffffffff")
+	a, err := claimJailUID("actor-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := claimJailUID("actor-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := claimJailUID("actor-a"); again != a {
+		t.Errorf("claimJailUID(actor-a) = %d then %d, want the same uid", a, again)
 	}
 	for _, u := range []uint32{a, b} {
 		if u < jailUIDBase || u >= jailUIDBase+jailUIDRange {
-			t.Errorf("jailUID = %d, want in [%d, %d)", u, jailUIDBase, jailUIDBase+jailUIDRange)
+			t.Errorf("jail uid = %d, want in [%d, %d)", u, jailUIDBase, jailUIDBase+jailUIDRange)
 		}
 	}
 	if a == b {
-		t.Errorf("jailUID(actor-a) == jailUID(actor-b) == %d", a)
+		t.Errorf("actor-a and actor-b both hold jail uid %d", a)
+	}
+	// A uid another actor holds is skipped, even when the hash lands on it.
+	if err := releaseJailUID("actor-b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := jailUID("actor-b"); ok {
+		t.Error("actor-b still holds a uid after release")
+	}
+	if err := os.WriteFile(filepath.Join(jailUIDDir, "uids", strconv.FormatUint(uint64(b), 10)), []byte("someone-else"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := claimJailUID("actor-b"); err != nil || c == b || c == a {
+		t.Errorf("claimJailUID(actor-b) = %d, %v, want a free uid other than %d and %d", c, err, a, b)
+	}
+}
+
+func TestCheckJailerCapabilities(t *testing.T) {
+	status := func(eff string) []byte { return []byte("Name:\tw\nCapEff:\t" + eff + "\n") }
+	if err := checkJailerCapabilities(status("000001ffffffffff")); err != nil {
+		t.Errorf("full set: %v", err)
+	}
+	// The micro-VM worker's capabilities without MKNOD, SYS_CHROOT and KILL.
+	err := checkJailerCapabilities(status("00000000002000db"))
+	if err == nil || !strings.Contains(err.Error(), "CAP_MKNOD") || !strings.Contains(err.Error(), "CAP_SYS_CHROOT") {
+		t.Errorf("missing jailer capabilities: %v, want an error naming them", err)
+	}
+	if err := checkJailerCapabilities([]byte("Name:\tw\n")); err == nil {
+		t.Error("no CapEff: want an error")
 	}
 }
 
 func TestJailerArgs(t *testing.T) {
-	got := jailerArgs("/a/sandbox-assets/firecracker", "uid-1", "/proc/7/fd/9", []string{"--api-sock", "/run/vc/vm/uid-1/fc-api.sock", "--id", "uid-1", "--level", "Warning"})
+	got := jailerArgs("/a/sandbox-assets/firecracker", "uid-1", 1073741830, "/proc/7/fd/9", []string{"--api-sock", "/run/vc/vm/uid-1/fc-api.sock", "--id", "uid-1", "--level", "Warning"})
 	sep := slices.Index(got, "--")
 	if sep < 0 || !slices.Equal(got[sep+1:], []string{"--api-sock", "/run/vc/vm/uid-1/fc-api.sock", "--level", "Warning"}) {
 		t.Fatalf("jailerArgs = %v, want the Firecracker args after --, without --id", got)
 	}
 	flags := strings.Join(got[:sep], " ")
-	for _, want := range []string{"--id uid-1", "--exec-file /a/sandbox-assets/firecracker", "--gid 990000", "--chroot-base-dir " + jailBaseDir, "--netns /proc/7/fd/9"} {
+	for _, want := range []string{"--id uid-1", "--exec-file /a/sandbox-assets/firecracker", "--uid 1073741830", "--gid 990000", "--chroot-base-dir " + jailBaseDir, "--netns /proc/7/fd/9"} {
 		if !strings.Contains(flags, want) {
 			t.Errorf("jailer flags %q lack %q", flags, want)
 		}
@@ -90,12 +137,16 @@ func TestParseMountsUnder(t *testing.T) {
 }
 
 func TestNewJailLaunch(t *testing.T) {
-	if newJailLaunch("", "u", "/actors/u", "/actors/u/rootfs-upper", "k", "i", "", nil) != nil {
-		t.Error("newJailLaunch without a jailer is not nil")
+	useTempJailState(t, "000001ffffffffff")
+	if j, err := newJailLaunch("", "u", "/actors/u", "/actors/u/rootfs-upper", "k", "i", "", nil); j != nil || err != nil {
+		t.Errorf("newJailLaunch without a jailer = %v, %v, want nil, nil", j, err)
 	}
-	j := newJailLaunch("/actors/u/sandbox-assets/jailer", "u", "/actors/u", "/actors/u/rootfs-upper",
+	j, err := newJailLaunch("/actors/u/sandbox-assets/jailer", "u", "/actors/u", "/actors/u/rootfs-upper",
 		"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore",
 		[]string{"/actors/u/rootfs-upper/upper.ext4", "/cache/vmdk/abc/image.vmdk"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{kata.VMDir("u"), "/actors/u/rootfs-upper", snapshotStageDir("/actors/u")} {
 		if !slices.Contains(j.spec.rw, want) {
 			t.Errorf("rw = %v, want %s", j.spec.rw, want)
@@ -109,8 +160,12 @@ func TestNewJailLaunch(t *testing.T) {
 	if slices.Contains(j.spec.ro, "/actors/u/rootfs-upper") {
 		t.Errorf("ro = %v binds a drive already under rw", j.spec.ro)
 	}
-	if uid, gid := j.owner("u"); uid != int(jailUID("u")) || gid != jailGID {
+	if uid, gid := j.owner("u"); uid != jailUIDInt("u") || uid == 0 || gid != jailGID {
 		t.Errorf("owner = %d:%d, want the jail's", uid, gid)
+	}
+	readProcStatus = func() ([]byte, error) { return []byte("CapEff:\t00000000002000db\n"), nil }
+	if _, err := newJailLaunch("/actors/v/sandbox-assets/jailer", "v", "/actors/v", "/actors/v/rootfs-upper", "k", "i", "", nil); err == nil {
+		t.Error("newJailLaunch without the jailer capabilities: want an error")
 	}
 }
 
@@ -126,7 +181,7 @@ func TestReclaimFromJail(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Chown(disk, int(jailUID("a")), jailGID); err != nil {
+	if err := os.Chown(disk, jailUIDBase+1, jailGID); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chown(shared, 0, jailGID); err != nil {

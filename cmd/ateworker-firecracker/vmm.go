@@ -177,10 +177,10 @@ func launchFirecracker(
 	var cleanup func()
 	var err error
 	if jail != nil {
-		if err := prepareJail(fcBinary, actorUID, jail.spec); err != nil {
+		if err := prepareJail(fcBinary, actorUID, jail.uid, jail.spec); err != nil {
 			return nil, nil, "", fmt.Errorf("preparing jail: %w", err)
 		}
-		cmd, cleanup, err = commandInJail(jail.jailer, fcBinary, actorUID, args, actorNetNS, procAttr)
+		cmd, cleanup, err = commandInJail(jail.jailer, fcBinary, actorUID, jail.uid, args, actorNetNS, procAttr)
 	} else {
 		cmd, cleanup, err = fc.CommandInNetNS(selfExe, fcBinary, args, actorNetNS, procAttr)
 	}

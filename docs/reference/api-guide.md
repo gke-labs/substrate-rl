@@ -62,10 +62,10 @@ permissions described in [Security](../security/security.md).
 
 | Capability | `gvisor` | `microvm` |
 | --- | --- | --- |
-| `SYS_CHROOT`, `SYS_PTRACE` | Not granted; runsc's sandbox user namespace supplies its own | Not granted |
+| `SYS_CHROOT`, `SYS_PTRACE` | Not granted; runsc's sandbox user namespace supplies its own | Not granted, except `SYS_CHROOT` for a Firecracker pool whose SandboxConfig has a `jailer` asset: the jailer pivots each VMM into its chroot |
 | `SETPCAP` | Not granted | Retained so virtiofsd's serving child can drop its bounding set (`PR_CAPBSET_DROP` needs `CAP_SETPCAP`) |
 | `CHOWN`, `FOWNER` | Retained for worker filesystem ownership and mode operations | Same; also used by virtiofsd for guest filesystem operations |
-| `MKNOD` | Not granted; since Linux 5.8, 0:0 overlay whiteouts do not require it | Not granted; virtiofsd drops it with `--modcaps=-mknod` |
+| `MKNOD` | Not granted; since Linux 5.8, 0:0 overlay whiteouts do not require it | Not granted; virtiofsd drops it with `--modcaps=-mknod`. A Firecracker pool with the `jailer` asset gets it, and `KILL`, so the jailer can create `/dev/kvm` and `/dev/net/tun` in each chroot and the worker can stop a VMM that runs as its own uid |
 | `DAC_READ_SEARCH` | Not granted | Not granted; virtiofsd runs with file handles off (`--inode-file-handles=never`) and needs it only to open them |
 | `FSETID` | Not granted | Retained for virtiofsd's setgid-file behavior |
 | `NET_RAW` | Needed to open the sandbox's raw socket | Not granted |
