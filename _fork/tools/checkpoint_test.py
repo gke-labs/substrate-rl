@@ -1385,6 +1385,94 @@ class CheckpointTest(unittest.TestCase):
             raw_json = wf_match.group(2) if wf_match.group(2) is not None else wf_match.group(3)
             self.assertEqual(set(json.loads(raw_json)), py_bots, f"METADATA_EXEMPT_BOTS mismatch in {wf}")
 
+    def test_consecutive_checkpoints_preserve_prior_reports(self):
+        repo = self.repo
+        repo.git("checkout", "-q", "substrate-1.0")
+        repo.write(LEDGER, self._link_only_ledger(repo))
+        repo.git("add", LEDGER)
+        repo.git("commit", "-q", "--amend", "--no-edit")
+
+        # Checkpoint 1: seal a checkpoint commit containing the ledger and its first report.
+        status, out = repo.helper("plan", "--version-branch", "substrate-1.0", "--dev", "substrate-1.0")
+        self.assertEqual(status, 0, out)
+        self.assertEqual(repo.helper("regroup", "--branch", "preview-cp1")[0], 0)
+        status, out = repo.helper("report", "--date", "2026-07-01")
+        self.assertEqual(status, 0, out)
+        first_report = "_fork/checkpoints/2026-07-01-substrate-1.0.md"
+        first_report_text = repo.read(first_report)
+        status, out = repo.helper("seal")
+        self.assertEqual(status, 0, out)
+        cp1_tip = repo.git("rev-parse", "HEAD")
+
+        # Promote substrate-1.0 to Checkpoint 1 and land a new PR on dev above it.
+        repo.git("branch", "-f", "substrate-1.0", cp1_tip)
+        repo.git("checkout", "-q", "-b", "dev-cp2", cp1_tip)
+        repo.commit("feature H: after checkpoint 1 (#41)", {"h.txt": "h\n"})
+        dev_cp2 = repo.git("rev-parse", "dev-cp2")
+
+        prs_path = os.path.join(repo.path, ".git", "cp2-prs.json")
+        with open(prs_path, "w") as f:
+            json.dump({
+                "repo": "example/fork",
+                "prs": {
+                    "41": {
+                        "number": 41,
+                        "title": "feature H: after checkpoint 1",
+                        "body": "## Fork Ledger Metadata (Required)\n- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** Added after CP1\n",
+                        "author": "helen",
+                        "merged_at": "2026-07-05T00:00:00Z",
+                        "created_at": "2026-07-05T00:00:00Z",
+                        "labels": ["checkpoint/pending"],
+                        "base_ref": "dev",
+                        "state": "MERGED",
+                    }
+                },
+                "pending_labeled": [41],
+            }, f)
+
+        # Checkpoint 2: plan must not flag SUSPICIOUS on CP1's report, regroup must pass
+        # tree_check, and seal must carry forward CP1's report alongside CP2's report.
+        status, out = repo.helper(
+            "plan", "--version-branch", "substrate-1.0", "--dev", dev_cp2, "--prs", prs_path
+        )
+        self.assertEqual(status, 0, out)
+        self.assertNotIn("SUSPICIOUS", out)
+        with open(repo.state_file("plan.json")) as f:
+            plan = json.load(f)
+        self.assertEqual(plan["suspicious"], [])
+
+        status, out = repo.helper("regroup", "--branch", "preview-cp2")
+        self.assertEqual(status, 0, out)
+        self.assertIn("every file except the ledger is the same as on dev", out)
+
+        status, out = repo.helper("report", "--date", "2026-07-08")
+        self.assertEqual(status, 0, out)
+        second_report = "_fork/checkpoints/2026-07-08-substrate-1.0.md"
+        status, out = repo.helper("seal")
+        self.assertEqual(status, 0, out)
+
+        self.assertEqual(repo.read(first_report), first_report_text)
+        self.assertTrue(os.path.exists(os.path.join(repo.path, second_report)))
+        cp2_touched = set(repo.git("diff", "--name-only", "HEAD~1", "HEAD").splitlines())
+        self.assertEqual(cp2_touched, {LEDGER, first_report, second_report})
+        status, out = repo.helper("verify-ledger", "--tidy", "--base", "v1.0")
+        self.assertEqual(status, 0, out)
+
+        # Checkpoint 3 against CP2 confirms multi-report carryover and that non-report files
+        # in a checkpoint commit still trigger SUSPICIOUS.
+        cp2_tip = repo.git("rev-parse", "HEAD")
+        repo.git("branch", "-f", "substrate-1.0", cp2_tip)
+        repo.git("checkout", "-q", "substrate-1.0")
+        repo.write("_fork/checkpoints/README.md", "stray edit in checkpoint commit\n")
+        repo.git("add", "_fork/checkpoints/README.md")
+        repo.git("commit", "-q", "--amend", "--no-edit")
+        status, out = repo.helper(
+            "plan", "--version-branch", "substrate-1.0", "--dev", "substrate-1.0"
+        )
+        self.assertEqual(status, 0, out)
+        self.assertIn("SUSPICIOUS", out)
+        self.assertIn("_fork/checkpoints/README.md", out)
+
 
 if __name__ == "__main__":
     unittest.main()

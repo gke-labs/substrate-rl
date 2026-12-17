@@ -583,6 +583,24 @@ REPORT_DIR = "checkpoints"
 REPORT_TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), REPORT_DIR, "TEMPLATE.md")
 REPORT_LINK = re.compile(r"\[report\]\((checkpoints/[\w.-]+\.md)\)")
 REPORT_STATUSES = ("draft", "in progress", "finalized")
+
+
+def is_checkpoint_report(path, ledger):
+    """Returns True when path is a generated checkpoint report next to ledger."""
+    parent = os.path.dirname(ledger).replace(os.sep, "/")
+    prefix = f"{parent}/{REPORT_DIR}/" if parent else f"{REPORT_DIR}/"
+    if not path.startswith(prefix):
+        return False
+    rel = path[len(prefix):]
+    return "/" not in rel and rel.endswith(".md") and rel not in ("README.md", "TEMPLATE.md")
+
+
+def checkpoint_reports(commit, ledger):
+    """Returns checkpoint report paths touched by a checkpoint commit."""
+    return [
+        path for path in git("diff", "--name-only", f"{commit}^", commit).splitlines()
+        if is_checkpoint_report(path, ledger)
+    ]
 REPORT_PROSE_COLS = {
     "Absorbed by upstream": (2, 3),
     "Dropped by decision": (2,),
@@ -1310,9 +1328,10 @@ def cmd_plan(args):
     stack, checkpoint = stack_commits(old_base, mark)
     suspicious = []
     touched = git("diff", "--name-only", f"{checkpoint}^", checkpoint).splitlines()
-    if touched != [ledger]:
-        suspicious.append(f"the checkpoint commit {short(checkpoint)} changes more than the ledger: "
-                          + ", ".join(touched[:5]))
+    unexpected = [path for path in touched if path != ledger and not is_checkpoint_report(path, ledger)]
+    if unexpected:
+        suspicious.append(f"the checkpoint commit {short(checkpoint)} changes more than the ledger and reports: "
+                          + ", ".join(unexpected[:5]))
     for name in (STACK_TABLE, "Base"):
         if section_body(mark_text, name) != section_body(dev_text, name):
             suspicious.append(f"a commit on dev changed '## {name}', which only a checkpoint writes; "
@@ -1856,8 +1875,9 @@ def cmd_regroup(args):
     run, plan = state["regroup"], state["plan"]
     for commit, target in state["later"].items():
         run["map"][commit] = run["map"].get(target) if target else None
+    prior_reports = set(checkpoint_reports(plan["checkpoint"], plan["ledger"]))
     differ = [path for path in git("diff", "--name-only", plan["dev"], "HEAD").splitlines()
-              if path != plan["ledger"]]
+              if path != plan["ledger"] and path not in prior_reports]
     state["tree_check"] = ("identical except the ledger" if not differ
                            else f"{len(differ)} files differ: " + ", ".join(differ[:10]))
     save_state(state)
@@ -2651,9 +2671,15 @@ def cmd_seal(args):
             words = words.replace(f"`{old[:SHORT_LEN]}`", f"`{new[:SHORT_LEN]}`")
         with open(report, "w") as f:
             f.write(words)
+    restored = [
+        prev for prev in checkpoint_reports(plan["checkpoint"], ledger)
+        if prev != report and blob(plan["checkpoint"], prev) is not None
+    ]
+    if restored:
+        git("checkout", plan["checkpoint"], "--", *restored)
     with open(ledger, "w") as f:
         f.write(p["text"])
-    git("add", "--", ledger, report)
+    git("add", "--", ledger, report, *restored)
     with tempfile.NamedTemporaryFile("w", suffix=".msg", delete=False) as msg:
         msg.write(f"{CHECKPOINT_SUBJECT}{date}\n\nBase: {plan['new_base_name']} ({short(new_base)}).\n"
                   f"{len(p['out'])} rows in the ledger for {len(p['actual'])} commits.\nReport: {report}\n")
