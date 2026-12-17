@@ -563,3 +563,44 @@ func TestFlushGuestBeforeColdCheckpoint(t *testing.T) {
 		t.Error("expected DestroySandbox not to run after sync helper failure")
 	}
 }
+
+func TestFinalizeSnapshotFilesSparsifiesFirstDiffInPlace(t *testing.T) {
+	dir := t.TempDir()
+	memPath := filepath.Join(dir, memoryRangesFile)
+	buf := make([]byte, 64*4096)
+	copy(buf[:4096], bytes.Repeat([]byte("A"), 4096))
+	if err := os.WriteFile(memPath, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := mustStatBlocks(t, memPath)
+
+	// When merge=true, finalizeSnapshotFiles must leave explicit zero pages intact
+	// so mergeSnapshotDelta overwrites non-zero base pages before punching holes.
+	if err := finalizeSnapshotFiles(context.Background(), dir, dir, false, true); err != nil {
+		t.Fatalf("finalizeSnapshotFiles(merge=true): %v", err)
+	}
+	if got := mustStatBlocks(t, memPath); got != before {
+		t.Errorf("merge=true modified blocks prematurely: before=%d after=%d", before, got)
+	}
+
+	// When merge=false (first Diff snapshot with no base), zero pages must be punched.
+	if err := finalizeSnapshotFiles(context.Background(), dir, dir, false, false); err != nil {
+		t.Fatalf("finalizeSnapshotFiles(merge=false): %v", err)
+	}
+	if after := mustStatBlocks(t, memPath); after >= before {
+		t.Errorf("merge=false did not reclaim zero-page blocks: before=%d after=%d", before, after)
+	}
+	got, err := os.ReadFile(memPath)
+	if err != nil || !bytes.Equal(got, buf) {
+		t.Fatalf("memory-ranges content mismatch after sparsify: err=%v len=%d", err, len(got))
+	}
+}
+
+func mustStatBlocks(t *testing.T, path string) int64 {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Sys().(*syscall.Stat_t).Blocks
+}

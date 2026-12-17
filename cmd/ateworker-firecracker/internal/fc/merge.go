@@ -117,13 +117,177 @@ func overlayDataExtents(ctx context.Context, deltaFile, dstFile string) error {
 	closeDst := sync.OnceValue(dst.Close)
 	defer func() { _ = closeDst() }()
 
-	if _, err := copySparseRegions(ctx, d, dst); err != nil {
+	if err := overlaySparseRegions(ctx, d, dst); err != nil {
 		return err
 	}
 	if err := closeDst(); err != nil {
 		return err
 	}
 	return closeD()
+}
+
+// PunchZeroPages reclaims allocated filesystem blocks for all-zero 4 KiB pages
+// inside data extents of path in place via FALLOC_FL_PUNCH_HOLE, avoiding
+// temporary double-space copies on tmpfs. Returns unix.EOPNOTSUPP or
+// unix.ENOSYS if the filesystem does not support hole punching.
+func PunchZeroPages(ctx context.Context, path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	closeF := sync.OnceValue(f.Close)
+	defer func() { _ = closeF() }()
+
+	si, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := si.Size()
+	fd := int(f.Fd())
+	buf := make([]byte, 1<<20)
+	for off := int64(0); off < size; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ds, de, done, err := nextDataExtent(fd, off)
+		if err != nil || done {
+			return err
+		}
+		if err := punchZeroExtent(ctx, f, fd, ds, de, buf); err != nil {
+			return err
+		}
+		off = de
+	}
+	return closeF()
+}
+
+// punchHole releases the allocated blocks for [off, off+length) while keeping
+// the file's logical size unchanged, retrying if interrupted by a signal
+// (such as Go async preemption).
+func punchHole(fd int, off, length int64) error {
+	for {
+		err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, length)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func punchZeroExtent(ctx context.Context, f *os.File, fd int, ds, de int64, buf []byte) error {
+	for pos := ds; pos < de; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Align to the next sparseBlock boundary so hole punches only cover
+		// full aligned blocks and ReadAt chunks stay block-aligned.
+		if rem := pos % sparseBlock; rem != 0 {
+			pos += sparseBlock - rem
+			if pos >= de {
+				return nil
+			}
+		}
+		n := min(int64(len(buf)), de-pos)
+		if _, err := f.ReadAt(buf[:n], pos); err != nil {
+			return fmt.Errorf("reading data region: %w", err)
+		}
+		for i := int64(0); i+sparseBlock <= n; {
+			if !allZero(buf[i : i+sparseBlock]) {
+				i += sparseBlock
+				continue
+			}
+			end := i + sparseBlock
+			for end+sparseBlock <= n && allZero(buf[end:end+sparseBlock]) {
+				end += sparseBlock
+			}
+			if err := punchHole(fd, pos+i, end-i); err != nil {
+				return err
+			}
+			i = end
+		}
+		pos += n
+	}
+	return nil
+}
+
+// overlaySparseRegions copies data extents from delta onto dst while punching
+// holes for full 4 KiB all-zero pages so zeroed guest pages both overwrite
+// non-zero base pages and release allocated blocks on tmpfs/ext4.
+func overlaySparseRegions(ctx context.Context, src, dst *os.File) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	si, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	size := si.Size()
+	sfd := int(src.Fd())
+	dfd := int(dst.Fd())
+	buf := make([]byte, 1<<20)
+	canPunch := true
+	for off := int64(0); off < size; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ds, de, done, err := nextDataExtent(sfd, off)
+		if err != nil || done {
+			return err
+		}
+		for pos := ds; pos < de; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(int64(len(buf)), de-pos)
+			if _, err := src.ReadAt(buf[:n], pos); err != nil {
+				return fmt.Errorf("reading data region: %w", err)
+			}
+			if err := writeOrPunchExtent(dst, dfd, buf[:n], pos, &canPunch); err != nil {
+				return err
+			}
+			pos += n
+		}
+		off = de
+	}
+	return nil
+}
+
+func writeOrPunchExtent(dst *os.File, dfd int, p []byte, off int64, canPunch *bool) error {
+	for i := 0; i < len(p); {
+		if *canPunch && (off+int64(i))%sparseBlock == 0 && i+sparseBlock <= len(p) && allZero(p[i:i+sparseBlock]) {
+			end := i + sparseBlock
+			for end+sparseBlock <= len(p) && allZero(p[end:end+sparseBlock]) {
+				end += sparseBlock
+			}
+			err := punchHole(dfd, off+int64(i), int64(end-i))
+			if err == nil {
+				i = end
+				continue
+			}
+			if !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.ENOSYS) {
+				return err
+			}
+			*canPunch = false
+		}
+		// Align the first step to the next sparseBlock boundary so an
+		// unaligned prefix does not prevent punching aligned zero pages later
+		// in p.
+		step := sparseBlock
+		if rem := (off + int64(i)) % sparseBlock; rem != 0 {
+			step = int(sparseBlock - rem)
+		}
+		end := min(i+step, len(p))
+		for end < len(p) {
+			if *canPunch && (off+int64(end))%sparseBlock == 0 && end+sparseBlock <= len(p) && allZero(p[end:end+sparseBlock]) {
+				break
+			}
+			end = min(end+sparseBlock, len(p))
+		}
+		if _, err := dst.WriteAt(p[i:end], off+int64(i)); err != nil {
+			return err
+		}
+		i = end
+	}
+	return nil
 }
 
 // CopyExtents preserves explicit zero pages inside data extents so Diff deltas overwrite non-zero base pages.
