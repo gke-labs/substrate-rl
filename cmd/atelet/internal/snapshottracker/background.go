@@ -177,6 +177,9 @@ func (t *Tracker) Start() {
 			t.workersDone.Go(t.runReporter)
 		}
 	}
+	if t.store != nil && t.detachHighWatermark > 0 {
+		t.workersDone.Go(t.runSpacePressureMonitor)
+	}
 }
 
 // prunePreRebootLocalLocked deletes the actor's local snapshots and stops
