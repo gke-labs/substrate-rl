@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -138,6 +139,7 @@ var (
 	objectStorePluginSocket   = pflag.String("objectstore-plugin-socket", "/run/objectstore-plugin/node.sock", "Unix socket of the node object-store plugin that external snapshots are fetched and uploaded through, and every sandbox asset is fetched through. A gs:// asset the plugin cannot serve is then read anonymously.")
 	snapshotUploadDelay       = pflag.Duration("snapshot-upload-delay", snapshottracker.DefaultUploadDelay, "How long after an actor's oldest snapshot not yet in object storage was taken atelet uploads the actor's latest local snapshot in the background; later while an upload is in progress or failing.")
 	snapshotDetachDelay       = pflag.Duration("snapshot-detach-delay", snapshottracker.DefaultDetachDelay, "How long an actor stays suspended on this node, its latest snapshot kept locally, before atelet detaches it in the background.")
+	snapshotDetachHighWater   = pflag.Float64("snapshot-detach-high-watermark", 0, "Snapshot filesystem used ratio (0 < r < 1, for example 0.75) above which atelet detaches the oldest parked actors early to avoid ENOSPC on tmpfs. 0 disables space-pressure eviction.")
 	snapshotUploadTimeout     = pflag.Duration("snapshot-upload-timeout", snapshottracker.DefaultUploadTimeout, "How long one snapshot upload, background or part of a detach, may run before atelet cancels and retries it, on top of the time the snapshot takes at --snapshot-upload-est-throughput-mib. Each consecutive failure doubles the next attempt's timeout, to at most 8 times the first's. 0 turns the timeout off.")
 	snapshotUploadEstMiBps    = pflag.Int("snapshot-upload-est-throughput-mib", snapshottracker.DefaultUploadEstThroughput>>20, "Estimated snapshot upload throughput, in MiB per second of the snapshot's allocated size: each upload attempt may run --snapshot-upload-timeout plus the time the snapshot takes at this rate. 0 adds no time for the snapshot's size.")
 	snapshotUploadWorkers     = pflag.Int("snapshot-upload-workers", snapshottracker.DefaultUploadWorkers, "How many background snapshot uploads atelet runs at once.")
@@ -440,6 +442,7 @@ func main() {
 		snapshottracker.WithBootCheck(localSnapshotBootCheck(bootID)),
 		snapshottracker.WithUploadDelay(*snapshotUploadDelay),
 		snapshottracker.WithDetachDelay(*snapshotDetachDelay),
+		snapshottracker.WithDetachHighWatermark(*snapshotDetachHighWater),
 		snapshottracker.WithUploadTimeout(*snapshotUploadTimeout),
 		snapshottracker.WithUploadEstThroughput(int64(*snapshotUploadEstMiBps)<<20),
 		snapshottracker.WithUploadWorkers(*snapshotUploadWorkers),
@@ -676,6 +679,9 @@ func validateSnapshotDelayFlags() error {
 	}
 	if *snapshotReportGiveUpAfter <= 0 {
 		return fmt.Errorf("--snapshot-report-give-up-after %v must be > 0", *snapshotReportGiveUpAfter)
+	}
+	if math.IsNaN(*snapshotDetachHighWater) || *snapshotDetachHighWater < 0 || *snapshotDetachHighWater >= 1 {
+		return fmt.Errorf("--snapshot-detach-high-watermark %v must be 0 or in (0, 1)", *snapshotDetachHighWater)
 	}
 	return nil
 }
