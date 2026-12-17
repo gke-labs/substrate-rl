@@ -24,6 +24,7 @@ import (
 	"go.ate.dev/substrate/internal/ateattr"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -66,6 +67,35 @@ func (s *AteWorkerService) leafMemoryHigh(memoryBytes int64) int64 {
 		return 0
 	}
 	return actorBooking(memoryBytes, memoryBytes)
+}
+
+// restoreLeafMemoryHigh returns the cgroup v2 memory.high limit for a restored
+// microVM. When restoreDir lives on an in-memory filesystem (tmpfs/ramfs),
+// MAP_PRIVATE read+COW faults into sparse memory-ranges double-charge both
+// shmem and anon into the actor's leaf cgroup. On swap-less hosts neither is
+// reclaimable, so a 1x memory.high permanently livelocks Firecracker inside
+// mem_cgroup_handle_over_high; leaving memory.high at max (0) avoids the stall
+// while MemoryGuard (anon + file_mapped) and KVM's guest RAM size still enforce
+// the limit without double-charging.
+func (s *AteWorkerService) restoreLeafMemoryHigh(restoreDir string, memoryBytes int64) int64 {
+	if !s.throttleMemory || memoryBytes <= 0 {
+		return 0
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs(restoreDir, &st); err == nil {
+		return s.restoreLeafMemoryHighForFS(int64(st.Type), memoryBytes)
+	}
+	return s.leafMemoryHigh(memoryBytes)
+}
+
+func (s *AteWorkerService) restoreLeafMemoryHighForFS(fsType int64, memoryBytes int64) int64 {
+	if !s.throttleMemory || memoryBytes <= 0 {
+		return 0
+	}
+	if fsType == unix.TMPFS_MAGIC || fsType == unix.RAMFS_MAGIC {
+		return 0
+	}
+	return s.leafMemoryHigh(memoryBytes)
 }
 
 func (s *AteWorkerService) armMemoryGuard(ra *runningActor, memoryBytes int64) {

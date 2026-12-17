@@ -43,6 +43,7 @@ import (
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/sizing"
 	"go.ate.dev/substrate/internal/workerstats"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 )
 
@@ -204,9 +205,27 @@ func TestMemoryWatchConfigAndBooking(t *testing.T) {
 	if got := svc.leafMemoryHigh(512 << 20); got != actorBooking(512<<20, 512<<20) {
 		t.Errorf("leafMemoryHigh = %d", got)
 	}
+	if got := svc.restoreLeafMemoryHighForFS(unix.TMPFS_MAGIC, 512<<20); got != 0 {
+		t.Errorf("restoreLeafMemoryHighForFS(tmpfs) = %d, want 0", got)
+	}
+	if got := svc.restoreLeafMemoryHighForFS(unix.RAMFS_MAGIC, 512<<20); got != 0 {
+		t.Errorf("restoreLeafMemoryHighForFS(ramfs) = %d, want 0", got)
+	}
+	if got := svc.restoreLeafMemoryHighForFS(unix.EXT4_SUPER_MAGIC, 512<<20); got != actorBooking(512<<20, 512<<20) {
+		t.Errorf("restoreLeafMemoryHighForFS(ext4) = %d, want %d", got, actorBooking(512<<20, 512<<20))
+	}
+	var shmStat unix.Statfs_t
+	if err := unix.Statfs("/dev/shm", &shmStat); err == nil && int64(shmStat.Type) == unix.TMPFS_MAGIC {
+		if got := svc.restoreLeafMemoryHigh("/dev/shm", 512<<20); got != 0 {
+			t.Errorf("restoreLeafMemoryHigh(/dev/shm) = %d, want 0", got)
+		}
+	}
 	svc.throttleMemory = false
 	if got := svc.leafMemoryHigh(512 << 20); got != 0 {
 		t.Errorf("leafMemoryHigh with throttleMemory=false = %d, want 0", got)
+	}
+	if got := svc.restoreLeafMemoryHighForFS(unix.EXT4_SUPER_MAGIC, 512<<20); got != 0 {
+		t.Errorf("restoreLeafMemoryHighForFS with throttleMemory=false = %d, want 0", got)
 	}
 
 	// unbookedMemory and CacheBudget must account for request < limit accurately.

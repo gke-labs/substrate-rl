@@ -223,7 +223,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		return err
 	}
 
-	leaf, err := cgroup.OpenActorLeaf(p.actorUID, p.size.MilliCPU, p.size.CPUWeight(), s.leafMemoryHigh(p.size.MemoryBytes))
+	leaf, err := cgroup.OpenActorLeaf(p.actorUID, p.size.MilliCPU, p.size.CPUWeight(), s.restoreLeafMemoryHigh(restoreDir, p.size.MemoryBytes))
 	if err != nil {
 		return err
 	}
