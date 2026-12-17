@@ -6,6 +6,7 @@ gke-labs/substrate-rl is a soft fork of [agent-substrate/substrate](https://gith
 - **To use it**, take a version branch. `substrate-X.Y` is the fork on Substrate X.Y, for example `substrate-1.1`.
 - **To contribute**, open your PR into `dev`.
 - **To learn how the fork works**, read the [fork guide](_fork/README.md). The [ledger](_fork/divergence.md) lists everything that differs from upstream.
+- **To reproduce the 1M-scale RL benchmark**, follow the [1M RL benchmark reproduction guide](docs/rl/reproducing-1m-benchmark.md).
 
 This project is licensed under the [Apache 2.0 License](LICENSE). It is not an officially supported Google product, and it is not eligible for the Google Open Source Software Vulnerability Rewards Program.
 
