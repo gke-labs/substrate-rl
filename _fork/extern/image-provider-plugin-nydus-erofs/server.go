@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	"golang.org/x/sync/singleflight"
@@ -55,8 +56,10 @@ type nydusEROFSServer struct {
 	mountDir string
 	cacheDir string
 
-	draining atomic.Bool
-	prepSF   singleflight.Group
+	draining      atomic.Bool
+	bootFetches   atomic.Int64
+	bootCacheHits atomic.Int64
+	prepSF        singleflight.Group
 
 	mu       sync.RWMutex
 	byKey    map[string]*preparedImage // digestHex -> *preparedImage
@@ -171,7 +174,11 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 			}
 			s.mu.RUnlock()
 		}
-		p, lerr := s.loadOrFetch(ctx, imageRef, host, repoPath, reference, digestHex)
+		// Detach from the first caller's RPC cancellation so one canceled
+		// caller cannot poison concurrent waiters sharing this singleflight.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		defer cancel()
+		p, lerr := s.loadOrFetch(fetchCtx, imageRef, host, repoPath, reference, digestHex)
 		if errors.Is(lerr, errNotNydusImage) && digestHex != "" {
 			s.mu.Lock()
 			s.notNydus[digestHex] = struct{}{}
@@ -202,11 +209,13 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 			if _, err := os.Stat(bootPath); err == nil {
 				rafs, err := ParseRAFSv6Boot(bootPath, digestHex, imageRef, host, repoPath)
 				if err == nil {
+					s.bootCacheHits.Add(1)
 					return s.registerPrepared(digestHex, cfgBytes, rafs), nil
 				}
 			}
 		}
 	}
+	s.bootFetches.Add(1)
 
 	// 1. Fetch OCI manifest.
 	mURL := fmt.Sprintf("https://%s/v2/%s/manifests/%s", host, repoPath, reference)
