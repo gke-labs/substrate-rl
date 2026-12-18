@@ -42,11 +42,24 @@ import (
 const reseedTimeout = 60 * time.Second
 
 // Firecracker resets active vsock connections on restore, so early dials can complete CONNECT yet stall on RPC.
+// Keep early attempt timeouts short so racing with the async vsock reset does not add 300-1000ms tail stalls.
 var vsockResetReseedAttempts = []time.Duration{
-	50 * time.Millisecond,
+	40 * time.Millisecond,
+	60 * time.Millisecond,
+	100 * time.Millisecond,
+	150 * time.Millisecond,
 	250 * time.Millisecond,
+	500 * time.Millisecond,
 	time.Second,
 	reseedTimeout,
+}
+
+var restoreDialAttemptTimeouts = []time.Duration{
+	50 * time.Millisecond,
+	80 * time.Millisecond,
+	120 * time.Millisecond,
+	200 * time.Millisecond,
+	agentDialAttemptTimeout,
 }
 
 type randomDevReseeder interface {
@@ -74,7 +87,7 @@ func dialAgentAfterRestore(
 	attempts []time.Duration,
 ) (*kata.AgentClient, error) {
 	return dialAgentAfterRestoreWith(ctx, stopped, attempts, func(c context.Context) (*kata.AgentClient, error) {
-		return dialAgentRetry(c, vsockPath, 15*time.Second, stopped)
+		return dialAgentRetrySchedule(c, vsockPath, 15*time.Second, stopped, restoreDialAttemptTimeouts, 10*time.Millisecond)
 	})
 }
 
@@ -330,8 +343,28 @@ func (s *AteWorkerService) reconnectAndSyncRestoredGuest(
 	stopped <-chan struct{},
 	egress *atunnel.ActorEgress,
 ) (_ *kata.AgentClient, _ *systemInfoSyncer, retErr error) {
+	// Activate egress and start the TAP HTTP wakeup probe in parallel with vsock
+	// reconnection/reseed/clock/system-info sync. Both paths are independent
+	// (vsock vs. TAP) and we still wait for both to succeed before returning.
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	defer cancelProbe()
+	probeCh := make(chan error, 1)
+	go func() {
+		if err := s.activateEgress(p.attribution(), egress); err != nil {
+			probeCh <- err
+			return
+		}
+		if err := wakeupprobe.WaitAll(probeCtx, p.containers, actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(p.actorUID))); err != nil {
+			probeCh <- fmt.Errorf("while waiting for container wakeup probe: %w", err)
+			return
+		}
+		probeCh <- nil
+	}()
+
 	guestAC, err := dialAgentAfterRestore(ctx, vsockPath, stopped, vsockResetReseedAttempts)
 	if err != nil {
+		cancelProbe()
+		<-probeCh
 		return nil, nil, err
 	}
 	defer func() {
@@ -341,20 +374,21 @@ func (s *AteWorkerService) reconnectAndSyncRestoredGuest(
 	}()
 
 	if err := setGuestClock(ctx, guestAC); err != nil {
+		cancelProbe()
+		<-probeCh
 		return nil, nil, restoreGuestReadyError(ctx, "stepping restored guest clock", err)
 	}
 	// Restore uses in-place SystemInfo overwrite so pre-snapshot held FDs observe updated files.
 	syncer := newOptionalSystemInfoSyncer(p.actorDirs, p.containers, true)
 	if syncer != nil {
 		if err := syncer.Sync(ctx, guestAC); err != nil {
+			cancelProbe()
+			<-probeCh
 			return nil, nil, restoreGuestReadyError(ctx, "syncing system-info after restore", err)
 		}
 	}
-	if err := s.activateEgress(p.attribution(), egress); err != nil {
+	if err := <-probeCh; err != nil {
 		return nil, nil, err
-	}
-	if err := wakeupprobe.WaitAll(ctx, p.containers, actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(p.actorUID))); err != nil {
-		return nil, nil, fmt.Errorf("while waiting for container wakeup probe: %w", err)
 	}
 	return guestAC, syncer, nil
 }

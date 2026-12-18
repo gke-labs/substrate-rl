@@ -177,8 +177,12 @@ func clampBlockDiskBytes(n int64) int64 {
 // left by an earlier version or a different node disk, and template temp
 // files older than staleTempAge. An actor copying a template keeps its open
 // file, and buildCachedFile rebuilds a missing template on demand.
+func upperTemplateName(size int64) string {
+	return fmt.Sprintf("upper-template-v2-%d.ext4", size)
+}
+
 func removeStaleUpperTemplates(cacheDir string, size int64, now time.Time) {
-	keep := fmt.Sprintf("upper-template-%d.ext4", size)
+	keep := upperTemplateName(size)
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
 		return
@@ -590,7 +594,7 @@ func extractLegacyUpperTar(stageDir, snapshotDir, cname string) (bool, error) {
 }
 
 func (st *diskStore) newSparseExt4(ctx context.Context, dst string) error {
-	tmpl := filepath.Join(st.cacheDir, fmt.Sprintf("upper-template-%d.ext4", st.upperBytes))
+	tmpl := filepath.Join(st.cacheDir, upperTemplateName(st.upperBytes))
 	if err := st.buildCachedFile(tmpl, func(tmp string) error {
 		return formatSparseExt4(tmp, st.upperBytes)
 	}); err != nil {
