@@ -22,6 +22,7 @@ import (
 	"slices"
 	"testing"
 
+	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	providerclient "github.com/ai-on-gke/image-provider-plugin/client"
 	providermock "github.com/ai-on-gke/image-provider-plugin/client/mock"
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -338,7 +339,7 @@ func TestReleaseProviderLeases(t *testing.T) {
 	}
 }
 
-func TestPrepareOCIDirectoryBuildVMDKBypassesImageProvider(t *testing.T) {
+func TestPrepareOCIDirectoryBuildVMDKWithImageProvider(t *testing.T) {
 	gates := preview.NewForTest(t, string(preview.GateImageProviderPlugin))
 	useTempNodeDirs(t)
 	host := imageVolumeTestRegistry(t)
@@ -347,8 +348,12 @@ func TestPrepareOCIDirectoryBuildVMDKBypassesImageProvider(t *testing.T) {
 	volumes := []*ateletpb.Volume{{Name: "models", Image: &ateletpb.ImageVolumeSource{Reference: volRef}}}
 	mounts := []*ateletpb.VolumeMount{{Name: "models", MountPath: "/models"}}
 
+	// 1. A dirs-only provider declines LAYER_FORM_EROFS and falls back to StoreLayers + VMDK.
 	layerDir := streamedLayerDir(t)
-	provider := providermock.New("nydus")
+	provider := providermock.New("riptide")
+	provider.CanProvideFunc = func(_ context.Context, req *providerclient.PrepareRequest) (bool, error) {
+		return req.Form != imageprovider.LayerForm_LAYER_FORM_EROFS, nil
+	}
 	provider.PrepareImageFunc = func(context.Context, *providerclient.PrepareRequest) (*providerclient.PrepareResult, error) {
 		return streamedResult(layerDir), nil
 	}
@@ -356,10 +361,10 @@ func TestPrepareOCIDirectoryBuildVMDKBypassesImageProvider(t *testing.T) {
 	images := imageSource{cache: store, provider: provider, authModes: &providerAuthModes{}, gates: gates}
 
 	if _, _, err := prepareOCIDirectory(t.Context(), images, store, "actor-vmdk", "app", ref, volumes, mounts, true); err != nil {
-		t.Fatalf("prepareOCIDirectory(buildVMDK=true): %v", err)
+		t.Fatalf("prepareOCIDirectory(buildVMDK=true, fallback): %v", err)
 	}
 	if len(provider.PrepareCalls) != 0 {
-		t.Errorf("imageProvider PrepareImage called %d times with buildVMDK=true, want 0", len(provider.PrepareCalls))
+		t.Errorf("dirs-only provider PrepareImage called %d times with buildVMDK=true, want 0", len(provider.PrepareCalls))
 	}
 	spec, err := imagecache.ReadSpec(ateletpath.OCIBundlePath("actor-vmdk", "app"))
 	if err != nil {
@@ -370,6 +375,33 @@ func TestPrepareOCIDirectoryBuildVMDKBypassesImageProvider(t *testing.T) {
 	}
 	if len(spec.ImageVolumes) != 1 || len(spec.ImageVolumes[0].StoreLayers) == 0 || spec.ImageVolumes[0].VMDK == nil {
 		t.Fatalf("expected image volume StoreLayers and VMDK populated, got %+v", spec.ImageVolumes)
+	}
+
+	// 2. An EROFS provider serves LAYER_FORM_EROFS directly without pulling into imageCache.
+	erofsProvider := providermock.New("nydus-erofs")
+	erofsProvider.CanProvideFunc = func(_ context.Context, req *providerclient.PrepareRequest) (bool, error) {
+		return req.Form == imageprovider.LayerForm_LAYER_FORM_EROFS, nil
+	}
+	erofsProvider.PrepareImageFunc = func(_ context.Context, req *providerclient.PrepareRequest) (*providerclient.PrepareResult, error) {
+		return &providerclient.PrepareResult{
+			ImageDigest:  testStreamedDigest,
+			Config:       &v1.Config{User: "root", Cmd: []string{"/bin/sh"}},
+			Form:         imageprovider.LayerForm_LAYER_FORM_EROFS,
+			EROFSLayers:  []providerclient.EROFSLayer{{Path: "/var/lib/ate/nydus-erofs/test.erofs", Digest: testStreamedDigest}},
+			ProviderName: "nydus-erofs",
+		}, nil
+	}
+	emptyStore := newImageVolumeStore(t)
+	erofsImages := imageSource{cache: emptyStore, provider: erofsProvider, authModes: &providerAuthModes{}, gates: gates}
+	if _, _, err := prepareOCIDirectory(t.Context(), erofsImages, emptyStore, "actor-erofs", "app", ref, nil, nil, true); err != nil {
+		t.Fatalf("prepareOCIDirectory(buildVMDK=true, erofs): %v", err)
+	}
+	erofsSpec, err := imagecache.ReadSpec(ateletpath.OCIBundlePath("actor-erofs", "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if erofsSpec.VMDK == nil || erofsSpec.VMDK.Path != "/var/lib/ate/nydus-erofs/test.erofs" || erofsSpec.LeaseID != "actor-erofs/app" {
+		t.Fatalf("expected provider EROFS spec, got %+v", erofsSpec)
 	}
 
 	// populateContainerVMDKs must reject specs that have LowerDirs without StoreLayers.

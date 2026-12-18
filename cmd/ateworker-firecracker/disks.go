@@ -653,21 +653,29 @@ func (d *actorDisks) fcDrives() []fc.Drive {
 		{ID: "etc", PathOnHost: d.etc, ReadOnly: true, IOEngine: fc.IOEngineSync},
 	}
 	for i, img := range d.images {
+		imgFmt := fc.ImageFormatVmdk
+		if strings.HasSuffix(img.Path, ".erofs") {
+			imgFmt = ""
+		}
 		drives = append(drives, fc.Drive{
 			ID:          fmt.Sprintf("lower%d", i),
 			PathOnHost:  img.Path,
 			ReadOnly:    true,
 			IOEngine:    fc.IOEngineSync,
-			ImageFormat: fc.ImageFormatVmdk,
+			ImageFormat: imgFmt,
 		})
 	}
 	for i, iv := range d.imgVols {
+		imgFmt := fc.ImageFormatVmdk
+		if strings.HasSuffix(iv.Path, ".erofs") {
+			imgFmt = ""
+		}
 		drives = append(drives, fc.Drive{
 			ID:          fmt.Sprintf("imgvol%d", i),
 			PathOnHost:  iv.Path,
 			ReadOnly:    true,
 			IOEngine:    fc.IOEngineSync,
-			ImageFormat: fc.ImageFormatVmdk,
+			ImageFormat: imgFmt,
 		})
 	}
 	for i, dv := range d.durables {

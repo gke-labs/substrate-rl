@@ -22,6 +22,7 @@ import (
 	"sync"
 	"testing"
 
+	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	providerclient "github.com/ai-on-gke/image-provider-plugin/client"
 	providermock "github.com/ai-on-gke/image-provider-plugin/client/mock"
 	"github.com/google/go-cmp/cmp"
@@ -65,6 +66,10 @@ func TestReconcileProviderLeases(t *testing.T) {
 	writeTestBundle(t, actorsDir, "actor-3", "main", &imagecache.OverlaySpec{
 		ImageRef: local, ImageDigest: "sha256:ccc", StoreLayers: []string{"/cache/ccc"},
 	})
+	writeTestBundle(t, actorsDir, "actor-4", "main", &imagecache.OverlaySpec{
+		ImageRef: app, ImageDigest: "sha256:ddd", LeaseID: "actor-4/main",
+		VMDK: &imagecache.VMDKSpec{Path: "/var/lib/ate/nydus-erofs/ddd.erofs"},
+	})
 
 	provider := providermock.New("nydus")
 	s := &Atelet{imageProvider: provider}
@@ -75,6 +80,7 @@ func TestReconcileProviderLeases(t *testing.T) {
 		{LeaseID: "actor-1/main", ImageRef: app, ImageDigest: "sha256:aaa"},
 		{LeaseID: "actor-1/main/tools", ImageRef: tools, ImageDigest: "sha256:bbb"},
 		{LeaseID: "actor-2/main", ImageRef: app, ImageDigest: "sha256:aaa"},
+		{LeaseID: "actor-4/main", ImageRef: app, ImageDigest: "sha256:ddd", Form: imageprovider.LayerForm_LAYER_FORM_EROFS},
 	}}
 	if diff := cmp.Diff(want, provider.ReconcileCalls); diff != "" {
 		t.Errorf("ReconcileImages calls mismatch (-want +got):\n%s", diff)
