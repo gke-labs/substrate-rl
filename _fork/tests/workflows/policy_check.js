@@ -53,6 +53,13 @@ test("fork-policy-check.yml", async (t) => {
     path.join(dir, "_fork/divergence.md"),
     "utf8",
   );
+  const softHashMatch = baseLedger.match(
+    /^\|\s*\[`([0-9a-f]{8})`\]\([^)]+\)\s*\|[^|]+\|\s*soft\s*\|/m,
+  );
+  if (!softHashMatch) {
+    throw new Error("no soft divergence hash found in _fork/divergence.md");
+  }
+  const softHash = softHashMatch[1];
 
   const cases = [
     {
@@ -68,7 +75,7 @@ test("fork-policy-check.yml", async (t) => {
         "```md\r\n## Fork Ledger Metadata (Required)\r\n- **Kind:** override\r\n```\r\n" +
         "## Fork Ledger Metadata (Required)\r\n- **Kind:** `soft`\r\n" +
         "- **Upstream:** https://github.com/agent-substrate/substrate/pull/4500\r\n" +
-        "- **Depends on:** `8592e961`\r\n- **Notes:** Short reason\r\n",
+        `- **Depends on:** \`${softHash}\`\r\n- **Notes:** Short reason\r\n`,
     },
     {
       name: "warns when soft PR mixes core and RL files",
@@ -103,9 +110,9 @@ test("fork-policy-check.yml", async (t) => {
       name: "fails when fork ops depends on soft hash",
       body:
         HDR +
-        "- **Kind:** fork ops\n- **Upstream:** N/A\n- **Depends on:** `ce048641`\n- **Notes:** Ops\n",
+        `- **Kind:** fork ops\n- **Upstream:** N/A\n- **Depends on:** \`${softHash}\`\n- **Notes:** Ops\n`,
       files: ["_fork/README.md"],
-      fail: /cannot depend on `ce048641`/,
+      fail: new RegExp(`cannot depend on \`${softHash}\``),
     },
     {
       name: "blocks non-fork-ops edit to divergence.md",
