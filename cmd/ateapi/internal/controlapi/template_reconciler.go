@@ -105,6 +105,10 @@ type ActorTemplateReconciler struct {
 	control        goldenActorControl
 	resyncInterval time.Duration
 	workers        int
+	// FORK-ONLY(substrate-rl): consecutive golden resume failures.
+	resumeFailures goldenResumeFailures
+	// FORK-ONLY(substrate-rl): templates a worker is reconciling.
+	inFlight templatesInFlight
 }
 
 // NewActorTemplateReconciler constructs a reconciler for stored ActorTemplates.
@@ -159,7 +163,8 @@ func (r *ActorTemplateReconciler) tryLead(ctx context.Context) {
 // runAsLeader runs a fresh work queue, worker pool, and periodic resync loop
 // for the duration of a single leadership term.
 func (r *ActorTemplateReconciler) runAsLeader(ctx context.Context) {
-	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[resources.ActorTemplateRef]())
+	// FORK-ONLY(substrate-rl): seconds-scale backoff.
+	q := newTemplateQueue()
 
 	var wg sync.WaitGroup
 	for range r.workers {
@@ -199,6 +204,10 @@ func (r *ActorTemplateReconciler) resync(ctx context.Context, q workqueue.TypedR
 			ref := resources.ActorTemplateRefFromActorTemplate(tmpl)
 			if goldenSnapshotDone(tmpl.GetStatus().GetGoldenSnapshotStatus()) {
 				slog.DebugContext(ctx, "Skipping actor template with terminal golden snapshot status", slog.String("ActorTemplate", ref.String()))
+			} else if backingOff(q, ref) || r.inFlight.has(ref) {
+				// FORK-ONLY(substrate-rl): its pass or its rate-limited retry
+				// is pending.
+				slog.DebugContext(ctx, "Skipping actor template in flight or in retry backoff", slog.String("ActorTemplate", ref.String()))
 			} else {
 				q.Add(ref)
 				slog.InfoContext(ctx, "Added actor template to work queue", slog.String("ActorTemplate", ref.String()))
@@ -221,6 +230,9 @@ func (r *ActorTemplateReconciler) processNextWorkItem(ctx context.Context, q wor
 	if quit {
 		return false
 	}
+	// FORK-ONLY(substrate-rl): deferred before q.Done, so it ends after it.
+	r.inFlight.begin(ref)
+	defer r.inFlight.end(ref)
 	defer q.Done(ref)
 
 	requeueAfter, err := r.reconcileOne(ctx, ref)
@@ -234,6 +246,7 @@ func (r *ActorTemplateReconciler) processNextWorkItem(ctx context.Context, q wor
 		q.AddRateLimited(ref)
 		return true
 	}
+	r.resumeFailures.reset(ref) // FORK-ONLY(substrate-rl)
 	q.Forget(ref)
 	if requeueAfter > 0 {
 		q.AddAfter(ref, requeueAfter)
@@ -388,6 +401,12 @@ func (r *ActorTemplateReconciler) reconcileOne(ctx context.Context, ref resource
 			if _, err := r.control.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: goldenActorRef}); err != nil {
 				if errors.Is(err, errMissingExternalVolumeClass) {
 					return 0, r.fail(ctx, tmpl, reasonGoldenActorInvalid, fmt.Sprintf("resuming golden actor: %v", err))
+				}
+				// FORK-ONLY(substrate-rl): an actor that keeps failing to
+				// resume without crashing (say, an image the node can't
+				// pull) fails the golden snapshot instead of retrying forever.
+				if n := r.resumeFailures.record(ref, err); n >= maxGoldenResumeFailures {
+					return 0, r.fail(ctx, tmpl, reasonGoldenActorResumeFailed, fmt.Sprintf("resuming golden actor failed %d times in a row: %v", n, err))
 				}
 				// A crash during resume is observed as CRASHED on the retry.
 				return 0, fmt.Errorf("while resuming golden actor: %w", err)
