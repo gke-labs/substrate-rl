@@ -26,7 +26,9 @@ import (
 	"hash/fnv"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -234,25 +236,52 @@ func (a *authManager) AuthHeader(ctx context.Context, host string, forceRefresh 
 	return hdr
 }
 
+// BlobStoreOptions configures BlobStore caches, windowing, and optional mirror proxy.
+type BlobStoreOptions struct {
+	ChunkCacheBytes    int64
+	WindowCacheBytes   int64
+	WindowSizeBytes    uint64
+	BlobMirrorURLs     []string // static mirror base URLs (e.g. http://127.0.0.1:4001)
+	BlobMirrorHeadless string   // optional headless Service host:port resolved via DNS for rendezvous hashing
+	BlobMirrorHosts    []string
+	UpstreamScheme     string // defaults to "https"
+}
+
 // BlobStore fetches and caches RAFS v6 chunks via HTTP Range requests with 2-tier LRU caching.
 type BlobStore struct {
-	httpClient  *http.Client
-	auth        *authManager
-	windowSize  uint64
-	chunkCache  *shardedLRU
-	windowCache *shardedLRU
-	windowSF    singleflight.Group
-	zstdDecPool sync.Pool
+	httpClient         *http.Client
+	mirrorClient       *http.Client
+	auth               *authManager
+	windowSize         uint64
+	upstreamScheme     string
+	blobMirrorHeadless string
+	mirrorMu           sync.RWMutex
+	blobMirrorURLs     []string
+	blobMirrorHosts    map[string]struct{}
+	chunkCache         *shardedLRU
+	windowCache        *shardedLRU
+	windowSF           singleflight.Group
+	zstdDecPool        sync.Pool
 
 	// Metrics (atomic counters)
-	chunkHits   atomic.Int64
-	chunkMisses atomic.Int64
-	winHits     atomic.Int64
-	winMisses   atomic.Int64
-	httpBytes   atomic.Int64
+	chunkHits       atomic.Int64
+	chunkMisses     atomic.Int64
+	winHits         atomic.Int64
+	winMisses       atomic.Int64
+	mirrorHits      atomic.Int64
+	mirrorFallbacks atomic.Int64
+	ar429s          atomic.Int64
+	httpBytes       atomic.Int64
 }
 
 func newBlobStore(chunkCacheBytes, windowCacheBytes int64) *BlobStore {
+	return newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  chunkCacheBytes,
+		WindowCacheBytes: windowCacheBytes,
+	})
+}
+
+func newBlobStoreWithOptions(opts BlobStoreOptions) *BlobStore {
 	tr := &http.Transport{
 		MaxIdleConns:        512,
 		MaxIdleConnsPerHost: 256,
@@ -264,12 +293,64 @@ func newBlobStore(chunkCacheBytes, windowCacheBytes int64) *BlobStore {
 		Transport: tr,
 		Timeout:   60 * time.Second,
 	}
+	mtr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   500 * time.Millisecond,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          1024,
+		MaxIdleConnsPerHost:   256,
+		MaxConnsPerHost:       512,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+	}
+	mc := &http.Client{
+		Transport: mtr,
+		Timeout:   10 * time.Second,
+	}
+	winSize := opts.WindowSizeBytes
+	if winSize == 0 {
+		winSize = defaultRangeWindowSize
+	}
+	scheme := opts.UpstreamScheme
+	if scheme == "" {
+		scheme = "https"
+	}
+	var hostSet map[string]struct{}
+	if len(opts.BlobMirrorHosts) > 0 {
+		hostSet = make(map[string]struct{}, len(opts.BlobMirrorHosts))
+		for _, h := range opts.BlobMirrorHosts {
+			hostSet[h] = struct{}{}
+		}
+	}
+	var urls []string
+	for _, u := range opts.BlobMirrorURLs {
+		if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" {
+			urls = append(urls, u)
+		}
+	}
+	slices.Sort(urls)
 	bs := &BlobStore{
-		httpClient:  hc,
-		auth:        newAuthManager(hc),
-		windowSize:  defaultRangeWindowSize,
-		chunkCache:  newShardedLRU(chunkCacheBytes),
-		windowCache: newShardedLRU(windowCacheBytes),
+		httpClient:         hc,
+		mirrorClient:       mc,
+		auth:               newAuthManager(hc),
+		windowSize:         winSize,
+		upstreamScheme:     scheme,
+		blobMirrorHeadless: strings.TrimSpace(opts.BlobMirrorHeadless),
+		blobMirrorURLs:     urls,
+		blobMirrorHosts:    hostSet,
+		chunkCache:         newShardedLRU(opts.ChunkCacheBytes),
+		windowCache:        newShardedLRU(opts.WindowCacheBytes),
+	}
+	if bs.blobMirrorHeadless != "" {
+		bs.refreshHeadlessMirrors()
+		go func() {
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			for range ticker.C {
+				bs.refreshHeadlessMirrors()
+			}
+		}()
 	}
 	bs.zstdDecPool = sync.Pool{
 		New: func() any {
@@ -283,9 +364,85 @@ func newBlobStore(chunkCacheBytes, windowCacheBytes int64) *BlobStore {
 	return bs
 }
 
+func (s *BlobStore) refreshHeadlessMirrors() {
+	host, port, err := net.SplitHostPort(s.blobMirrorHeadless)
+	if err != nil {
+		host = s.blobMirrorHeadless
+		port = "8080"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupHost(ctx, host)
+	if err != nil || len(addrs) == 0 {
+		return
+	}
+	urls := make([]string, 0, len(addrs))
+	for _, ip := range addrs {
+		urls = append(urls, fmt.Sprintf("http://%s", net.JoinHostPort(ip, port)))
+	}
+	slices.Sort(urls)
+	s.mirrorMu.Lock()
+	s.blobMirrorURLs = urls
+	s.mirrorMu.Unlock()
+}
+
+// pickMirrorURL selects the mirror replica for (blobID, winIdx) via rendezvous
+// hashing so all nodes in a cluster route the same blob window to the same pod.
+func (s *BlobStore) pickMirrorURL(host, blobID string, winIdx uint64) string {
+	if len(s.blobMirrorHosts) > 0 {
+		if _, ok := s.blobMirrorHosts[host]; !ok {
+			return ""
+		}
+	}
+	s.mirrorMu.RLock()
+	urls := s.blobMirrorURLs
+	s.mirrorMu.RUnlock()
+	if len(urls) == 0 {
+		return ""
+	}
+	if len(urls) == 1 {
+		return urls[0]
+	}
+	var bestURL string
+	var bestScore uint64
+	key := fmt.Sprintf("%s:%d|", blobID, winIdx)
+	for i, u := range urls {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(key))
+		_, _ = h.Write([]byte(u))
+		sc := h.Sum64()
+		if i == 0 || sc > bestScore {
+			bestScore = sc
+			bestURL = u
+		}
+	}
+	return bestURL
+}
+
+// Warmup pre-fetches the registry auth token and opens a warm HTTP/2 connection
+// so the first cold PrepareImage on a fresh node pays no cold-start handshake.
+func (s *BlobStore) Warmup(ctx context.Context, host string) {
+	if host == "" {
+		return
+	}
+	url := fmt.Sprintf("%s://%s/v2/", s.upstreamScheme, host)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return
+	}
+	if hdr := s.auth.AuthHeader(ctx, host, false); hdr != "" {
+		req.Header.Set("Authorization", hdr)
+	}
+	if resp, err := s.httpClient.Do(req); err == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}
+}
+
 func (s *BlobStore) doAuthRequest(ctx context.Context, host, url string, extraHeaders map[string]string) (*http.Response, error) {
 	var lastErr error
 	var nextDelay time.Duration
+	forceRefresh := false
 	for attempt := 0; attempt < 10; attempt++ {
 		if attempt > 0 {
 			wait := nextDelay
@@ -316,9 +473,12 @@ func (s *BlobStore) doAuthRequest(ctx context.Context, host, url string, extraHe
 		for k, v := range extraHeaders {
 			req.Header.Set(k, v)
 		}
-		if hdr := s.auth.AuthHeader(ctx, host, attempt > 0); hdr != "" {
-			req.Header.Set("Authorization", hdr)
+		if req.Header.Get("Authorization") == "" || forceRefresh {
+			if hdr := s.auth.AuthHeader(ctx, host, forceRefresh); hdr != "" {
+				req.Header.Set("Authorization", hdr)
+			}
 		}
+		forceRefresh = false
 		resp, err := s.httpClient.Do(req)
 		if err != nil {
 			lastErr = err
@@ -327,10 +487,14 @@ func (s *BlobStore) doAuthRequest(ctx context.Context, host, url string, extraHe
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
 			_ = resp.Body.Close()
 			// Retry once with forced token refresh.
+			forceRefresh = true
 			lastErr = fmt.Errorf("HTTP 401 for %s", url)
 			continue
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			if resp.StatusCode == http.StatusTooManyRequests {
+				s.ar429s.Add(1)
+			}
 			if ra := resp.Header.Get("Retry-After"); ra != "" {
 				if secs, err := strconv.Atoi(strings.TrimSpace(ra)); err == nil && secs > 0 && secs <= 30 {
 					nextDelay = time.Duration(secs)*time.Second + time.Duration(rand.Int64N(int64(500*time.Millisecond)))
@@ -345,6 +509,45 @@ func (s *BlobStore) doAuthRequest(ctx context.Context, host, url string, extraHe
 	return nil, lastErr
 }
 
+func (s *BlobStore) fetchWindowFromMirror(ctx context.Context, mirrorBase, host, repoPath, blobID string, start, end uint64) ([]byte, error) {
+	url := fmt.Sprintf("%s/v2/%s/blobs/sha256:%s", mirrorBase, repoPath, blobID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	req.Header.Set("X-Upstream-Host", host)
+	req.Header.Set("X-Dragonfly-Registry", fmt.Sprintf("%s://%s", s.upstreamScheme, host))
+	if hdr := s.auth.AuthHeader(ctx, host, false); hdr != "" {
+		req.Header.Set("Authorization", hdr)
+	}
+	resp, err := s.mirrorClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("mirror status %d", resp.StatusCode)
+	}
+	wantMax := int64(end-start+1) + 4096
+	if resp.StatusCode == http.StatusOK && start > 0 {
+		// Mirror ignored Range header on a non-zero offset; avoid buffering full blob.
+		return nil, fmt.Errorf("mirror returned 200 OK for non-zero range start=%d", start)
+	}
+	if resp.ContentLength > wantMax {
+		return nil, fmt.Errorf("mirror response too large: %d > %d", resp.ContentLength, wantMax)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, wantMax))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) >= wantMax {
+		return nil, fmt.Errorf("mirror response exceeded window size %d", end-start+1)
+	}
+	return data, nil
+}
+
 func (s *BlobStore) fetchWindow(ctx context.Context, host, repoPath, blobID string, compSize uint64, winIdx uint64) ([]byte, error) {
 	key := fmt.Sprintf("%s/%d", blobID, winIdx)
 	if data, ok := s.windowCache.Get(key); ok {
@@ -357,13 +560,26 @@ func (s *BlobStore) fetchWindow(ctx context.Context, host, repoPath, blobID stri
 		if data, ok := s.windowCache.Get(key); ok {
 			return data, nil
 		}
+		// Detach from the first caller's FUSE/RPC cancellation so concurrent
+		// waiters on the same 1 MiB blob window are not poisoned if one aborts.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		defer cancel()
 		start := winIdx * s.windowSize
 		end := start + s.windowSize - 1
 		if compSize > 0 && end >= compSize {
 			end = compSize - 1
 		}
-		url := fmt.Sprintf("https://%s/v2/%s/blobs/sha256:%s", host, repoPath, blobID)
-		resp, err := s.doAuthRequest(ctx, host, url, map[string]string{
+		if mirrorBase := s.pickMirrorURL(host, blobID, winIdx); mirrorBase != "" {
+			if data, merr := s.fetchWindowFromMirror(fetchCtx, mirrorBase, host, repoPath, blobID, start, end); merr == nil {
+				s.mirrorHits.Add(1)
+				s.httpBytes.Add(int64(len(data)))
+				s.windowCache.Put(key, data)
+				return data, nil
+			}
+			s.mirrorFallbacks.Add(1)
+		}
+		url := fmt.Sprintf("%s://%s/v2/%s/blobs/sha256:%s", s.upstreamScheme, host, repoPath, blobID)
+		resp, err := s.doAuthRequest(fetchCtx, host, url, map[string]string{
 			"Range": fmt.Sprintf("bytes=%d-%d", start, end),
 		})
 		if err != nil {
