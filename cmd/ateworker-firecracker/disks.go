@@ -116,10 +116,25 @@ func newDefaultDiskStore(diskBytes int64) *diskStore {
 	cacheDir := filepath.Join(nodepath.BasePath, "fc-disk-cache")
 	slog.Info("Sizing actor writable disks", slog.Int64("bytes", size), slog.String("source", source))
 	removeStaleUpperTemplates(cacheDir, size, time.Now())
-	return &diskStore{
+	st := &diskStore{
 		cacheDir:   cacheDir,
 		upperBytes: size,
 		podResolv:  "/etc/resolv.conf",
+	}
+	st.prewarmUpperTemplate()
+	return st
+}
+
+// prewarmUpperTemplate formats the sparse ext4 upper template during worker
+// startup so the first cold actor on a fresh node does not pay template build
+// latency. Errors are logged and ignored so unit tests or unmounted dirs fall
+// back to on-demand creation.
+func (st *diskStore) prewarmUpperTemplate() {
+	tmpl := filepath.Join(st.cacheDir, upperTemplateName(st.upperBytes))
+	if err := st.buildCachedFile(tmpl, func(tmp string) error {
+		return formatSparseExt4(tmp, st.upperBytes)
+	}); err != nil {
+		slog.Debug("Skipped startup upper ext4 template prewarm", slog.String("path", tmpl), slog.Any("err", err))
 	}
 }
 

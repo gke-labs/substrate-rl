@@ -102,6 +102,20 @@ func TestNewDefaultDiskStoreUsesFixedSize(t *testing.T) {
 	}
 }
 
+func TestPrewarmUpperTemplateCreatesTemplate(t *testing.T) {
+	dir := t.TempDir()
+	st := newDiskStore(dir, nil, 8<<30)
+	st.prewarmUpperTemplate()
+	tmpl := filepath.Join(dir, upperTemplateName(8<<30))
+	info, err := os.Stat(tmpl)
+	if err != nil {
+		t.Fatalf("expected prewarmed template at %s: %v", tmpl, err)
+	}
+	if info.Size() != 8<<30 {
+		t.Fatalf("template size = %d, want %d", info.Size(), int64(8<<30))
+	}
+}
+
 func TestRemoveStaleUpperTemplates(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
