@@ -223,7 +223,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		return err
 	}
 
-	leaf, err := cgroup.OpenActorLeaf(p.actorUID, p.size.MilliCPU, p.size.CPUWeight(), s.leafMemoryHigh(p.size.MemoryBytes))
+	leaf, err := s.openRestoreActorLeaf(ctx, p, restoreDir)
 	if err != nil {
 		return err
 	}
@@ -294,6 +294,20 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		return err
 	}
 	return nil
+}
+
+func (s *AteWorkerService) openRestoreActorLeaf(ctx context.Context, p actorBootParams, restoreDir string) (*cgroup.ActorLeaf, error) {
+	memHigh, shmemBytes := s.restoreMemoryAllowance(ctx, restoreDir, p.size.MemoryBytes)
+	openLeaf := s.openActorLeaf
+	if openLeaf == nil {
+		openLeaf = cgroup.OpenActorLeaf
+	}
+	leaf, err := openLeaf(p.actorUID, p.size.MilliCPU, p.size.CPUWeight(), memHigh)
+	if err != nil {
+		return nil, err
+	}
+	s.setRestoreShmemBytes(p.actorUID, shmemBytes)
+	return leaf, nil
 }
 
 func loadAndResumeSnapshot(
