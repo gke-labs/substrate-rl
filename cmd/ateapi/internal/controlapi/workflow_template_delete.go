@@ -39,10 +39,14 @@ func (w *ActorWorkflow) DeleteActorTemplate(ctx context.Context, templateRef res
 	if err != nil {
 		// FORK-ONLY(substrate-rl): a golden attempt holding the lease
 		// doesn't block the delete; see waitForTemplateDeleteLease.
-		ctx, lease, err = w.waitForTemplateDeleteLease(callCtx, templateRef, precondition, err)
+		var marked *ateapi.ActorTemplate
+		ctx, lease, marked, err = w.waitForTemplateDeleteLease(callCtx, templateRef, precondition, err)
 		if err != nil {
 			return nil, err
 		}
+		// The mark already checked the request's precondition and bumped
+		// the version; keep only the uid, so a recreated template is safe.
+		precondition = store.Precondition{UID: marked.GetMetadata().GetUid()}
 	}
 	defer lease.Close()
 

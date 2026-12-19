@@ -163,8 +163,10 @@ func (r *ActorTemplateReconciler) tryLead(ctx context.Context) {
 // runAsLeader runs a fresh work queue, worker pool, and periodic resync loop
 // for the duration of a single leadership term.
 func (r *ActorTemplateReconciler) runAsLeader(ctx context.Context) {
-	// FORK-ONLY(substrate-rl): seconds-scale backoff.
+	// FORK-ONLY(substrate-rl): seconds-scale backoff, and failure counts
+	// that start from zero each term, as the queue does.
 	q := newTemplateQueue()
+	r.resumeFailures.clear()
 
 	var wg sync.WaitGroup
 	for range r.workers {
@@ -204,7 +206,7 @@ func (r *ActorTemplateReconciler) resync(ctx context.Context, q workqueue.TypedR
 			ref := resources.ActorTemplateRefFromActorTemplate(tmpl)
 			if goldenSnapshotDone(tmpl.GetStatus().GetGoldenSnapshotStatus()) {
 				slog.DebugContext(ctx, "Skipping actor template with terminal golden snapshot status", slog.String("ActorTemplate", ref.String()))
-			} else if backingOff(q, ref) || r.inFlight.has(ref) {
+			} else if r.skipInResync(q, ref, tmpl.GetMetadata().GetUid()) {
 				// FORK-ONLY(substrate-rl): its pass or its rate-limited retry
 				// is pending.
 				slog.DebugContext(ctx, "Skipping actor template in flight or in retry backoff", slog.String("ActorTemplate", ref.String()))
@@ -280,6 +282,7 @@ func (r *ActorTemplateReconciler) reconcileOne(ctx context.Context, ref resource
 		}
 		return 0, err
 	}
+	r.resumeFailures.observe(ref, tmpl.GetMetadata().GetUid()) // FORK-ONLY(substrate-rl)
 	// DeleteActorTemplate may already have deleted the golden actor and tag,
 	// and this pass would rebuild them.
 	if tmpl.GetMetadata().GetDeleteTime() != nil {

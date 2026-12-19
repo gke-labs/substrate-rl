@@ -146,3 +146,51 @@ func TestDeleteActorTemplate_StalePreconditionWhileLeaseHeld(t *testing.T) {
 		t.Fatal("template marked for deletion despite a stale precondition")
 	}
 }
+
+// A delete with the template's current uid and version waits out a held lease
+// and succeeds: the mark bumps the version, so the delete must not check the
+// request's version a second time.
+func TestDeleteActorTemplate_VersionPreconditionWhileLeaseHeld(t *testing.T) {
+	setTemplateDeleteLeaseTiming(t, 10*time.Second, 10*time.Millisecond)
+	ctx := t.Context()
+	persistence := newTestPersistence(t)
+	tmpl := seedSubstrateTemplate(t, ctx, persistence, "tmpl")
+	templateRef := resources.ActorTemplateRefFromActorTemplate(tmpl)
+	workflow, _ := newFinalizeWorkflow(persistence)
+
+	held, err := persistence.AcquireLease(ctx, "lease:actortemplate:"+templateRef.Atespace+":"+templateRef.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := workflow.DeleteActorTemplate(ctx, templateRef, store.PreconditionFrom(tmpl))
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got, err := persistence.GetActorTemplate(ctx, templateRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.GetMetadata().GetDeleteTime() != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("template not marked for deletion while the delete waits for the lease")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	held.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("DeleteActorTemplate with the current uid and version = %v, want success", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DeleteActorTemplate did not finish after the lease was released")
+	}
+	if _, err := persistence.GetActorTemplate(ctx, templateRef); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetActorTemplate after delete = %v, want ErrNotFound", err)
+	}
+}

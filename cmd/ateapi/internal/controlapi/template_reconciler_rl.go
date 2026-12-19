@@ -53,8 +53,13 @@ const (
 // actor that didn't come up, and retrying it at once only repeats the
 // failure.
 func newTemplateQueue() workqueue.TypedRateLimitingInterface[resources.ActorTemplateRef] {
-	return workqueue.NewTypedRateLimitingQueue(
-		workqueue.NewTypedItemExponentialFailureRateLimiter[resources.ActorTemplateRef](goldenRetryBaseDelay, goldenRetryMaxDelay))
+	return workqueue.NewTypedRateLimitingQueue(newTemplateRateLimiter())
+}
+
+// newTemplateRateLimiter doubles each template's retry delay from
+// goldenRetryBaseDelay up to goldenRetryMaxDelay.
+func newTemplateRateLimiter() workqueue.TypedRateLimiter[resources.ActorTemplateRef] {
+	return workqueue.NewTypedItemExponentialFailureRateLimiter[resources.ActorTemplateRef](goldenRetryBaseDelay, goldenRetryMaxDelay)
 }
 
 // backingOff reports whether ref failed its last pass and waits for its
@@ -98,11 +103,41 @@ func (s *templatesInFlight) has(ref resources.ActorTemplateRef) bool {
 }
 
 // goldenResumeFailures counts, per template, the golden resume attempts that
-// failed in a row. The count lives in the leader's memory: a new leader
-// starts from zero, which only delays the terminal failure.
+// failed in a row. The queue and this state are keyed by the template's name,
+// so each entry also records the uid of the template it counts: a template
+// deleted and created again under the same name starts from zero. The state
+// lives in the leader's memory and is cleared at the start of each
+// leadership term, as the queue is.
 type goldenResumeFailures struct {
 	mu sync.Mutex
-	n  map[resources.ActorTemplateRef]int
+	m  map[resources.ActorTemplateRef]goldenResumeEntry
+}
+
+type goldenResumeEntry struct {
+	uid string
+	n   int
+}
+
+// observe records that a pass is reconciling the template with uid under
+// ref. A different uid than the recorded one restarts the count.
+func (f *goldenResumeFailures) observe(ref resources.ActorTemplateRef, uid string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.m == nil {
+		f.m = make(map[resources.ActorTemplateRef]goldenResumeEntry)
+	}
+	if e, ok := f.m[ref]; !ok || e.uid != uid {
+		f.m[ref] = goldenResumeEntry{uid: uid}
+	}
+}
+
+// recreated reports whether the last pass under ref reconciled a template
+// other than the one with uid: it was deleted and created again.
+func (f *goldenResumeFailures) recreated(ref resources.ActorTemplateRef, uid string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e, ok := f.m[ref]
+	return ok && e.uid != uid
 }
 
 // record counts a failed ResumeActor for ref and returns the count, or 0 when
@@ -114,18 +149,46 @@ func (f *goldenResumeFailures) record(ref resources.ActorTemplateRef, err error)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.n == nil {
-		f.n = make(map[resources.ActorTemplateRef]int)
+	if f.m == nil {
+		f.m = make(map[resources.ActorTemplateRef]goldenResumeEntry)
 	}
-	f.n[ref]++
-	return f.n[ref]
+	e := f.m[ref]
+	e.n++
+	f.m[ref] = e
+	return e.n
 }
 
 // reset forgets ref's failures, after a pass that didn't fail.
 func (f *goldenResumeFailures) reset(ref resources.ActorTemplateRef) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.n, ref)
+	delete(f.m, ref)
+}
+
+// clear forgets every template's failures, at the start of a leadership term.
+func (f *goldenResumeFailures) clear() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.m = nil
+}
+
+// skipInResync reports whether resync must not add ref, the template with
+// uid: its pass is running, or it waits for its rate-limited retry. A
+// template deleted and created again under the same name is not the one in
+// backoff: its backoff and failure count are dropped and it is added.
+func (r *ActorTemplateReconciler) skipInResync(q workqueue.TypedRateLimitingInterface[resources.ActorTemplateRef], ref resources.ActorTemplateRef, uid string) bool {
+	if r.inFlight.has(ref) {
+		return true
+	}
+	if !backingOff(q, ref) {
+		return false
+	}
+	if !r.resumeFailures.recreated(ref, uid) {
+		return true
+	}
+	q.Forget(ref)
+	r.resumeFailures.reset(ref)
+	return false
 }
 
 // countsAsGoldenResumeFailure reports whether a ResumeActor error counts
