@@ -232,7 +232,14 @@ func newJailLaunch(jailer, actorUID, actorRootDir, upperDir, kernel, image, rest
 	}
 	for _, p := range drivePaths {
 		if !slices.ContainsFunc(spec.rw, func(d string) bool { return strings.HasPrefix(p, d+"/") }) {
-			spec.ro = append(spec.ro, filepath.Dir(p))
+			if strings.HasSuffix(p, ".erofs") {
+				// Flat EROFS images (e.g., from a read-only FUSE image provider)
+				// are self-contained files; bind only the image itself so the
+				// jailed VMM cannot see other actors' images in the same mount.
+				spec.ro = append(spec.ro, p)
+			} else {
+				spec.ro = append(spec.ro, filepath.Dir(p))
+			}
 		}
 	}
 	return &jailLaunch{jailer: jailer, uid: uid, spec: spec}, nil
@@ -364,6 +371,16 @@ func grantJailRO(path string) error {
 
 func grantGroupRead(path string, st *unix.Stat_t) error {
 	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return nil
+	}
+	// Already world-readable (e.g. read-only FUSE/EROFS image mounts with
+	// 0444/0555): skip lchown/chmod so read-only filesystems do not fail
+	// with EROFS or ENOSYS.
+	need := uint32(0o004)
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		need = 0o005
+	}
+	if st.Mode&need == need {
 		return nil
 	}
 	if err := os.Lchown(path, -1, jailGID); err != nil {

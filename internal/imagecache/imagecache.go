@@ -319,7 +319,10 @@ type Image struct {
 	// ProviderDirs are the overlayfs lowerdirs the image provider plugin
 	// returned, bottom-most first. Empty for a Store image.
 	ProviderDirs []string
-	// LeaseID is the image provider plugin's lease on ProviderDirs.
+	// FORK-ONLY(substrate-rl): LAYER_FORM_EROFS provider image path and digest for Firecracker.
+	ProviderEROFSPath   string
+	ProviderEROFSDigest string
+	// LeaseID is the image provider plugin's lease on ProviderDirs or ProviderEROFSPath.
 	LeaseID string
 }
 

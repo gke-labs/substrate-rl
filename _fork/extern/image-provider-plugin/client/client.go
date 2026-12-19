@@ -74,6 +74,19 @@ type AuthConfig struct {
 	RegistryToken string `json:"registrytoken,omitempty"`
 }
 
+// EROFSLayer describes one read-only EROFS image file returned for LAYER_FORM_EROFS.
+type EROFSLayer struct {
+	Path   string
+	Digest string
+}
+
+func effectiveForm(form imageprovider.LayerForm) imageprovider.LayerForm {
+	if form == imageprovider.LayerForm_LAYER_FORM_UNSPECIFIED {
+		return imageprovider.LayerForm_LAYER_FORM_DIRS
+	}
+	return form
+}
+
 // PrepareRequest holds the parameters for CanProvide and PrepareImage.
 type PrepareRequest struct {
 	// ImageRef is the OCI image reference.
@@ -87,10 +100,12 @@ type PrepareRequest struct {
 	// LeaseID names the lease PrepareImage takes. PrepareImage requires it,
 	// and CanProvide ignores it.
 	LeaseID string
+
+	// Form is the requested LayerForm (defaults to LAYER_FORM_DIRS when unspecified).
+	Form imageprovider.LayerForm
 }
 
-// PrepareResult holds the prepared read-only host layer directories for an
-// OCI image.
+// PrepareResult holds the prepared read-only host layers for an OCI image.
 type PrepareResult struct {
 	// ImageDigest is the resolved manifest digest ("sha256:<hex>").
 	ImageDigest string
@@ -98,9 +113,15 @@ type PrepareResult struct {
 	// Config is the image configuration (entrypoint, cmd, env and so on).
 	Config *v1.Config
 
+	// Form is the LayerForm of the returned layers.
+	Form imageprovider.LayerForm
+
 	// LayerDirs contains the complete ordered list of read-only host layer
 	// directories (bottom-most base layer first, matching OCI manifest order).
 	LayerDirs []string
+
+	// EROFSLayers contains the ordered EROFS image files when Form is LAYER_FORM_EROFS.
+	EROFSLayers []EROFSLayer
 
 	// ProviderName is the provider name the plugin reported.
 	ProviderName string
@@ -131,6 +152,9 @@ type ReleaseRequest struct {
 	// ImageDigest is the ImageDigest PrepareImage returned, or empty if
 	// PrepareImage failed.
 	ImageDigest string
+
+	// Form is the LayerForm of the lease (defaults to LAYER_FORM_DIRS when unspecified).
+	Form imageprovider.LayerForm
 }
 
 // ActiveLease is a lease that a surviving workload still holds, sent in
@@ -139,6 +163,7 @@ type ActiveLease struct {
 	LeaseID     string
 	ImageRef    string
 	ImageDigest string
+	Form        imageprovider.LayerForm
 }
 
 // Client talks to an image provider plugin.
@@ -277,7 +302,7 @@ func (c *GRPCClient) CanProvide(ctx context.Context, req *PrepareRequest) (bool,
 	res, err := c.client.CanProvide(ctx, &imageprovider.CanProvideRequest{
 		ImageRef: req.ImageRef,
 		Auth:     resolveAuth(ctx, req),
-		Form:     imageprovider.LayerForm_LAYER_FORM_DIRS,
+		Form:     effectiveForm(req.Form),
 	})
 	if err != nil {
 		return false, fmt.Errorf("calling CanProvide on image provider: %w", err)
@@ -307,10 +332,11 @@ func (c *GRPCClient) PrepareImage(ctx context.Context, req *PrepareRequest) (*Pr
 	if req == nil {
 		return nil, errors.New("prepare request cannot be nil")
 	}
+	form := effectiveForm(req.Form)
 	res, err := c.client.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
 		ImageRef: req.ImageRef,
 		Auth:     resolveAuth(ctx, req),
-		Form:     imageprovider.LayerForm_LAYER_FORM_DIRS,
+		Form:     form,
 		LeaseId:  req.LeaseID,
 	})
 	if err != nil {
@@ -328,6 +354,27 @@ func (c *GRPCClient) PrepareImage(ctx context.Context, req *PrepareRequest) (*Pr
 			return nil, fmt.Errorf("decoding image config for %s: %w", req.ImageRef, err)
 		}
 	}
+	if form == imageprovider.LayerForm_LAYER_FORM_EROFS {
+		erofs := res.GetErofsLayers()
+		if erofs == nil {
+			return nil, fmt.Errorf("image provider returned %T for %s, want erofs layers", res.GetLayers(), req.ImageRef)
+		}
+		layers := make([]EROFSLayer, 0, len(erofs.GetLayers()))
+		for _, l := range erofs.GetLayers() {
+			layers = append(layers, EROFSLayer{
+				Path:   l.GetPath(),
+				Digest: l.GetDigest(),
+			})
+		}
+		return &PrepareResult{
+			ImageDigest:  res.GetImageDigest(),
+			Config:       cfg,
+			Form:         form,
+			EROFSLayers:  layers,
+			ProviderName: c.Name(),
+			AuthRefresh:  res.GetAuthRefresh(),
+		}, nil
+	}
 	dirs := res.GetLayerDirs()
 	if dirs == nil {
 		return nil, fmt.Errorf("image provider returned %T for %s, want layer dirs", res.GetLayers(), req.ImageRef)
@@ -335,6 +382,7 @@ func (c *GRPCClient) PrepareImage(ctx context.Context, req *PrepareRequest) (*Pr
 	return &PrepareResult{
 		ImageDigest:  res.GetImageDigest(),
 		Config:       cfg,
+		Form:         form,
 		LayerDirs:    dirs.GetDirs(),
 		ProviderName: c.Name(),
 		AuthRefresh:  res.GetAuthRefresh(),
@@ -349,7 +397,7 @@ func (c *GRPCClient) ReleaseImage(ctx context.Context, req *ReleaseRequest) erro
 	if _, err := c.client.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{
 		LeaseId:     req.LeaseID,
 		ImageDigest: req.ImageDigest,
-		Form:        imageprovider.LayerForm_LAYER_FORM_DIRS,
+		Form:        effectiveForm(req.Form),
 	}); err != nil {
 		return fmt.Errorf("calling ReleaseImage on image provider: %w", err)
 	}
@@ -369,7 +417,7 @@ func (c *GRPCClient) ReconcileImages(ctx context.Context, active []*ActiveLease)
 			LeaseId:     a.LeaseID,
 			ImageRef:    a.ImageRef,
 			ImageDigest: a.ImageDigest,
-			Form:        imageprovider.LayerForm_LAYER_FORM_DIRS,
+			Form:        effectiveForm(a.Form),
 		})
 	}
 	if _, err := c.client.ReconcileImages(ctx, req); err != nil {

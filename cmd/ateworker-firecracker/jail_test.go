@@ -143,7 +143,7 @@ func TestNewJailLaunch(t *testing.T) {
 	}
 	j, err := newJailLaunch("/actors/u/sandbox-assets/jailer", "u", "/actors/u", "/actors/u/rootfs-upper",
 		"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore",
-		[]string{"/actors/u/rootfs-upper/upper.ext4", "/cache/vmdk/abc/image.vmdk"})
+		[]string{"/actors/u/rootfs-upper/upper.ext4", "/cache/vmdk/abc/image.vmdk", "/var/lib/ate/nydus-erofs/deadbeef.erofs"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,10 +152,13 @@ func TestNewJailLaunch(t *testing.T) {
 			t.Errorf("rw = %v, want %s", j.spec.rw, want)
 		}
 	}
-	for _, want := range []string{"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore", "/cache/vmdk/abc"} {
+	for _, want := range []string{"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore", "/cache/vmdk/abc", "/var/lib/ate/nydus-erofs/deadbeef.erofs"} {
 		if !slices.Contains(j.spec.ro, want) {
 			t.Errorf("ro = %v, want %s", j.spec.ro, want)
 		}
+	}
+	if slices.Contains(j.spec.ro, "/var/lib/ate/nydus-erofs") {
+		t.Errorf("ro = %v binds the entire EROFS FUSE mount dir instead of the single image file", j.spec.ro)
 	}
 	if slices.Contains(j.spec.ro, "/actors/u/rootfs-upper") {
 		t.Errorf("ro = %v binds a drive already under rw", j.spec.ro)
