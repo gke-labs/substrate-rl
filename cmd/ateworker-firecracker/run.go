@@ -595,33 +595,15 @@ func dialAgentRetry(
 	timeout time.Duration,
 	stopped <-chan struct{},
 ) (*kata.AgentClient, error) {
-	return dialAgentRetrySchedule(ctx, vsockPath, timeout, stopped, []time.Duration{agentDialAttemptTimeout}, agentDialInterval)
-}
-
-func dialAgentRetrySchedule(
-	ctx context.Context,
-	vsockPath string,
-	timeout time.Duration,
-	stopped <-chan struct{},
-	attemptTimeouts []time.Duration,
-	interval time.Duration,
-) (*kata.AgentClient, error) {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
-	attempt := 0
 	for {
 		select {
 		case <-stopped:
 			return nil, fmt.Errorf("%w (firecracker process exited): %v", errGuestStopped, lastErr)
 		default:
 		}
-		perAttempt := agentDialAttemptTimeout
-		if len(attemptTimeouts) > 0 {
-			idx := min(attempt, len(attemptTimeouts)-1)
-			perAttempt = attemptTimeouts[idx]
-		}
-		attempt++
-		dctx, cancel := context.WithTimeout(ctx, perAttempt)
+		dctx, cancel := context.WithTimeout(ctx, agentDialAttemptTimeout)
 		ac, err := kata.DialAgent(dctx, vsockPath)
 		cancel()
 		if err == nil {
@@ -639,7 +621,7 @@ func dialAgentRetrySchedule(
 			return nil, ctx.Err()
 		case <-stopped:
 			return nil, fmt.Errorf("%w (firecracker process exited): %w", errGuestStopped, lastErr)
-		case <-time.After(interval):
+		case <-time.After(agentDialInterval):
 		}
 	}
 }

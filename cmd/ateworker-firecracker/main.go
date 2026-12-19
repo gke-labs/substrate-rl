@@ -215,7 +215,9 @@ func do(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	svc := NewService(*podUID, *fcBinary, *guestDebug, *maxActors, tunnel, actorLogger, bootID, newDefaultDiskStore(*blockDiskBytes))
+	disks := newDefaultDiskStore(*blockDiskBytes)
+	disks.prewarmUpperTemplate()
+	svc := NewService(*podUID, *fcBinary, *guestDebug, *maxActors, tunnel, actorLogger, bootID, disks)
 	svc.snapshotStagingDir = *snapshotStagingDir
 	svc.throttleMemory = cgroup.PSIEnabled(cgroup.Root)
 	_, cgroupKillErr := os.Stat(filepath.Join(cgroup.Root, "cgroup.kill"))

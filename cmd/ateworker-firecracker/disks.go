@@ -116,25 +116,22 @@ func newDefaultDiskStore(diskBytes int64) *diskStore {
 	cacheDir := filepath.Join(nodepath.BasePath, "fc-disk-cache")
 	slog.Info("Sizing actor writable disks", slog.Int64("bytes", size), slog.String("source", source))
 	removeStaleUpperTemplates(cacheDir, size, time.Now())
-	st := &diskStore{
+	return &diskStore{
 		cacheDir:   cacheDir,
 		upperBytes: size,
 		podResolv:  "/etc/resolv.conf",
 	}
-	st.prewarmUpperTemplate()
-	return st
 }
 
 // prewarmUpperTemplate formats the sparse ext4 upper template during worker
 // startup so the first cold actor on a fresh node does not pay template build
-// latency. Errors are logged and ignored so unit tests or unmounted dirs fall
-// back to on-demand creation.
+// latency. Errors are logged and ignored so on-demand creation can retry later.
 func (st *diskStore) prewarmUpperTemplate() {
 	tmpl := filepath.Join(st.cacheDir, upperTemplateName(st.upperBytes))
 	if err := st.buildCachedFile(tmpl, func(tmp string) error {
 		return formatSparseExt4(tmp, st.upperBytes)
 	}); err != nil {
-		slog.Debug("Skipped startup upper ext4 template prewarm", slog.String("path", tmpl), slog.Any("err", err))
+		slog.Warn("Skipped startup upper ext4 template prewarm", slog.String("path", tmpl), slog.Any("err", err))
 	}
 }
 
@@ -170,7 +167,7 @@ func resolveBlockDiskBytes(flag int64, dir string) (int64, string) {
 // actors writing to host directories are. The size is the filesystem's total,
 // with no reserve, so a full node gives the guests I/O errors. The images are
 // sparse: until the guest writes, a disk allocates only ext4 metadata, about
-// 69 MiB per TiB of size, and snapshot uploads skip the holes.
+// 284 KiB per TiB of size, and snapshot uploads skip the holes.
 func nodeDiskBytes(dir string) (int64, bool) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(dir, &st); err != nil {
@@ -188,14 +185,14 @@ func clampBlockDiskBytes(n int64) int64 {
 	return max(n, minNodeDiskBytes)
 }
 
-// removeStaleUpperTemplates deletes cached upper templates of other sizes,
-// left by an earlier version or a different node disk, and template temp
-// files older than staleTempAge. An actor copying a template keeps its open
-// file, and buildCachedFile rebuilds a missing template on demand.
 func upperTemplateName(size int64) string {
 	return fmt.Sprintf("upper-template-v2-%d.ext4", size)
 }
 
+// removeStaleUpperTemplates deletes cached upper templates of other sizes,
+// left by an earlier version or a different node disk, and template temp
+// files older than staleTempAge. An actor copying a template keeps its open
+// file, and buildCachedFile rebuilds a missing template on demand.
 func removeStaleUpperTemplates(cacheDir string, size int64, now time.Time) {
 	keep := upperTemplateName(size)
 	entries, err := os.ReadDir(cacheDir)

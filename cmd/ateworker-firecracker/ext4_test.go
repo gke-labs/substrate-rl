@@ -31,6 +31,9 @@ func TestFormatSparseExt4PassesE2fsck(t *testing.T) {
 			e2fsck = "/usr/sbin/e2fsck"
 		}
 	}
+	if e2fsck == "" {
+		t.Log("e2fsck not found in PATH or /usr/sbin/e2fsck; skipping e2fsck verification")
+	}
 	// 200 GiB has more than 128 groups, so its group descriptor table spans
 	// more than one block, the layout node-sized disks use.
 	sizes := []int64{4 << 20, 129 << 20, 130 << 20, 131 << 20, 256 << 20, 257 << 20, 8 << 30, 200 << 30, 500 << 30}
