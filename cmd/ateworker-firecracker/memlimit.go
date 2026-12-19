@@ -19,6 +19,8 @@ package main
 import (
 	"context"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"time"
 
 	"go.ate.dev/substrate/internal/ateattr"
@@ -57,7 +59,7 @@ func (s *AteWorkerService) unbookedMemory(podLimit int64) int64 {
 	s.actorsMu.RLock()
 	defer s.actorsMu.RUnlock()
 	for _, h := range s.actors {
-		unbooked -= actorBooking(h.memoryBytes, h.limitMemoryBytes)
+		unbooked -= actorBooking(h.memoryBytes, h.limitMemoryBytes) + h.restoreShmemBytes
 	}
 	return unbooked
 }
@@ -69,33 +71,59 @@ func (s *AteWorkerService) leafMemoryHigh(memoryBytes int64) int64 {
 	return actorBooking(memoryBytes, memoryBytes)
 }
 
-// restoreLeafMemoryHigh returns the cgroup v2 memory.high limit for a restored
-// microVM. When restoreDir lives on an in-memory filesystem (tmpfs/ramfs),
-// MAP_PRIVATE read+COW faults into sparse memory-ranges double-charge both
-// shmem and anon into the actor's leaf cgroup. On swap-less hosts neither is
-// reclaimable, so a 1x memory.high permanently livelocks Firecracker inside
-// mem_cgroup_handle_over_high; leaving memory.high at max (0) avoids the stall
-// while MemoryGuard (anon + file_mapped) and KVM's guest RAM size still enforce
-// the limit without double-charging.
-func (s *AteWorkerService) restoreLeafMemoryHigh(restoreDir string, memoryBytes int64) int64 {
-	if !s.throttleMemory || memoryBytes <= 0 {
-		return 0
-	}
-	var st unix.Statfs_t
-	if err := unix.Statfs(restoreDir, &st); err == nil {
-		return s.restoreLeafMemoryHighForFS(int64(st.Type), memoryBytes)
-	}
-	return s.leafMemoryHigh(memoryBytes)
+func isInMemoryFS(fsType int64) bool {
+	return fsType == unix.TMPFS_MAGIC || fsType == unix.RAMFS_MAGIC
 }
 
-func (s *AteWorkerService) restoreLeafMemoryHighForFS(fsType int64, memoryBytes int64) int64 {
-	if !s.throttleMemory || memoryBytes <= 0 {
+// restoreMemoryAllowance returns the finite cgroup v2 memory.high limit and
+// the upper bound on non-reclaimable tmpfs/ramfs shmem charge for a restored
+// microVM.
+//
+// When restoreDir lives on an in-memory filesystem (tmpfs/ramfs), MAP_PRIVATE
+// read+COW faults into sparse memory-ranges charge both shmem (bounded by the
+// memory-ranges file size) and anon (bounded by guest RAM) into the actor's
+// leaf cgroup. On swap-less hosts neither is reclaimable, so a 1x memory.high
+// permanently livelocks Firecracker inside mem_cgroup_handle_over_high.
+// MemoryGuard (anon + file_mapped + kernel + sock) and KVM's guest RAM size
+// bound anon + file_mapped but do not bound the shmem charge, so we keep a
+// finite memory.high of actorBooking + shmemUpperBound and book
+// shmemUpperBound in unbookedMemory.
+func (s *AteWorkerService) restoreMemoryAllowance(ctx context.Context, restoreDir string, memoryBytes int64) (memHigh, shmemBytes int64) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(restoreDir, &st); err != nil {
+		slog.WarnContext(ctx, "Failed to statfs restore directory; falling back to 1x leaf memory.high",
+			slog.String("restoreDir", restoreDir), slog.Any("err", err))
+		return s.leafMemoryHigh(memoryBytes), 0
+	}
+	return s.restoreMemoryAllowanceForFS(ctx, int64(st.Type), restoreDir, memoryBytes)
+}
+
+func (s *AteWorkerService) restoreMemoryAllowanceForFS(ctx context.Context, fsType int64, restoreDir string, memoryBytes int64) (memHigh, shmemBytes int64) {
+	base := s.leafMemoryHigh(memoryBytes)
+	if !isInMemoryFS(fsType) {
+		return base, 0
+	}
+	shmemBytes = restoreMemoryRangesSize(ctx, restoreDir, memoryBytes)
+	if base == 0 {
+		return 0, shmemBytes
+	}
+	return base + shmemBytes, shmemBytes
+}
+
+func restoreMemoryRangesSize(ctx context.Context, restoreDir string, fallbackBytes int64) int64 {
+	if fallbackBytes <= 0 {
 		return 0
 	}
-	if fsType == unix.TMPFS_MAGIC || fsType == unix.RAMFS_MAGIC {
-		return 0
+	if restoreDir != "" {
+		memPath := filepath.Join(restoreDir, memoryRangesFile)
+		if fi, err := os.Stat(memPath); err == nil && fi.Size() > 0 {
+			return fi.Size()
+		} else if err != nil {
+			slog.WarnContext(ctx, "Failed to stat restore memory-ranges; using guest RAM size for shmem allowance",
+				slog.String("path", memPath), slog.Any("err", err))
+		}
 	}
-	return s.leafMemoryHigh(memoryBytes)
+	return fallbackBytes
 }
 
 func (s *AteWorkerService) armMemoryGuard(ra *runningActor, memoryBytes int64) {
