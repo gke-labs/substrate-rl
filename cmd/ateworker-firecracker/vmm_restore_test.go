@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -42,7 +43,9 @@ import (
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/third_party/kata/agentpb"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/ateworker"
+	"go.ate.dev/substrate/internal/atunnel"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/resources"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -445,6 +448,268 @@ func TestReconnectAndSyncRestoredGuestClosesAgentOnError(t *testing.T) {
 	_, _, err = svc.reconnectAndSyncRestoredGuest(context.Background(), actorBootParams{actorUID: "actor-1"}, sock, nil, nil)
 	if apierror.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "clock rejected") {
 		t.Fatalf("expected Unavailable wrapping clock error (no nil deref), got %v", err)
+	}
+}
+
+func startFakeRestoreAgentServer(t *testing.T, methods map[string]ttrpc.Method) string {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "fc-vsock.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := ttrpc.NewServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Register("grpc.AgentService", methods)
+	tln := &testVsockListener{addr: ln.Addr(), conns: make(chan net.Conn, 8), closed: make(chan struct{})}
+	go func() { _ = srv.Serve(context.Background(), tln) }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				br := bufio.NewReader(conn)
+				if _, err := br.ReadString('\n'); err != nil {
+					_ = conn.Close()
+					return
+				}
+				_, _ = fmt.Fprintf(conn, "OK 10000\n")
+				tln.conns <- conn
+			}(c)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close(); _ = srv.Close(); _ = tln.Close() })
+	return sock
+}
+
+func TestReconnectAndSyncRestoredGuestActivatesEgressAfterReseed(t *testing.T) {
+	var (
+		reseedDone atomic.Bool
+		egressDone atomic.Bool
+		probeRan   atomic.Bool
+		mu         sync.Mutex
+		order      []string
+	)
+	record := func(ev string) {
+		mu.Lock()
+		order = append(order, ev)
+		mu.Unlock()
+	}
+
+	sock := startFakeRestoreAgentServer(t, map[string]ttrpc.Method{
+		"ReseedRandomDev": func(rctx context.Context, unmarshal func(any) error) (any, error) {
+			var req agentpb.ReseedRandomDevRequest
+			if err := unmarshal(&req); err != nil {
+				return nil, err
+			}
+			select {
+			case <-rctx.Done():
+				return nil, rctx.Err()
+			case <-time.After(80 * time.Millisecond):
+			}
+			reseedDone.Store(true)
+			record("reseed")
+			return &emptypb.Empty{}, nil
+		},
+		"SetGuestDateTime": func(_ context.Context, unmarshal func(any) error) (any, error) {
+			var req agentpb.SetGuestDateTimeRequest
+			_ = unmarshal(&req)
+			return &emptypb.Empty{}, nil
+		},
+	})
+
+	svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
+	svc.onActivateEgress = func(_ resources.ActorAttribution, _ *atunnel.ActorEgress) error {
+		if !reseedDone.Load() {
+			t.Errorf("activateEgress ran before ReseedRandomDev returned")
+		}
+		egressDone.Store(true)
+		record("egress")
+		return nil
+	}
+	svc.wakeupProbeWait = func(_ context.Context, _ actorBootParams) error {
+		if !reseedDone.Load() {
+			t.Errorf("wakeupProbeWait ran before ReseedRandomDev returned")
+		}
+		if !egressDone.Load() {
+			t.Errorf("wakeupProbeWait ran before activateEgress returned")
+		}
+		probeRan.Store(true)
+		record("probe")
+		return nil
+	}
+
+	ac, _, err := svc.reconnectAndSyncRestoredGuest(context.Background(), actorBootParams{actorUID: "actor-1"}, sock, nil, nil)
+	if err != nil {
+		t.Fatalf("reconnectAndSyncRestoredGuest: %v", err)
+	}
+	defer func() { _ = ac.Close() }()
+
+	if !probeRan.Load() {
+		t.Fatal("expected wakeupProbeWait to run")
+	}
+	wantOrder := []string{"reseed", "egress", "probe"}
+	mu.Lock()
+	gotOrder := slices.Clone(order)
+	mu.Unlock()
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("event order = %v, want %v", gotOrder, wantOrder)
+	}
+}
+
+func TestReconnectAndSyncRestoredGuestProbeErrorAndCancel(t *testing.T) {
+	t.Run("probe_error", func(t *testing.T) {
+		sock := startFakeRestoreAgentServer(t, map[string]ttrpc.Method{
+			"ReseedRandomDev": func(_ context.Context, unmarshal func(any) error) (any, error) {
+				var req agentpb.ReseedRandomDevRequest
+				_ = unmarshal(&req)
+				return &emptypb.Empty{}, nil
+			},
+			"SetGuestDateTime": func(_ context.Context, unmarshal func(any) error) (any, error) {
+				var req agentpb.SetGuestDateTimeRequest
+				_ = unmarshal(&req)
+				return &emptypb.Empty{}, nil
+			},
+		})
+		svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
+		svc.wakeupProbeWait = func(_ context.Context, _ actorBootParams) error {
+			return errors.New("probe refused")
+		}
+		_, _, err := svc.reconnectAndSyncRestoredGuest(context.Background(), actorBootParams{actorUID: "actor-1"}, sock, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "while waiting for container wakeup probe") || !strings.Contains(err.Error(), "probe refused") {
+			t.Fatalf("expected wrapped wakeup probe error, got %v", err)
+		}
+	})
+
+	t.Run("cancel_probe_on_clock_error", func(t *testing.T) {
+		probeStarted := make(chan struct{})
+		probeCanceled := make(chan struct{})
+		sock := startFakeRestoreAgentServer(t, map[string]ttrpc.Method{
+			"ReseedRandomDev": func(_ context.Context, unmarshal func(any) error) (any, error) {
+				var req agentpb.ReseedRandomDevRequest
+				_ = unmarshal(&req)
+				return &emptypb.Empty{}, nil
+			},
+			"SetGuestDateTime": func(_ context.Context, unmarshal func(any) error) (any, error) {
+				var req agentpb.SetGuestDateTimeRequest
+				_ = unmarshal(&req)
+				<-probeStarted
+				return nil, errors.New("clock rejected")
+			},
+		})
+		svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
+		svc.wakeupProbeWait = func(pctx context.Context, _ actorBootParams) error {
+			close(probeStarted)
+			<-pctx.Done()
+			close(probeCanceled)
+			return pctx.Err()
+		}
+		_, _, err := svc.reconnectAndSyncRestoredGuest(context.Background(), actorBootParams{actorUID: "actor-1"}, sock, nil, nil)
+		if apierror.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "clock rejected") {
+			t.Fatalf("expected Unavailable wrapping clock rejected, got %v", err)
+		}
+		select {
+		case <-probeCanceled:
+		default:
+			t.Fatal("expected wakeup probe context to be canceled before reconnectAndSyncRestoredGuest returned")
+		}
+	})
+
+	t.Run("reseed_error_skips_egress_and_probe", func(t *testing.T) {
+		sock := startFakeRestoreAgentServer(t, map[string]ttrpc.Method{
+			"ReseedRandomDev": func(_ context.Context, _ func(any) error) (any, error) {
+				return nil, errors.New("reseed broken")
+			},
+		})
+		var egressCalled, probeCalled atomic.Bool
+		svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
+		svc.onActivateEgress = func(_ resources.ActorAttribution, _ *atunnel.ActorEgress) error {
+			egressCalled.Store(true)
+			return nil
+		}
+		svc.wakeupProbeWait = func(_ context.Context, _ actorBootParams) error {
+			probeCalled.Store(true)
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		_, _, err := svc.reconnectAndSyncRestoredGuest(ctx, actorBootParams{actorUID: "actor-1"}, sock, nil, nil)
+		if err == nil {
+			t.Fatal("expected error when ReseedRandomDev fails")
+		}
+		if egressCalled.Load() {
+			t.Error("activateEgress must not run when ReseedRandomDev fails")
+		}
+		if probeCalled.Load() {
+			t.Error("wakeupProbeWait must not run when ReseedRandomDev fails")
+		}
+	})
+}
+
+func TestDialAgentRetryScheduleAttemptTimeouts(t *testing.T) {
+	if len(restoreDialAttemptTimeouts) < 2 {
+		t.Fatalf("expected multi-step restoreDialAttemptTimeouts, got %v", restoreDialAttemptTimeouts)
+	}
+	for i := 1; i < len(restoreDialAttemptTimeouts); i++ {
+		if restoreDialAttemptTimeouts[i] < restoreDialAttemptTimeouts[i-1] {
+			t.Errorf("restoreDialAttemptTimeouts not monotonic at %d: %v", i, restoreDialAttemptTimeouts)
+		}
+	}
+
+	schedule := []time.Duration{40 * time.Millisecond, 100 * time.Millisecond, 220 * time.Millisecond}
+	var gotBudgets []time.Duration
+	wantClient := &kata.AgentClient{}
+	ac, err := dialAgentRetryScheduleWith(
+		context.Background(),
+		"/tmp/fake.sock",
+		5*time.Second,
+		nil,
+		schedule,
+		2*time.Millisecond,
+		func(dctx context.Context) (*kata.AgentClient, error) {
+			dl, ok := dctx.Deadline()
+			if !ok {
+				t.Fatal("expected per-attempt deadline on dial context")
+			}
+			gotBudgets = append(gotBudgets, time.Until(dl))
+			if len(gotBudgets) < 5 {
+				return nil, errors.New("transient dial error")
+			}
+			return wantClient, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("dialAgentRetryScheduleWith: %v", err)
+	}
+	if ac != wantClient {
+		t.Fatalf("unexpected client returned")
+	}
+	if len(gotBudgets) != 5 {
+		t.Fatalf("attempts = %d, want 5", len(gotBudgets))
+	}
+	// Each attempt's budget should match its scheduled duration (clamped at the last entry).
+	wantSchedule := []time.Duration{schedule[0], schedule[1], schedule[2], schedule[2], schedule[2]}
+	for i, want := range wantSchedule {
+		if gotBudgets[i] <= want/2 || gotBudgets[i] > want+20*time.Millisecond {
+			t.Errorf("attempt %d budget = %v, want ~%v", i, gotBudgets[i], want)
+		}
+	}
+
+	// Stopped channel fails fast without retrying.
+	stopped := make(chan struct{})
+	close(stopped)
+	calls := 0
+	_, err = dialAgentRetryScheduleWith(context.Background(), "/tmp/fake.sock", time.Second, stopped, schedule, time.Millisecond,
+		func(context.Context) (*kata.AgentClient, error) {
+			calls++
+			return nil, nil
+		})
+	if !errors.Is(err, errGuestStopped) || calls != 0 {
+		t.Fatalf("expected immediate errGuestStopped with 0 calls, got err=%v calls=%d", err, calls)
 	}
 }
 
