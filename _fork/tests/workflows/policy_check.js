@@ -21,6 +21,36 @@ import { HDR, ROOT, assertLog, loadWorkflow, runScript } from "./util.js";
 
 const { script } = loadWorkflow(".github/workflows/fork-policy-check.yml");
 
+const SOFT_HASH = "11111111";
+const FIXTURE_LEDGER = `# Fork Divergence Ledger
+
+## Divergences
+
+| Commit(s) | Description | Kind | Added Date | Upstream | Depends on | Maintainer | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| [\`00000001\`](https://github.com/gke-labs/substrate-rl/commit/0000000100000000000000000000000000000001) | Fork release pipeline | fork ops | 2026-11-23 | N/A | N/A | @alice | Fixture fork ops row |
+| [\`${SOFT_HASH}\`](https://github.com/gke-labs/substrate-rl/commit/${SOFT_HASH}00000000000000000000000000000001) | Fixture soft change | soft | 2026-12-09 | N/A | N/A | @alice | Fixture soft row |
+
+## Checkpoint Queue
+
+Pending PRs are tracked via GitHub PR labels and descriptions.
+
+## Base
+
+- **Branch:** \`substrate-1.1\`
+- **Upstream base:** v1.1.0 ([\`abcdef01\`](https://github.com/gke-labs/substrate-rl/commit/abcdef0100000000000000000000000000000001))
+
+## Checkpoints
+
+| Date | Base | Absorbed | Dropped | Report |
+| :--- | :--- | :--- | :--- | :--- |
+| 2026-12-16 | v1.1.0-rc.1 to v1.1.0 | N/A | N/A | [report](checkpoints/2026-12-16-substrate-1.1.md) |
+
+## Glossary
+
+- **Report** links the checkpoint's report.
+`;
+
 test("fork-policy-check.yml", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wf-policy-"));
   const gitEnv = {
@@ -42,24 +72,12 @@ test("fork-policy-check.yml", async (t) => {
     path.join(ROOT, "_fork/tools/checkpoint.py"),
     path.join(dir, "_fork/tools/checkpoint.py"),
   );
-  fs.copyFileSync(
-    path.join(ROOT, "_fork/divergence.md"),
-    path.join(dir, "_fork/divergence.md"),
-  );
+  fs.writeFileSync(path.join(dir, "_fork/divergence.md"), FIXTURE_LEDGER);
   git("add", "-A");
   git("commit", "-q", "-m", "base");
   const baseSha = git("rev-parse", "HEAD").trim();
-  const baseLedger = fs.readFileSync(
-    path.join(dir, "_fork/divergence.md"),
-    "utf8",
-  );
-  const softHashMatch = baseLedger.match(
-    /^\|\s*\[`([0-9a-f]{8})`\]\([^)]+\)\s*\|[^|]+\|\s*soft\s*\|/m,
-  );
-  if (!softHashMatch) {
-    throw new Error("no soft divergence hash found in _fork/divergence.md");
-  }
-  const softHash = softHashMatch[1];
+  const baseLedger = FIXTURE_LEDGER;
+  const softHash = SOFT_HASH;
 
   const cases = [
     {
