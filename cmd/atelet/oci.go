@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -166,6 +167,10 @@ func streamedImage(res *providerclient.PrepareResult, leaseID string, form image
 		if len(res.EROFSLayers) != 1 || res.EROFSLayers[0].Path == "" {
 			return nil, fmt.Errorf("the image provider plugin returned %d EROFS layers, want 1", len(res.EROFSLayers))
 		}
+		erofsPath := res.EROFSLayers[0].Path
+		if !filepath.IsAbs(erofsPath) || !strings.HasSuffix(erofsPath, ".erofs") {
+			return nil, fmt.Errorf("the image provider plugin returned invalid EROFS layer path %q (must be absolute and end with .erofs)", erofsPath)
+		}
 		erofsDigest := res.EROFSLayers[0].Digest
 		if erofsDigest == "" {
 			erofsDigest = digest.String()
@@ -173,7 +178,7 @@ func streamedImage(res *providerclient.PrepareResult, leaseID string, form image
 		return &imagecache.Image{
 			Digest:              digest,
 			Config:              *res.Config,
-			ProviderEROFSPath:   res.EROFSLayers[0].Path,
+			ProviderEROFSPath:   erofsPath,
 			ProviderEROFSDigest: erofsDigest,
 			LeaseID:             leaseID,
 		}, nil

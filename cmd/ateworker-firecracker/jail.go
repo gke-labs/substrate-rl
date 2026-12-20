@@ -394,26 +394,40 @@ func grantJailRO(path string) error {
 	return walkSameDevice(path, grantGroupRead)
 }
 
+func canSkipGrantGroupRead(st *unix.Stat_t, need uint32) bool {
+	if st.Mode&need != need {
+		return false
+	}
+	if st.Gid == jailGID && st.Mode&(need<<3) != need<<3 {
+		return false
+	}
+	if st.Uid >= jailUIDBase && st.Uid < jailUIDBase+jailUIDRange {
+		return false
+	}
+	return true
+}
+
 func grantGroupRead(path string, st *unix.Stat_t) error {
 	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
 		return nil
 	}
 	// Already world-readable (e.g. read-only FUSE/EROFS image mounts with
-	// 0444/0555): skip lchown/chmod so read-only filesystems do not fail
-	// with EROFS or ENOSYS.
+	// 0444/0555) and not subject to more restrictive owner/group bits for
+	// the jail UID/GID: skip lchown/chmod so read-only filesystems do not
+	// fail with EROFS or ENOSYS.
 	need := uint32(0o004)
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 		need = 0o005
 	}
-	if st.Mode&need == need {
+	if canSkipGrantGroupRead(st, need) {
 		return nil
 	}
 	if err := os.Lchown(path, -1, jailGID); err != nil {
 		return err
 	}
-	mode := st.Mode&0o7777 | 0o040
-	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-		mode |= 0o010
+	mode := st.Mode&0o7777 | (need << 3)
+	if st.Uid >= jailUIDBase && st.Uid < jailUIDBase+jailUIDRange {
+		mode |= need << 6
 	}
 	return os.Chmod(path, os.FileMode(mode&0o777)|unixModeBits(mode))
 }

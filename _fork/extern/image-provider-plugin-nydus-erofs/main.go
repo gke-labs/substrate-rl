@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -31,27 +32,99 @@ import (
 	"google.golang.org/grpc"
 )
 
+func readTrimmedFile(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, s := range strings.Split(raw, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+type gracefulStopper interface {
+	GracefulStop()
+}
+
+// shutdownPlugin drains active leases while keeping gRPC open so atelet can
+// observe PLUGIN_STATE_DRAINING via CanProvide and release leases, then stops
+// gRPC, unmounts FUSE, and writes drainCompleteFile only after unmount succeeds.
+func shutdownPlugin(
+	ctx context.Context,
+	srv *nydusEROFSServer,
+	grpcSrv gracefulStopper,
+	unmount func() error,
+	listenSocket, drainCompleteFile string,
+) error {
+	srv.draining.Store(true)
+	if err := srv.WaitForNoLeases(ctx); err != nil {
+		slog.Warn("drain wait ended before all leases were released", slog.Any("err", err))
+	}
+	grpcSrv.GracefulStop()
+	if listenSocket != "" {
+		_ = os.Remove(listenSocket)
+	}
+	if err := unmount(); err != nil {
+		return fmt.Errorf("unmounting FUSE: %w", err)
+	}
+	if drainCompleteFile != "" {
+		if err := os.WriteFile(drainCompleteFile, []byte("ok\n"), 0o644); err != nil {
+			return fmt.Errorf("writing drain complete file: %w", err)
+		}
+	}
+	return nil
+}
+
 func main() {
 	var (
-		mode               = flag.String("mode", "plugin", "Run mode: 'plugin' (node FUSE+gRPC ImageProviderPlugin) or 'range-proxy' (stateless in-memory HTTP Range cache proxy)")
-		listenSocket       = flag.String("listen-socket", "/run/ate/image-provider.sock", "Unix socket path for ImageProviderPlugin gRPC")
-		mountDir           = flag.String("mount-dir", "/var/lib/ate/nydus-erofs", "FUSE mountpoint exposing <digest>.erofs files")
-		cacheDir           = flag.String("cache-dir", "/var/lib/ate/nydus-erofs-cache", "Local cache dir for image.boot metadata files")
-		drainCompleteFile  = flag.String("drain-complete-file", "/run/ate/drain-complete", "File touched after graceful shutdown")
-		chunkCacheMiB      = flag.Int64("chunk-cache-mib", 512, "In-memory content-addressed decompressed chunk LRU size (MiB)")
-		windowCacheMiB     = flag.Int64("window-cache-mib", 512, "In-memory HTTP Range window LRU size (MiB)")
-		windowSizeKiB      = flag.Int64("window-size-kib", 512, "HTTP Range fetch window size (KiB)")
-		blobMirror         = flag.String("blob-mirror", "", "Optional comma-separated HTTP registry mirror/cache proxy base URLs for data blob Range reads; falls back to upstream HTTPS on error")
-		blobMirrorHeadless = flag.String("blob-mirror-headless", "", "Optional headless Kubernetes Service host:port (e.g. nydus-range-cache.ns.svc.cluster.local:8080) resolved via DNS for rendezvous-hashed Range reads")
-		blobMirrorHosts    = flag.String("blob-mirror-hosts", "", "Optional comma-separated registry hostnames to route through --blob-mirror / --blob-mirror-headless (default: all hosts)")
-		warmupRegistry     = flag.String("warmup-registry", "", "Optional registry hostname to pre-warm OAuth token and HTTP/2 connection pool on startup")
-		proxyListen        = flag.String("proxy-listen", ":8080", "Listen address for --mode=range-proxy")
-		proxyCacheMiB      = flag.Int64("proxy-cache-mib", 2048, "In-memory LRU size (MiB) for --mode=range-proxy")
+		mode                = flag.String("mode", "plugin", "Run mode: 'plugin' (node FUSE+gRPC ImageProviderPlugin) or 'range-proxy' (stateless in-memory HTTP Range cache proxy)")
+		listenSocket        = flag.String("listen-socket", "/run/ate/image-provider.sock", "Unix socket path for ImageProviderPlugin gRPC")
+		mountDir            = flag.String("mount-dir", "/var/lib/ate/nydus-erofs", "FUSE mountpoint exposing <digest>.erofs files")
+		cacheDir            = flag.String("cache-dir", "/var/lib/ate/nydus-erofs-cache", "Local cache dir for image.boot metadata files")
+		drainCompleteFile   = flag.String("drain-complete-file", "/run/ate/drain-complete", "File touched after graceful shutdown and FUSE unmount")
+		drainTimeout        = flag.Duration("drain-timeout", 5*time.Minute, "Max time to wait for active leases to release during graceful drain")
+		chunkCacheMiB       = flag.Int64("chunk-cache-mib", 512, "In-memory content-addressed decompressed chunk LRU size (MiB)")
+		windowCacheMiB      = flag.Int64("window-cache-mib", 512, "In-memory HTTP Range window LRU size (MiB)")
+		windowSizeKiB       = flag.Int64("window-size-kib", 512, "HTTP Range fetch window size (KiB)")
+		blobMirror          = flag.String("blob-mirror", "", "Optional comma-separated HTTPS registry mirror/cache proxy base URLs for data blob Range reads; requires --blob-mirror-hosts")
+		blobMirrorHeadless  = flag.String("blob-mirror-headless", "", "Optional headless Kubernetes Service host:port resolved via DNS for rendezvous-hashed Range reads; requires --blob-mirror-hosts")
+		blobMirrorScheme    = flag.String("blob-mirror-scheme", "https", "Scheme for --blob-mirror-headless peers ('https' or 'http'; Authorization is never sent over http)")
+		blobMirrorHosts     = flag.String("blob-mirror-hosts", "", "Comma-separated registry hostnames allowed to route through --blob-mirror / --blob-mirror-headless (required when mirror is configured)")
+		blobMirrorAuthFile  = flag.String("blob-mirror-auth-token-file", "", "Optional path to shared secret file sent in X-Proxy-Auth to HTTPS mirror peers")
+		allowAmbientGCEAuth = flag.Bool("allow-ambient-gce-auth", false, "Opt in to using ambient GCE metadata OAuth tokens for .pkg.dev / gcr.io when no explicit RegistryAuth is supplied")
+		warmupRegistry      = flag.String("warmup-registry", "", "Optional registry hostname to pre-warm HTTP/2 connection pool on startup")
+		proxyListen         = flag.String("proxy-listen", ":8080", "Listen address for --mode=range-proxy")
+		proxyCacheMiB       = flag.Int64("proxy-cache-mib", 2048, "In-memory LRU size (MiB) for --mode=range-proxy")
+		proxyAllowedHosts   = flag.String("proxy-allowed-hosts", "", "Comma-separated allowlist of upstream registry hostnames for --mode=range-proxy (required)")
+		proxyAuthTokenFile  = flag.String("proxy-auth-token-file", "", "Optional path to shared secret file required in X-Proxy-Auth for --mode=range-proxy")
+		proxyTLSCertFile    = flag.String("proxy-tls-cert", "", "Optional TLS certificate file for --mode=range-proxy")
+		proxyTLSKeyFile     = flag.String("proxy-tls-key", "", "Optional TLS private key file for --mode=range-proxy")
 	)
 	flag.Parse()
 
 	if *mode == "range-proxy" {
-		runRangeProxy(*proxyListen, *proxyCacheMiB, strings.TrimSpace(*warmupRegistry))
+		allowed := splitCSV(*proxyAllowedHosts)
+		if len(allowed) == 0 {
+			slog.Error("--proxy-allowed-hosts is required in --mode=range-proxy")
+			os.Exit(1)
+		}
+		tok, err := readTrimmedFile(*proxyAuthTokenFile)
+		if err != nil {
+			slog.Error("failed to read --proxy-auth-token-file", slog.Any("err", err))
+			os.Exit(1)
+		}
+		runRangeProxy(*proxyListen, *proxyCacheMiB, strings.TrimSpace(*warmupRegistry), allowed, tok, *allowAmbientGCEAuth, *proxyTLSCertFile, *proxyTLSKeyFile)
 		return
 	}
 
@@ -74,24 +147,33 @@ func main() {
 	_ = os.Remove(*listenSocket)
 
 	var mirrorURLs []string
-	for _, u := range strings.Split(*blobMirror, ",") {
-		if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" {
+	for _, u := range splitCSV(*blobMirror) {
+		if u = strings.TrimRight(u, "/"); u != "" {
 			mirrorURLs = append(mirrorURLs, u)
 		}
 	}
-	var mirrorHosts []string
-	for _, h := range strings.Split(*blobMirrorHosts, ",") {
-		if h = strings.TrimSpace(h); h != "" {
-			mirrorHosts = append(mirrorHosts, h)
-		}
+	mirrorHeadless := strings.TrimSpace(*blobMirrorHeadless)
+	mirrorHosts := splitCSV(*blobMirrorHosts)
+	if (len(mirrorURLs) > 0 || mirrorHeadless != "") && len(mirrorHosts) == 0 {
+		slog.Error("--blob-mirror-hosts is required whenever --blob-mirror or --blob-mirror-headless is configured")
+		os.Exit(1)
 	}
+	mirrorAuthTok, err := readTrimmedFile(*blobMirrorAuthFile)
+	if err != nil {
+		slog.Error("failed to read --blob-mirror-auth-token-file", slog.Any("err", err))
+		os.Exit(1)
+	}
+
 	store := newBlobStoreWithOptions(BlobStoreOptions{
-		ChunkCacheBytes:    *chunkCacheMiB << 20,
-		WindowCacheBytes:   *windowCacheMiB << 20,
-		WindowSizeBytes:    uint64(*windowSizeKiB) << 10,
-		BlobMirrorURLs:     mirrorURLs,
-		BlobMirrorHeadless: strings.TrimSpace(*blobMirrorHeadless),
-		BlobMirrorHosts:    mirrorHosts,
+		ChunkCacheBytes:     *chunkCacheMiB << 20,
+		WindowCacheBytes:    *windowCacheMiB << 20,
+		WindowSizeBytes:     uint64(*windowSizeKiB) << 10,
+		BlobMirrorURLs:      mirrorURLs,
+		BlobMirrorHeadless:  mirrorHeadless,
+		BlobMirrorScheme:    strings.TrimSpace(*blobMirrorScheme),
+		BlobMirrorHosts:     mirrorHosts,
+		BlobMirrorAuthToken: mirrorAuthTok,
+		AllowAmbientGCEAuth: *allowAmbientGCEAuth,
 	})
 	if host := strings.TrimSpace(*warmupRegistry); host != "" {
 		go func() {
@@ -106,10 +188,13 @@ func main() {
 		slog.Error("failed to mount FUSE", slog.String("mountDir", *mountDir), slog.Any("err", err))
 		os.Exit(1)
 	}
+	store.mirrorMu.RLock()
+	initialMirrorPeers := len(store.blobMirrorURLs)
+	store.mirrorMu.RUnlock()
 	slog.Info("mounted lazy Nydus EROFS FUSE", slog.String("mountDir", *mountDir),
 		slog.Int64("chunkCacheMiB", *chunkCacheMiB), slog.Int64("windowCacheMiB", *windowCacheMiB),
 		slog.Int64("windowSizeKiB", *windowSizeKiB), slog.String("blobMirrorHeadless", store.blobMirrorHeadless),
-		slog.Int("mirrorPeers", len(store.blobMirrorURLs)))
+		slog.Int("mirrorPeers", initialMirrorPeers))
 
 	lis, err := net.Listen("unix", *listenSocket)
 	if err != nil {
@@ -153,29 +238,39 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	shutdownDone := make(chan error, 1)
+	shutdownStarted := make(chan struct{})
 	go func() {
 		sig := <-sigCh
-		slog.Info("shutting down nydus-erofs plugin", slog.String("signal", sig.String()))
-		srv.draining.Store(true)
-		grpcSrv.GracefulStop()
-		_ = fuseSrv.Unmount()
-		_ = os.Remove(*listenSocket)
-		if *drainCompleteFile != "" {
-			_ = os.WriteFile(*drainCompleteFile, []byte("ok\n"), 0o644)
-		}
+		close(shutdownStarted)
+		slog.Info("draining nydus-erofs plugin", slog.String("signal", sig.String()))
+		dctx, cancel := context.WithTimeout(context.Background(), *drainTimeout)
+		defer cancel()
+		shutdownDone <- shutdownPlugin(dctx, srv, grpcSrv, fuseSrv.Unmount, *listenSocket, *drainCompleteFile)
 	}()
 
 	slog.Info("listening for ImageProviderPlugin gRPC", slog.String("sock", *listenSocket))
-	if err := grpcSrv.Serve(lis); err != nil {
-		slog.Error("gRPC server exited with error", slog.Any("err", err))
-		os.Exit(1)
+	serveErr := grpcSrv.Serve(lis)
+	select {
+	case <-shutdownStarted:
+		if err := <-shutdownDone; err != nil {
+			slog.Error("graceful shutdown failed", slog.Any("err", err))
+			os.Exit(1)
+		}
+	default:
+		if serveErr != nil {
+			_ = fuseSrv.Unmount()
+			slog.Error("gRPC server exited with error", slog.Any("err", serveErr))
+			os.Exit(1)
+		}
 	}
 }
 
-func runRangeProxy(listenAddr string, cacheMiB int64, warmupHost string) {
+func runRangeProxy(listenAddr string, cacheMiB int64, warmupHost string, allowedHosts []string, proxyAuthToken string, allowAmbientGCE bool, tlsCert, tlsKey string) {
 	store := newBlobStoreWithOptions(BlobStoreOptions{
-		ChunkCacheBytes:  16 << 20,
-		WindowCacheBytes: 16 << 20,
+		ChunkCacheBytes:     16 << 20,
+		WindowCacheBytes:    16 << 20,
+		AllowAmbientGCEAuth: allowAmbientGCE,
 	})
 	if warmupHost != "" {
 		go func() {
@@ -184,7 +279,11 @@ func runRangeProxy(listenAddr string, cacheMiB int64, warmupHost string) {
 			store.Warmup(wctx, warmupHost)
 		}()
 	}
-	proxy := newRangeCacheProxy(store, cacheMiB<<20)
+	proxy := newRangeCacheProxy(store, rangeProxyOptions{
+		CacheBytes:     cacheMiB << 20,
+		AllowedHosts:   allowedHosts,
+		ProxyAuthToken: proxyAuthToken,
+	})
 	go func() {
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
@@ -213,7 +312,13 @@ func runRangeProxy(listenAddr string, cacheMiB int64, warmupHost string) {
 		_ = httpSrv.Shutdown(ctx)
 	}()
 	slog.Info("listening for range-proxy HTTP", slog.String("addr", listenAddr), slog.Int64("cacheMiB", cacheMiB))
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	var err error
+	if tlsCert != "" && tlsKey != "" {
+		err = httpSrv.ListenAndServeTLS(tlsCert, tlsKey)
+	} else {
+		err = httpSrv.ListenAndServe()
+	}
+	if err != nil && err != http.ErrServerClosed {
 		slog.Error("range-proxy exited with error", slog.Any("err", err))
 		os.Exit(1)
 	}

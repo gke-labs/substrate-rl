@@ -417,4 +417,17 @@ func TestPrepareOCIDirectoryBuildVMDKWithImageProvider(t *testing.T) {
 	if err := populateContainerVMDKs(t.Context(), store, "app", badVolSpec); err == nil {
 		t.Fatal("populateContainerVMDKs accepted image volume LowerDirs without StoreLayers")
 	}
+
+	// streamedImage must reject non-absolute or non-.erofs paths for LAYER_FORM_EROFS.
+	for _, badPath := range []string{"relative.erofs", "/var/lib/ate/nydus-erofs/image.img", "/var/lib/ate/nydus-erofs/dir"} {
+		badRes := &providerclient.PrepareResult{
+			ImageDigest: testStreamedDigest,
+			Config:      &v1.Config{Cmd: []string{"/bin/sh"}},
+			Form:        imageprovider.LayerForm_LAYER_FORM_EROFS,
+			EROFSLayers: []providerclient.EROFSLayer{{Path: badPath, Digest: testStreamedDigest}},
+		}
+		if _, err := streamedImage(badRes, "actor-bad/app", imageprovider.LayerForm_LAYER_FORM_EROFS); err == nil {
+			t.Errorf("streamedImage accepted invalid EROFS path %q, want error", badPath)
+		}
+	}
 }

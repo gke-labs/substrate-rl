@@ -19,15 +19,19 @@ import (
 	"compress/gzip"
 	"container/list"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -126,53 +130,208 @@ func (c *shardedLRU) Put(key string, val []byte) {
 	}
 }
 
-// authManager caches GCE metadata OAuth tokens and explicit per-host registry credentials.
-type authManager struct {
-	mu           sync.RWMutex
-	httpClient   *http.Client
-	gceToken     string
-	gceExpiry    time.Time
-	hostHeaders  map[string]string
-	bearerTokens map[string]cachedBearer
-}
-
-type cachedBearer struct {
-	token  string
-	expiry time.Time
-}
-
-func newAuthManager(httpClient *http.Client) *authManager {
-	return &authManager{
-		httpClient:   httpClient,
-		hostHeaders:  make(map[string]string),
-		bearerTokens: make(map[string]cachedBearer),
+// parseStrictUpstreamHost validates a bare "host" or "host:port" registry
+// authority with no scheme, userinfo, path, query, fragment, or whitespace.
+func parseStrictUpstreamHost(raw string) (string, error) {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return "", errors.New("empty upstream host")
 	}
+	if strings.ContainsAny(h, "/\\?#@ \t\r\n") {
+		return "", fmt.Errorf("invalid upstream host %q", raw)
+	}
+	u, err := url.Parse("https://" + h)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Host != h {
+		return "", fmt.Errorf("invalid upstream host %q", raw)
+	}
+	hostname := u.Hostname()
+	if hostname == "" {
+		return "", fmt.Errorf("empty hostname in %q", raw)
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("invalid port in %q", raw)
+		}
+	}
+	return u.Host, nil
 }
 
-func (a *authManager) RecordAuth(host string, auth *imageprovider.RegistryAuth) {
-	if auth == nil || host == "" {
-		return
+func isGoogleRegistry(host string) bool {
+	valid, err := parseStrictUpstreamHost(host)
+	if err != nil {
+		return false
 	}
-	var hdr string
+	hostname := valid
+	if h, _, err := net.SplitHostPort(valid); err == nil {
+		hostname = h
+	}
+	hostname = strings.ToLower(hostname)
+	if hostname == "gcr.io" {
+		return true
+	}
+	if strings.HasSuffix(hostname, ".gcr.io") && len(hostname) > len(".gcr.io") {
+		return true
+	}
+	if strings.HasSuffix(hostname, ".pkg.dev") && len(hostname) > len(".pkg.dev") {
+		return true
+	}
+	return false
+}
+
+func authHeaderFromProto(auth *imageprovider.RegistryAuth) string {
+	if auth == nil {
+		return ""
+	}
 	switch {
 	case auth.GetRegistryToken() != "":
-		hdr = "Bearer " + auth.GetRegistryToken()
+		return "Bearer " + auth.GetRegistryToken()
 	case auth.GetIdentityToken() != "":
-		hdr = "Bearer " + auth.GetIdentityToken()
+		return "Bearer " + auth.GetIdentityToken()
 	case auth.GetAuth() != "":
-		hdr = "Basic " + auth.GetAuth()
+		return "Basic " + auth.GetAuth()
 	case auth.GetUsername() != "" || auth.GetPassword() != "":
 		raw := base64.StdEncoding.EncodeToString([]byte(auth.GetUsername() + ":" + auth.GetPassword()))
-		hdr = "Basic " + raw
+		return "Basic " + raw
+	default:
+		return ""
 	}
-	if hdr != "" {
-		a.mu.Lock()
-		a.hostHeaders[host] = hdr
-		a.mu.Unlock()
+}
+
+func hashAuthHeader(hdr string) string {
+	if hdr == "" {
+		return "anon"
+	}
+	sum := sha256.Sum256([]byte(hdr))
+	return hex.EncodeToString(sum[:16])
+}
+
+type leaseAuth struct {
+	digestHex string
+	host      string
+	header    string
+	updatedAt int64
+}
+
+// authManager manages lease-scoped explicit registry credentials and optional
+// ambient GCE metadata OAuth tokens. Explicit request/lease credentials always
+// take precedence over ambient GCE metadata tokens, and ambient metadata is
+// only used when allowAmbientGCE is explicitly enabled.
+type authManager struct {
+	mu              sync.RWMutex
+	httpClient      *http.Client
+	allowAmbientGCE bool
+	gceToken        string
+	gceExpiry       time.Time
+	seq             atomic.Int64
+	leaseHeaders    map[string]leaseAuth           // leaseID -> leaseAuth
+	digestLeases    map[string]map[string]struct{} // digestHex -> set of leaseID
+}
+
+func newAuthManager(httpClient *http.Client, allowAmbientGCE bool) *authManager {
+	return &authManager{
+		httpClient:      httpClient,
+		allowAmbientGCE: allowAmbientGCE,
+		leaseHeaders:    make(map[string]leaseAuth),
+		digestLeases:    make(map[string]map[string]struct{}),
+	}
+}
+
+func (a *authManager) SetLeaseAuth(leaseID, digestHex, host string, auth *imageprovider.RegistryAuth) {
+	if leaseID == "" || digestHex == "" {
+		return
+	}
+	hdr := authHeaderFromProto(auth)
+	if auth != nil && auth.GetServerAddress() != "" {
+		if valid, err := parseStrictUpstreamHost(auth.GetServerAddress()); err == nil {
+			host = valid
+		}
+	}
+	seq := a.seq.Add(1)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if prev, ok := a.leaseHeaders[leaseID]; ok && prev.digestHex != digestHex {
+		if set := a.digestLeases[prev.digestHex]; set != nil {
+			delete(set, leaseID)
+			if len(set) == 0 {
+				delete(a.digestLeases, prev.digestHex)
+			}
+		}
+	}
+	a.leaseHeaders[leaseID] = leaseAuth{
+		digestHex: digestHex,
+		host:      host,
+		header:    hdr,
+		updatedAt: seq,
+	}
+	set := a.digestLeases[digestHex]
+	if set == nil {
+		set = make(map[string]struct{})
+		a.digestLeases[digestHex] = set
+	}
+	set[leaseID] = struct{}{}
+}
+
+func (a *authManager) RefreshLeaseAuth(leaseID string, auth *imageprovider.RegistryAuth) bool {
+	if leaseID == "" {
+		return false
+	}
+	hdr := authHeaderFromProto(auth)
+	seq := a.seq.Add(1)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	rec, ok := a.leaseHeaders[leaseID]
+	if !ok {
+		return false
+	}
+	if auth != nil && auth.GetServerAddress() != "" {
+		if valid, err := parseStrictUpstreamHost(auth.GetServerAddress()); err == nil {
+			rec.host = valid
+		}
+	}
+	rec.header = hdr
+	rec.updatedAt = seq
+	a.leaseHeaders[leaseID] = rec
+	return true
+}
+
+func (a *authManager) DeleteLeaseAuth(leaseID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	prev, ok := a.leaseHeaders[leaseID]
+	if !ok {
+		return
+	}
+	delete(a.leaseHeaders, leaseID)
+	if set := a.digestLeases[prev.digestHex]; set != nil {
+		delete(set, leaseID)
+		if len(set) == 0 {
+			delete(a.digestLeases, prev.digestHex)
+		}
+	}
+}
+
+func (a *authManager) RetainLeases(active map[string]struct{}) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for leaseID, prev := range a.leaseHeaders {
+		if _, keep := active[leaseID]; keep {
+			continue
+		}
+		delete(a.leaseHeaders, leaseID)
+		if set := a.digestLeases[prev.digestHex]; set != nil {
+			delete(set, leaseID)
+			if len(set) == 0 {
+				delete(a.digestLeases, prev.digestHex)
+			}
+		}
 	}
 }
 
 func (a *authManager) getGCEToken(ctx context.Context, forceRefresh bool) (string, error) {
+	if !a.allowAmbientGCE {
+		return "", errors.New("ambient GCE auth disabled")
+	}
 	a.mu.RLock()
 	if !forceRefresh && a.gceToken != "" && time.Now().Before(a.gceExpiry) {
 		tok := a.gceToken
@@ -204,7 +363,7 @@ func (a *authManager) getGCEToken(ctx context.Context, forceRefresh bool) (strin
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&tokResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tokResp); err != nil {
 		return "", err
 	}
 	if tokResp.AccessToken == "" {
@@ -219,49 +378,87 @@ func (a *authManager) getGCEToken(ctx context.Context, forceRefresh bool) (strin
 	return a.gceToken, nil
 }
 
-func isGoogleRegistry(host string) bool {
-	return strings.HasSuffix(host, ".pkg.dev") || host == "gcr.io" || strings.HasSuffix(host, ".gcr.io")
-}
-
-func (a *authManager) AuthHeader(ctx context.Context, host string, forceRefresh bool) string {
-	// Prefer GCE metadata OAuth token for Google Artifact Registry / GCR when available.
-	if isGoogleRegistry(host) {
+// ResolveAuth returns explicitHdr when non-empty; otherwise it falls back to
+// ambient GCE metadata OAuth tokens only when allowAmbientGCE is enabled and
+// host is a Google registry.
+func (a *authManager) ResolveAuth(ctx context.Context, host, explicitHdr string, forceRefresh bool) string {
+	if explicitHdr != "" {
+		return explicitHdr
+	}
+	if a.allowAmbientGCE && isGoogleRegistry(host) {
 		if tok, err := a.getGCEToken(ctx, forceRefresh); err == nil && tok != "" {
 			return "Bearer " + tok
 		}
 	}
-	a.mu.RLock()
-	hdr := a.hostHeaders[host]
-	a.mu.RUnlock()
-	return hdr
+	return ""
+}
+
+// AuthHeaderForDigest returns the freshest explicit credential bound to an
+// active lease for digestHex on host. Only when no lease for digestHex carries
+// explicit credentials (and allowAmbientGCE is enabled) does it fall back to
+// the ambient GCE metadata token.
+func (a *authManager) AuthHeaderForDigest(ctx context.Context, digestHex, host string, forceRefresh bool) string {
+	var bestHdr string
+	var bestSeq int64
+	if digestHex != "" {
+		a.mu.RLock()
+		for leaseID := range a.digestLeases[digestHex] {
+			rec, ok := a.leaseHeaders[leaseID]
+			if !ok || rec.header == "" {
+				continue
+			}
+			if rec.host != "" && rec.host != host {
+				continue
+			}
+			if rec.updatedAt >= bestSeq {
+				bestSeq = rec.updatedAt
+				bestHdr = rec.header
+			}
+		}
+		a.mu.RUnlock()
+	}
+	if bestHdr != "" {
+		return bestHdr
+	}
+	if a.allowAmbientGCE && isGoogleRegistry(host) {
+		if tok, err := a.getGCEToken(ctx, forceRefresh); err == nil && tok != "" {
+			return "Bearer " + tok
+		}
+	}
+	return ""
 }
 
 // BlobStoreOptions configures BlobStore caches, windowing, and optional mirror proxy.
 type BlobStoreOptions struct {
-	ChunkCacheBytes    int64
-	WindowCacheBytes   int64
-	WindowSizeBytes    uint64
-	BlobMirrorURLs     []string // static mirror base URLs (e.g. http://127.0.0.1:4001)
-	BlobMirrorHeadless string   // optional headless Service host:port resolved via DNS for rendezvous hashing
-	BlobMirrorHosts    []string
-	UpstreamScheme     string // defaults to "https"
+	ChunkCacheBytes     int64
+	WindowCacheBytes    int64
+	WindowSizeBytes     uint64
+	BlobMirrorURLs      []string // static mirror base URLs (e.g. https://127.0.0.1:4001)
+	BlobMirrorHeadless  string   // optional headless Service host:port resolved via DNS for rendezvous hashing
+	BlobMirrorScheme    string   // defaults to "https"
+	BlobMirrorHosts     []string // required allowlist of registry hosts routed through mirror
+	BlobMirrorAuthToken string   // optional shared secret sent as X-Proxy-Auth over HTTPS mirrors
+	UpstreamScheme      string   // defaults to "https"
+	AllowAmbientGCEAuth bool     // explicit opt-in to use GCE metadata token when no explicit auth is provided
 }
 
 // BlobStore fetches and caches RAFS v6 chunks via HTTP Range requests with 2-tier LRU caching.
 type BlobStore struct {
-	httpClient         *http.Client
-	mirrorClient       *http.Client
-	auth               *authManager
-	windowSize         uint64
-	upstreamScheme     string
-	blobMirrorHeadless string
-	mirrorMu           sync.RWMutex
-	blobMirrorURLs     []string
-	blobMirrorHosts    map[string]struct{}
-	chunkCache         *shardedLRU
-	windowCache        *shardedLRU
-	windowSF           singleflight.Group
-	zstdDecPool        sync.Pool
+	httpClient          *http.Client
+	mirrorClient        *http.Client
+	auth                *authManager
+	windowSize          uint64
+	upstreamScheme      string
+	blobMirrorHeadless  string
+	blobMirrorScheme    string
+	blobMirrorAuthToken string
+	mirrorMu            sync.RWMutex
+	blobMirrorURLs      []string
+	blobMirrorHosts     map[string]struct{}
+	chunkCache          *shardedLRU
+	windowCache         *shardedLRU
+	windowSF            singleflight.Group
+	zstdDecPool         sync.Pool
 
 	// Metrics (atomic counters)
 	chunkHits       atomic.Int64
@@ -316,11 +513,17 @@ func newBlobStoreWithOptions(opts BlobStoreOptions) *BlobStore {
 	if scheme == "" {
 		scheme = "https"
 	}
+	mirrorScheme := opts.BlobMirrorScheme
+	if mirrorScheme == "" {
+		mirrorScheme = "https"
+	}
 	var hostSet map[string]struct{}
 	if len(opts.BlobMirrorHosts) > 0 {
 		hostSet = make(map[string]struct{}, len(opts.BlobMirrorHosts))
 		for _, h := range opts.BlobMirrorHosts {
-			hostSet[h] = struct{}{}
+			if valid, err := parseStrictUpstreamHost(h); err == nil {
+				hostSet[valid] = struct{}{}
+			}
 		}
 	}
 	var urls []string
@@ -331,18 +534,20 @@ func newBlobStoreWithOptions(opts BlobStoreOptions) *BlobStore {
 	}
 	slices.Sort(urls)
 	bs := &BlobStore{
-		httpClient:         hc,
-		mirrorClient:       mc,
-		auth:               newAuthManager(hc),
-		windowSize:         winSize,
-		upstreamScheme:     scheme,
-		blobMirrorHeadless: strings.TrimSpace(opts.BlobMirrorHeadless),
-		blobMirrorURLs:     urls,
-		blobMirrorHosts:    hostSet,
-		chunkCache:         newShardedLRU(opts.ChunkCacheBytes),
-		windowCache:        newShardedLRU(opts.WindowCacheBytes),
+		httpClient:          hc,
+		mirrorClient:        mc,
+		auth:                newAuthManager(hc, opts.AllowAmbientGCEAuth),
+		windowSize:          winSize,
+		upstreamScheme:      scheme,
+		blobMirrorHeadless:  strings.TrimSpace(opts.BlobMirrorHeadless),
+		blobMirrorScheme:    mirrorScheme,
+		blobMirrorAuthToken: strings.TrimSpace(opts.BlobMirrorAuthToken),
+		blobMirrorURLs:      urls,
+		blobMirrorHosts:     hostSet,
+		chunkCache:          newShardedLRU(opts.ChunkCacheBytes),
+		windowCache:         newShardedLRU(opts.WindowCacheBytes),
 	}
-	if bs.blobMirrorHeadless != "" {
+	if bs.blobMirrorHeadless != "" && len(bs.blobMirrorHosts) > 0 {
 		bs.refreshHeadlessMirrors()
 		go func() {
 			ticker := time.NewTicker(15 * time.Second)
@@ -354,7 +559,12 @@ func newBlobStoreWithOptions(opts BlobStoreOptions) *BlobStore {
 	}
 	bs.zstdDecPool = sync.Pool{
 		New: func() any {
-			dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+			dec, err := zstd.NewReader(
+				nil,
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderMaxWindow(uint64(maxChunkUncompSize)),
+				zstd.WithDecoderMaxMemory(uint64(maxChunkUncompSize)*2),
+			)
 			if err != nil {
 				panic(err)
 			}
@@ -368,7 +578,7 @@ func (s *BlobStore) refreshHeadlessMirrors() {
 	host, port, err := net.SplitHostPort(s.blobMirrorHeadless)
 	if err != nil {
 		host = s.blobMirrorHeadless
-		port = "8080"
+		port = "8443"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -378,7 +588,7 @@ func (s *BlobStore) refreshHeadlessMirrors() {
 	}
 	urls := make([]string, 0, len(addrs))
 	for _, ip := range addrs {
-		urls = append(urls, fmt.Sprintf("http://%s", net.JoinHostPort(ip, port)))
+		urls = append(urls, fmt.Sprintf("%s://%s", s.blobMirrorScheme, net.JoinHostPort(ip, port)))
 	}
 	slices.Sort(urls)
 	s.mirrorMu.Lock()
@@ -388,11 +598,13 @@ func (s *BlobStore) refreshHeadlessMirrors() {
 
 // pickMirrorURL selects the mirror replica for (blobID, winIdx) via rendezvous
 // hashing so all nodes in a cluster route the same blob window to the same pod.
+// Mirror routing requires an explicit non-empty blobMirrorHosts allowlist.
 func (s *BlobStore) pickMirrorURL(host, blobID string, winIdx uint64) string {
-	if len(s.blobMirrorHosts) > 0 {
-		if _, ok := s.blobMirrorHosts[host]; !ok {
-			return ""
-		}
+	if len(s.blobMirrorHosts) == 0 {
+		return ""
+	}
+	if _, ok := s.blobMirrorHosts[host]; !ok {
+		return ""
 	}
 	s.mirrorMu.RLock()
 	urls := s.blobMirrorURLs
@@ -419,18 +631,20 @@ func (s *BlobStore) pickMirrorURL(host, blobID string, winIdx uint64) string {
 	return bestURL
 }
 
-// Warmup pre-fetches the registry auth token and opens a warm HTTP/2 connection
-// so the first cold PrepareImage on a fresh node pays no cold-start handshake.
+// Warmup pre-fetches the registry auth token (if ambient GCE auth is enabled)
+// and opens a warm HTTP/2 connection so the first cold PrepareImage on a fresh
+// node pays no cold-start handshake.
 func (s *BlobStore) Warmup(ctx context.Context, host string) {
-	if host == "" {
-		return
-	}
-	url := fmt.Sprintf("%s://%s/v2/", s.upstreamScheme, host)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	validHost, err := parseStrictUpstreamHost(host)
 	if err != nil {
 		return
 	}
-	if hdr := s.auth.AuthHeader(ctx, host, false); hdr != "" {
+	u := fmt.Sprintf("%s://%s/v2/", s.upstreamScheme, validHost)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return
+	}
+	if hdr := s.auth.ResolveAuth(ctx, validHost, "", false); hdr != "" {
 		req.Header.Set("Authorization", hdr)
 	}
 	if resp, err := s.httpClient.Do(req); err == nil {
@@ -439,7 +653,19 @@ func (s *BlobStore) Warmup(ctx context.Context, host string) {
 	}
 }
 
-func (s *BlobStore) doAuthRequest(ctx context.Context, host, url string, extraHeaders map[string]string) (*http.Response, error) {
+func (s *BlobStore) doAuthRequestWithAuth(ctx context.Context, host, targetURL, explicitAuth string, extraHeaders map[string]string) (*http.Response, error) {
+	return s.doRequestWithResolver(ctx, targetURL, extraHeaders, explicitAuth != "", func(forceRefresh bool) string {
+		return s.auth.ResolveAuth(ctx, host, explicitAuth, forceRefresh)
+	})
+}
+
+func (s *BlobStore) doAuthRequestForDigest(ctx context.Context, digestHex, host, targetURL string, extraHeaders map[string]string) (*http.Response, error) {
+	return s.doRequestWithResolver(ctx, targetURL, extraHeaders, false, func(forceRefresh bool) string {
+		return s.auth.AuthHeaderForDigest(ctx, digestHex, host, forceRefresh)
+	})
+}
+
+func (s *BlobStore) doRequestWithResolver(ctx context.Context, targetURL string, extraHeaders map[string]string, hasExplicitAuth bool, resolveAuth func(forceRefresh bool) string) (*http.Response, error) {
 	var lastErr error
 	var nextDelay time.Duration
 	forceRefresh := false
@@ -466,7 +692,7 @@ func (s *BlobStore) doAuthRequest(ctx context.Context, host, url string, extraHe
 			case <-time.After(wait):
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -474,7 +700,7 @@ func (s *BlobStore) doAuthRequest(ctx context.Context, host, url string, extraHe
 			req.Header.Set(k, v)
 		}
 		if req.Header.Get("Authorization") == "" || forceRefresh {
-			if hdr := s.auth.AuthHeader(ctx, host, forceRefresh); hdr != "" {
+			if hdr := resolveAuth(forceRefresh); hdr != "" {
 				req.Header.Set("Authorization", hdr)
 			}
 		}
@@ -484,11 +710,11 @@ func (s *BlobStore) doAuthRequest(ctx context.Context, host, url string, extraHe
 			lastErr = err
 			continue
 		}
-		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && !hasExplicitAuth && s.auth.allowAmbientGCE {
 			_ = resp.Body.Close()
-			// Retry once with forced token refresh.
+			// Retry once with forced ambient token refresh when no explicit auth was given.
 			forceRefresh = true
-			lastErr = fmt.Errorf("HTTP 401 for %s", url)
+			lastErr = fmt.Errorf("HTTP 401 for %s", targetURL)
 			continue
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
@@ -501,7 +727,7 @@ func (s *BlobStore) doAuthRequest(ctx context.Context, host, url string, extraHe
 				}
 			}
 			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d for %s", resp.StatusCode, url)
+			lastErr = fmt.Errorf("HTTP %d for %s", resp.StatusCode, targetURL)
 			continue
 		}
 		return resp, nil
@@ -509,17 +735,26 @@ func (s *BlobStore) doAuthRequest(ctx context.Context, host, url string, extraHe
 	return nil, lastErr
 }
 
-func (s *BlobStore) fetchWindowFromMirror(ctx context.Context, mirrorBase, host, repoPath, blobID string, start, end uint64) ([]byte, error) {
-	url := fmt.Sprintf("%s/v2/%s/blobs/sha256:%s", mirrorBase, repoPath, blobID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func (s *BlobStore) fetchWindowFromMirror(ctx context.Context, mirrorBase, digestHex, host, repoPath, blobID string, start, end uint64) ([]byte, error) {
+	if end < start {
+		return nil, fmt.Errorf("invalid range [%d-%d]", start, end)
+	}
+	u := fmt.Sprintf("%s/v2/%s/blobs/sha256:%s", mirrorBase, repoPath, blobID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	req.Header.Set("X-Upstream-Host", host)
 	req.Header.Set("X-Dragonfly-Registry", fmt.Sprintf("%s://%s", s.upstreamScheme, host))
-	if hdr := s.auth.AuthHeader(ctx, host, false); hdr != "" {
-		req.Header.Set("Authorization", hdr)
+	// Never forward Authorization or proxy auth tokens over plaintext HTTP mirrors.
+	if strings.HasPrefix(mirrorBase, "https://") {
+		if hdr := s.auth.AuthHeaderForDigest(ctx, digestHex, host, false); hdr != "" {
+			req.Header.Set("Authorization", hdr)
+		}
+		if s.blobMirrorAuthToken != "" {
+			req.Header.Set("X-Proxy-Auth", s.blobMirrorAuthToken)
+		}
 	}
 	resp, err := s.mirrorClient.Do(req)
 	if err != nil {
@@ -530,56 +765,63 @@ func (s *BlobStore) fetchWindowFromMirror(ctx context.Context, mirrorBase, host,
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("mirror status %d", resp.StatusCode)
 	}
-	wantMax := int64(end-start+1) + 4096
 	if resp.StatusCode == http.StatusOK && start > 0 {
-		// Mirror ignored Range header on a non-zero offset; avoid buffering full blob.
 		return nil, fmt.Errorf("mirror returned 200 OK for non-zero range start=%d", start)
 	}
-	if resp.ContentLength > wantMax {
-		return nil, fmt.Errorf("mirror response too large: %d > %d", resp.ContentLength, wantMax)
+	wantLen := int64(end - start + 1)
+	if resp.ContentLength > wantLen {
+		return nil, fmt.Errorf("mirror response too large: %d > %d", resp.ContentLength, wantLen)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, wantMax))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, wantLen+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) >= wantMax {
-		return nil, fmt.Errorf("mirror response exceeded window size %d", end-start+1)
+	if int64(len(data)) > wantLen {
+		return nil, fmt.Errorf("mirror response exceeded window size %d", wantLen)
 	}
 	return data, nil
 }
 
-func (s *BlobStore) fetchWindow(ctx context.Context, host, repoPath, blobID string, compSize uint64, winIdx uint64) ([]byte, error) {
-	key := fmt.Sprintf("%s/%d", blobID, winIdx)
-	if data, ok := s.windowCache.Get(key); ok {
+func (s *BlobStore) fetchWindow(ctx context.Context, digestHex, host, repoPath, blobID string, compSize uint64, winIdx uint64) ([]byte, error) {
+	if s.windowSize == 0 || winIdx > math.MaxUint64/s.windowSize {
+		return nil, fmt.Errorf("window index %d overflow", winIdx)
+	}
+	start := winIdx * s.windowSize
+	if compSize > 0 && start >= compSize {
+		return nil, fmt.Errorf("blob %s window %d start %d >= compSize %d", shortDigest(blobID), winIdx, start, compSize)
+	}
+	end := start + s.windowSize - 1
+	if compSize > 0 && end >= compSize {
+		end = compSize - 1
+	}
+
+	cacheKey := fmt.Sprintf("%s|%s|%s/%d", host, repoPath, blobID, winIdx)
+	if data, ok := s.windowCache.Get(cacheKey); ok {
 		s.winHits.Add(1)
 		return data, nil
 	}
 	s.winMisses.Add(1)
 
-	v, err, _ := s.windowSF.Do(key, func() (any, error) {
-		if data, ok := s.windowCache.Get(key); ok {
+	sfKey := fmt.Sprintf("%s|%s", digestHex, cacheKey)
+	ch := s.windowSF.DoChan(sfKey, func() (any, error) {
+		if data, ok := s.windowCache.Get(cacheKey); ok {
 			return data, nil
 		}
 		// Detach from the first caller's FUSE/RPC cancellation so concurrent
-		// waiters on the same 1 MiB blob window are not poisoned if one aborts.
+		// waiters on the same blob window are not poisoned if one aborts.
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 		defer cancel()
-		start := winIdx * s.windowSize
-		end := start + s.windowSize - 1
-		if compSize > 0 && end >= compSize {
-			end = compSize - 1
-		}
 		if mirrorBase := s.pickMirrorURL(host, blobID, winIdx); mirrorBase != "" {
-			if data, merr := s.fetchWindowFromMirror(fetchCtx, mirrorBase, host, repoPath, blobID, start, end); merr == nil {
+			if data, merr := s.fetchWindowFromMirror(fetchCtx, mirrorBase, digestHex, host, repoPath, blobID, start, end); merr == nil {
 				s.mirrorHits.Add(1)
 				s.httpBytes.Add(int64(len(data)))
-				s.windowCache.Put(key, data)
+				s.windowCache.Put(cacheKey, data)
 				return data, nil
 			}
 			s.mirrorFallbacks.Add(1)
 		}
-		url := fmt.Sprintf("%s://%s/v2/%s/blobs/sha256:%s", s.upstreamScheme, host, repoPath, blobID)
-		resp, err := s.doAuthRequest(fetchCtx, host, url, map[string]string{
+		u := fmt.Sprintf("%s://%s/v2/%s/blobs/sha256:%s", s.upstreamScheme, host, repoPath, blobID)
+		resp, err := s.doAuthRequestForDigest(fetchCtx, digestHex, host, u, map[string]string{
 			"Range": fmt.Sprintf("bytes=%d-%d", start, end),
 		})
 		if err != nil {
@@ -588,36 +830,51 @@ func (s *BlobStore) fetchWindow(ctx context.Context, host, repoPath, blobID stri
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return nil, fmt.Errorf("blob range GET %s [%d-%d]: status %d: %s", blobID[:12], start, end, resp.StatusCode, string(body))
+			return nil, fmt.Errorf("blob range GET %s [%d-%d]: status %d: %s", shortDigest(blobID), start, end, resp.StatusCode, string(body))
 		}
-		data, err := io.ReadAll(resp.Body)
+		if resp.StatusCode == http.StatusOK && start > 0 {
+			return nil, fmt.Errorf("blob range GET %s [%d-%d]: upstream returned 200 OK for non-zero range", shortDigest(blobID), start, end)
+		}
+		wantLen := int64(end - start + 1)
+		data, err := io.ReadAll(io.LimitReader(resp.Body, wantLen+1))
 		if err != nil {
 			return nil, err
 		}
+		if int64(len(data)) > wantLen {
+			return nil, fmt.Errorf("blob range GET %s [%d-%d]: response exceeded %d bytes", shortDigest(blobID), start, end, wantLen)
+		}
 		s.httpBytes.Add(int64(len(data)))
-		s.windowCache.Put(key, data)
+		s.windowCache.Put(cacheKey, data)
 		return data, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]byte), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	return v.([]byte), nil
 }
 
-func (s *BlobStore) readCompressedBytes(ctx context.Context, host, repoPath string, dev *RAFSDevice, compOff uint64, compLen uint32) ([]byte, error) {
+func (s *BlobStore) readCompressedBytes(ctx context.Context, digestHex, host, repoPath string, dev *RAFSDevice, compOff uint64, compLen uint32) ([]byte, error) {
 	if compLen == 0 {
 		return nil, nil
+	}
+	if compOff > math.MaxUint64-uint64(compLen) {
+		return nil, fmt.Errorf("blob %s offset overflow: off=%d len=%d", shortDigest(dev.BlobID), compOff, compLen)
 	}
 	firstWin := compOff / s.windowSize
 	lastWin := (compOff + uint64(compLen) - 1) / s.windowSize
 	if firstWin == lastWin {
-		win, err := s.fetchWindow(ctx, host, repoPath, dev.BlobID, dev.CompSize, firstWin)
+		win, err := s.fetchWindow(ctx, digestHex, host, repoPath, dev.BlobID, dev.CompSize, firstWin)
 		if err != nil {
 			return nil, err
 		}
 		rel := compOff - firstWin*s.windowSize
-		if rel+uint64(compLen) > uint64(len(win)) {
-			return nil, fmt.Errorf("blob %s window %d truncated: want [%d..%d) have %d", dev.BlobID[:12], firstWin, rel, rel+uint64(compLen), len(win))
+		if rel > uint64(len(win)) || uint64(compLen) > uint64(len(win))-rel {
+			return nil, fmt.Errorf("blob %s window %d truncated: want [%d..%d) have %d", shortDigest(dev.BlobID), firstWin, rel, rel+uint64(compLen), len(win))
 		}
 		return win[rel : rel+uint64(compLen)], nil
 	}
@@ -625,7 +882,7 @@ func (s *BlobStore) readCompressedBytes(ctx context.Context, host, repoPath stri
 	out := make([]byte, compLen)
 	written := uint64(0)
 	for w := firstWin; w <= lastWin; w++ {
-		win, err := s.fetchWindow(ctx, host, repoPath, dev.BlobID, dev.CompSize, w)
+		win, err := s.fetchWindow(ctx, digestHex, host, repoPath, dev.BlobID, dev.CompSize, w)
 		if err != nil {
 			return nil, err
 		}
@@ -633,6 +890,9 @@ func (s *BlobStore) readCompressedBytes(ctx context.Context, host, repoPath stri
 		lo := uint64(0)
 		if compOff > wStart {
 			lo = compOff - wStart
+		}
+		if lo >= uint64(len(win)) {
+			return nil, fmt.Errorf("blob %s window %d truncated: offset %d >= len %d", shortDigest(dev.BlobID), w, lo, len(win))
 		}
 		need := uint64(compLen) - written
 		avail := uint64(len(win)) - lo
@@ -643,20 +903,33 @@ func (s *BlobStore) readCompressedBytes(ctx context.Context, host, repoPath stri
 		written += need
 	}
 	if written != uint64(compLen) {
-		return nil, fmt.Errorf("blob %s multi-window read short: got %d want %d", dev.BlobID[:12], written, compLen)
+		return nil, fmt.Errorf("blob %s multi-window read short: got %d want %d", shortDigest(dev.BlobID), written, compLen)
 	}
 	return out, nil
 }
 
+func chunkCacheKey(digestAlgo uint32, chunkID [32]byte) string {
+	var buf [33]byte
+	buf[0] = byte(digestAlgo)
+	copy(buf[1:], chunkID[:])
+	return string(buf[:])
+}
+
 func (s *BlobStore) getChunk(ctx context.Context, img *RAFSImage, dev *RAFSDevice, ch RAFSChunk) ([]byte, error) {
-	ckey := string(ch.ChunkID[:])
+	if ch.UncompSize == 0 || ch.UncompSize > maxChunkUncompSize {
+		return nil, fmt.Errorf("chunk uncomp size %d out of bounds (max %d)", ch.UncompSize, maxChunkUncompSize)
+	}
+	if dev.DigestAlgo != digestAlgoBlake3 && dev.DigestAlgo != digestAlgoSha256 {
+		return nil, fmt.Errorf("unsupported RAFS digest algorithm %d", dev.DigestAlgo)
+	}
+	ckey := chunkCacheKey(dev.DigestAlgo, ch.ChunkID)
 	if data, ok := s.chunkCache.Get(ckey); ok && uint32(len(data)) == ch.UncompSize {
 		s.chunkHits.Add(1)
 		return data, nil
 	}
 	s.chunkMisses.Add(1)
 
-	raw, err := s.readCompressedBytes(ctx, img.RepoHost, img.RepoPath, dev, ch.CompOff, ch.CompSize)
+	raw, err := s.readCompressedBytes(ctx, img.DigestHex, img.RepoHost, img.RepoPath, dev, ch.CompOff, ch.CompSize)
 	if err != nil {
 		return nil, err
 	}
@@ -672,13 +945,13 @@ func (s *BlobStore) getChunk(ctx context.Context, img *RAFSImage, dev *RAFSDevic
 			plain, err = dec.DecodeAll(raw, make([]byte, 0, ch.UncompSize))
 			s.zstdDecPool.Put(dec)
 			if err != nil {
-				return nil, fmt.Errorf("zstd decode chunk in %s: %w", dev.BlobID[:12], err)
+				return nil, fmt.Errorf("zstd decode chunk in %s: %w", shortDigest(dev.BlobID), err)
 			}
 		case compAlgoLZ4Block:
 			plain = make([]byte, ch.UncompSize)
 			n, err := lz4.UncompressBlock(raw, plain)
 			if err != nil {
-				return nil, fmt.Errorf("lz4 decode chunk in %s: %w", dev.BlobID[:12], err)
+				return nil, fmt.Errorf("lz4 decode chunk in %s: %w", shortDigest(dev.BlobID), err)
 			}
 			plain = plain[:n]
 		case compAlgoGzip:
@@ -686,17 +959,23 @@ func (s *BlobStore) getChunk(ctx context.Context, img *RAFSImage, dev *RAFSDevic
 			if err != nil {
 				return nil, err
 			}
-			plain, err = io.ReadAll(gr)
+			plain, err = io.ReadAll(io.LimitReader(gr, int64(ch.UncompSize)+1))
 			_ = gr.Close()
 			if err != nil {
 				return nil, err
+			}
+			if uint64(len(plain)) > uint64(ch.UncompSize) {
+				return nil, fmt.Errorf("gzip chunk in %s exceeded declared uncomp size %d", shortDigest(dev.BlobID), ch.UncompSize)
 			}
 		default:
 			return nil, fmt.Errorf("unsupported RAFS compression algo %d", dev.CompAlgo)
 		}
 	}
 	if uint32(len(plain)) != ch.UncompSize {
-		return nil, fmt.Errorf("chunk size mismatch in %s: got %d want %d", dev.BlobID[:12], len(plain), ch.UncompSize)
+		return nil, fmt.Errorf("chunk size mismatch in %s: got %d want %d", shortDigest(dev.BlobID), len(plain), ch.UncompSize)
+	}
+	if err := verifyChunkDigest(dev.DigestAlgo, ch.ChunkID, plain); err != nil {
+		return nil, fmt.Errorf("verifying chunk in %s: %w", shortDigest(dev.BlobID), err)
 	}
 	s.chunkCache.Put(ckey, plain)
 	return plain, nil

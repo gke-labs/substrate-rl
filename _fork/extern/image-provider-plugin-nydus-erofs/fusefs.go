@@ -58,6 +58,12 @@ func (r *erofsRoot) Register(img *RAFSImage) string {
 	return name
 }
 
+func (r *erofsRoot) Unregister(name string) {
+	r.mu.Lock()
+	delete(r.images, name)
+	r.mu.Unlock()
+}
+
 func (r *erofsRoot) Get(name string) (*RAFSImage, bool) {
 	r.mu.RLock()
 	img, ok := r.images[name]
@@ -148,7 +154,7 @@ func (n *erofsFileNode) Open(_ context.Context, _ uint32) (fs.FileHandle, uint32
 func (n *erofsFileNode) Read(ctx context.Context, _ fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	nr, err := n.store.ReadAt(ctx, n.img, dest, off)
 	if err != nil && err != io.EOF {
-		slog.Warn("FUSE ReadAt failed", slog.String("digest", n.img.DigestHex[:12]), slog.Int64("off", off), slog.Int("len", len(dest)), slog.Any("err", err))
+		slog.Warn("FUSE ReadAt failed", slog.String("digest", shortDigest(n.img.DigestHex)), slog.Int64("off", off), slog.Int("len", len(dest)), slog.Any("err", err))
 		return nil, syscall.EIO
 	}
 	return fuse.ReadResultData(dest[:nr]), 0

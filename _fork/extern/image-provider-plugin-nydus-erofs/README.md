@@ -13,8 +13,9 @@ Pure-Go `image-provider-plugin` implementing `LAYER_FORM_EROFS` for Firecracker 
 
 When scaling cold boots across hundreds or thousands of nodes against a rate-limited OCI registry (for example, Google Artifact Registry), the same binary can run as a stateless Deployment in `--mode=range-proxy` behind a headless Kubernetes Service (`clusterIP: None`):
 
-- Proxy replicas (`--mode=range-proxy --proxy-listen=:8080 --proxy-cache-mib=4096 --warmup-registry=<host>`) coalesce concurrent Range misses via `singleflight` and serve hits from RAM with zero disk I/O.
-- Node DaemonSet pods pass `--blob-mirror-headless=<svc>.<ns>.svc.cluster.local:8080 --blob-mirror-hosts=<host>` to route shared data-blob Range reads by FNV-1a rendezvous hash `(blobID, winIdx)` with transparent upstream HTTPS fallback.
+- Proxy replicas (`--mode=range-proxy --proxy-listen=:8443 --proxy-cache-mib=4096 --proxy-allowed-hosts=<host> --proxy-tls-cert=... --proxy-tls-key=... --proxy-auth-token-file=...`) coalesce concurrent Range misses via `singleflight` and serve hits from RAM with zero disk I/O.
+- Node DaemonSet pods pass `--blob-mirror-headless=<svc>.<ns>.svc.cluster.local:8443 --blob-mirror-hosts=<host> --blob-mirror-auth-token-file=...` to route shared data-blob Range reads by FNV-1a rendezvous hash `(blobID, winIdx)` with transparent upstream HTTPS fallback. `Authorization` headers are only forwarded to `https://` mirrors.
+- Ambient GCE metadata OAuth tokens for `.pkg.dev` / `gcr.io` are opt-in via `--allow-ambient-gce-auth` and only used when no explicit `RegistryAuth` is supplied.
 
 ## Build
 

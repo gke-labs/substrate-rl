@@ -15,8 +15,10 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -37,14 +39,77 @@ const (
 	compAlgoGzip     uint32 = 2
 	compAlgoZstd     uint32 = 3
 
+	// Nydus RAFS digest algorithms (nydus-utils digest::Algorithm).
+	digestAlgoBlake3 uint32 = 0
+	digestAlgoSha256 uint32 = 1
+
 	chunkFlagCompressed uint32 = 1
+
+	// maxChunkUncompSize caps the uncompressed size of a single RAFS chunk
+	// (standard Nydus chunks are 1 MiB; 16 MiB prevents OOM from untrusted
+	// uint32 chunk headers).
+	maxChunkUncompSize uint32 = 16 << 20
+	// maxChunkCompSize caps the compressed size of a single RAFS chunk.
+	maxChunkCompSize uint32 = 32 << 20
 )
+
+// isHex64 reports whether s consists of exactly 64 lowercase hexadecimal ASCII characters.
+func isHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseSHA256Digest validates "sha256:<64-lowercase-hex>" and returns the 64-char hex part.
+func parseSHA256Digest(digest string) (string, bool) {
+	if !strings.HasPrefix(digest, "sha256:") {
+		return "", false
+	}
+	hexPart := strings.TrimPrefix(digest, "sha256:")
+	if !isHex64(hexPart) {
+		return "", false
+	}
+	return hexPart, true
+}
+
+func shortDigest(s string) string {
+	if len(s) <= 12 {
+		return s
+	}
+	return s[:12]
+}
+
+// verifyChunkDigest verifies plain against expected using the RAFS digest algorithm.
+// Unsupported algorithms are rejected.
+func verifyChunkDigest(digestAlgo uint32, expected [32]byte, plain []byte) error {
+	var got [32]byte
+	switch digestAlgo {
+	case digestAlgoBlake3:
+		got = blake3Sum256(plain)
+	case digestAlgoSha256:
+		got = sha256.Sum256(plain)
+	default:
+		return fmt.Errorf("unsupported RAFS digest algorithm %d", digestAlgo)
+	}
+	if got != expected {
+		return fmt.Errorf("chunk digest mismatch (algo=%d)", digestAlgo)
+	}
+	return nil
+}
 
 // RAFSDevice maps one EROFS extra device to its byte range in the flat virtual EROFS image.
 type RAFSDevice struct {
 	BlobID        string
 	BlobIndex     uint32
 	CompAlgo      uint32
+	DigestAlgo    uint32
 	CompSize      uint64
 	UncompSize    uint64
 	MappedBlkAddr uint32
@@ -88,11 +153,15 @@ func (img *RAFSImage) Close() error {
 
 // ParseRAFSv6Boot parses a Nydus RAFS v6 EROFS image.boot file on disk.
 func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (*RAFSImage, error) {
+	if !isHex64(digestHex) {
+		return nil, fmt.Errorf("invalid image digest hex %q", digestHex)
+	}
 	data, err := os.ReadFile(bootPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading boot file %q: %w", bootPath, err)
 	}
-	if len(data) < erofsSuperOffset+256 {
+	fileLen := uint64(len(data))
+	if fileLen < erofsSuperOffset+256 {
 		return nil, fmt.Errorf("boot file %q too small (%d bytes)", bootPath, len(data))
 	}
 
@@ -116,11 +185,11 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 	chunkTableOff := binary.LittleEndian.Uint64(data[rafsV6SBExtOffset+24:])
 	chunkTableSize := binary.LittleEndian.Uint64(data[rafsV6SBExtOffset+32:])
 
-	if blobTableOff+blobTableSize > uint64(len(data)) {
-		return nil, fmt.Errorf("boot file %q: blob table [%d..%d) out of range %d", bootPath, blobTableOff, blobTableOff+blobTableSize, len(data))
+	if blobTableOff > fileLen || blobTableSize > fileLen-blobTableOff || blobTableSize%rafsV6BlobEntSize != 0 {
+		return nil, fmt.Errorf("boot file %q: invalid blob table off=%d size=%d len=%d", bootPath, blobTableOff, blobTableSize, fileLen)
 	}
-	if chunkTableOff+chunkTableSize > uint64(len(data)) || chunkTableSize%rafsV6ChunkSize != 0 {
-		return nil, fmt.Errorf("boot file %q: invalid chunk table off=%d size=%d len=%d", bootPath, chunkTableOff, chunkTableSize, len(data))
+	if chunkTableOff > fileLen || chunkTableSize > fileLen-chunkTableOff || chunkTableSize%rafsV6ChunkSize != 0 {
+		return nil, fmt.Errorf("boot file %q: invalid chunk table off=%d size=%d len=%d", bootPath, chunkTableOff, chunkTableSize, fileLen)
 	}
 
 	// Parse RAFS v6 blob table entries (256 bytes each).
@@ -128,6 +197,7 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 	type blobMeta struct {
 		blobID     string
 		compAlgo   uint32
+		digestAlgo uint32
 		compSize   uint64
 		uncompSize uint64
 	}
@@ -136,12 +206,20 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 	for i := 0; i < numBlobs; i++ {
 		off := int(blobTableOff) + i*rafsV6BlobEntSize
 		bid := strings.TrimRight(string(data[off:off+64]), "\x00")
+		if !isHex64(bid) {
+			return nil, fmt.Errorf("boot file %q: blob %d has invalid BlobID %q", bootPath, i, bid)
+		}
 		compAlgo := binary.LittleEndian.Uint32(data[off+0x4c:])
+		digestAlgo := binary.LittleEndian.Uint32(data[off+0x50:])
+		if digestAlgo != digestAlgoBlake3 && digestAlgo != digestAlgoSha256 {
+			return nil, fmt.Errorf("boot file %q: blob %d has unsupported digest algo %d", bootPath, i, digestAlgo)
+		}
 		compSize := binary.LittleEndian.Uint64(data[off+0x58:])
 		uncompSize := binary.LittleEndian.Uint64(data[off+0x60:])
 		blobs[i] = blobMeta{
 			blobID:     bid,
 			compAlgo:   compAlgo,
+			digestAlgo: digestAlgo,
 			compSize:   compSize,
 			uncompSize: uncompSize,
 		}
@@ -149,38 +227,48 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 	}
 
 	// Parse EROFS device table at devtSlotOff * 128.
-	devBase := devtSlotOff * erofsDevSlotSize
-	if devBase+extraDevices*erofsDevSlotSize > len(data) {
+	devBase := uint64(devtSlotOff) * erofsDevSlotSize
+	devTableSize := uint64(extraDevices) * erofsDevSlotSize
+	if devBase > fileLen || devTableSize > fileLen-devBase {
 		return nil, fmt.Errorf("boot file %q: device table out of range", bootPath)
 	}
 	devices := make([]RAFSDevice, extraDevices)
-	totalSize := uint64(len(data))
+	totalSize := fileLen
 	if rem := totalSize % erofsBlockSize; rem != 0 {
 		totalSize += erofsBlockSize - rem
 	}
 	devByBlobIdx := make(map[uint32]int, extraDevices)
 	for i := 0; i < extraDevices; i++ {
-		off := devBase + i*erofsDevSlotSize
+		off := int(devBase) + i*erofsDevSlotSize
 		tag := strings.TrimRight(string(data[off:off+64]), "\x00")
+		if !isHex64(tag) {
+			return nil, fmt.Errorf("boot file %q: device %d has invalid BlobID %q", bootPath, i, tag)
+		}
 		blocks := binary.LittleEndian.Uint32(data[off+64:])
 		mappedBlk := binary.LittleEndian.Uint32(data[off+68:])
 		vStart := uint64(mappedBlk) * erofsBlockSize
-		vEnd := vStart + uint64(blocks)*erofsBlockSize
+		vLen := uint64(blocks) * erofsBlockSize
+		if vStart > math.MaxUint64-vLen {
+			return nil, fmt.Errorf("boot file %q: device %d virtual range overflow", bootPath, i)
+		}
+		vEnd := vStart + vLen
 		if vEnd > totalSize {
 			totalSize = vEnd
 		}
-		bidx := i
-		if found, ok := blobsByID[tag]; ok {
-			bidx = found
+		bidx, ok := blobsByID[tag]
+		if !ok {
+			if i < len(blobs) {
+				bidx = i
+			} else {
+				return nil, fmt.Errorf("boot file %q: device %d blob %q missing from blob table", bootPath, i, tag)
+			}
 		}
-		var bm blobMeta
-		if bidx < len(blobs) {
-			bm = blobs[bidx]
-		}
+		bm := blobs[bidx]
 		devices[i] = RAFSDevice{
 			BlobID:        tag,
 			BlobIndex:     uint32(bidx),
 			CompAlgo:      bm.compAlgo,
+			DigestAlgo:    bm.digestAlgo,
 			CompSize:      bm.compSize,
 			UncompSize:    bm.uncompSize,
 			MappedBlkAddr: mappedBlk,
@@ -206,15 +294,29 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 		if c.UncompSize == 0 {
 			continue
 		}
+		if c.UncompSize > maxChunkUncompSize {
+			return nil, fmt.Errorf("boot file %q: chunk %d uncomp size %d exceeds max %d", bootPath, i, c.UncompSize, maxChunkUncompSize)
+		}
+		if c.CompSize == 0 || c.CompSize > maxChunkCompSize {
+			return nil, fmt.Errorf("boot file %q: chunk %d comp size %d out of bounds", bootPath, i, c.CompSize)
+		}
+		if c.UncompOff > math.MaxUint64-uint64(c.UncompSize) {
+			return nil, fmt.Errorf("boot file %q: chunk %d uncomp offset overflow", bootPath, i)
+		}
 		devIdx, ok := devByBlobIdx[c.BlobIndex]
 		if !ok {
 			if int(c.BlobIndex) < len(devices) {
 				devIdx = int(c.BlobIndex)
 			} else {
-				continue
+				return nil, fmt.Errorf("boot file %q: chunk %d references unknown blob index %d", bootPath, i, c.BlobIndex)
 			}
 		}
-		devices[devIdx].Chunks = append(devices[devIdx].Chunks, c)
+		dev := &devices[devIdx]
+		if dev.CompSize == 0 || c.CompOff > dev.CompSize || uint64(c.CompSize) > dev.CompSize-c.CompOff {
+			return nil, fmt.Errorf("boot file %q: chunk %d compressed range [%d+%d) out of blob %s size %d",
+				bootPath, i, c.CompOff, c.CompSize, shortDigest(dev.BlobID), dev.CompSize)
+		}
+		dev.Chunks = append(dev.Chunks, c)
 	}
 
 	// Sort chunks per device by UncompOff ascending for O(log N) binary search.
@@ -240,7 +342,7 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 		RepoPath:  repoPath,
 		BootPath:  bootPath,
 		BootFile:  f,
-		BootSize:  uint64(len(data)),
+		BootSize:  fileLen,
 		TotalSize: totalSize,
 		Devices:   devices,
 	}, nil
