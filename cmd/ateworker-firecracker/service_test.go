@@ -256,10 +256,7 @@ func TestMemoryWatchConfigAndBooking(t *testing.T) {
 		_ = f.Close()
 
 		var gotLeafHigh int64
-		svc.openActorLeaf = func(_ string, _, _, memoryHigh int64) (*cgroup.ActorLeaf, error) {
-			gotLeafHigh = memoryHigh
-			return nil, nil
-		}
+		const restorePodLimit = int64(2 << 30)
 		restoreAttr := resources.ActorAttribution{UID: "00000000-0000-4000-8000-000000000002"}
 		if _, _, err := svc.admitActor(restoreAttr, true, 512<<20, 512<<20); err != nil {
 			t.Fatal(err)
@@ -273,31 +270,65 @@ func TestMemoryWatchConfigAndBooking(t *testing.T) {
 				Limits:   &ateworkerpb.Resources{CpuMillicores: 1000, MemoryBytes: 512 << 20},
 			},
 		})
-		if _, err := svc.openRestoreActorLeaf(ctx, restoreParams, tmpfsSnap); err != nil {
-			t.Fatalf("openRestoreActorLeaf(tmpfs) err = %v", err)
+		// Borrow an amount that fits in unbookedMemory before shmem booking
+		// (1,336 MiB) but exceeds it once restoreShmemBytes (256 MiB) is booked
+		// (1,080 MiB). borrow.Wait must therefore block until Return runs.
+		svc.borrow.PodMemory = func() (int64, int64, error) { return restorePodLimit, 0, nil }
+		const loan = int64(1200 << 20)
+		if got := svc.borrow.Take(loan); got != loan {
+			t.Fatalf("borrow.Take(%d) = %d", loan, got)
+		}
+		waitCtx, cancelWait := context.WithTimeout(ctx, 20*time.Millisecond)
+		_, err = svc.openRestoreActorLeafWith(waitCtx, restoreParams, tmpfsSnap, func(_ string, _, _, _ int64) (*cgroup.ActorLeaf, error) {
+			t.Error("openLeaf must not run while borrow.Wait is blocked by tmpfs shmem booking")
+			return nil, nil
+		})
+		cancelWait()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("openRestoreActorLeafWith with tight borrow err = %v, want DeadlineExceeded", err)
+		}
+		// Canceled Wait must clear restoreShmemBytes.
+		if got := svc.unbookedMemory(restorePodLimit); got != restorePodLimit-memoryReservedBytes-wantBase {
+			t.Errorf("unbookedMemory after canceled Wait = %d, want %d", got, restorePodLimit-memoryReservedBytes-wantBase)
+		}
+		// Returning the borrowed balance unblocks openRestoreActorLeafWith.
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			svc.borrow.Return(loan)
+		}()
+		_, err = svc.openRestoreActorLeafWith(ctx, restoreParams, tmpfsSnap, func(_ string, _, _, memoryHigh int64) (*cgroup.ActorLeaf, error) {
+			gotLeafHigh = memoryHigh
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatalf("openRestoreActorLeafWith(tmpfs) err = %v", err)
 		}
 		if gotLeafHigh != wantBase+memRangesSize {
-			t.Errorf("openRestoreActorLeaf(tmpfs) memoryHigh = %d, want %d", gotLeafHigh, wantBase+memRangesSize)
+			t.Errorf("openRestoreActorLeafWith(tmpfs) memoryHigh = %d, want %d", gotLeafHigh, wantBase+memRangesSize)
 		}
-		const restorePodLimit = int64(2 << 30)
 		wantUnbookedRestore := restorePodLimit - memoryReservedBytes - (wantBase + memRangesSize)
 		if got := svc.unbookedMemory(restorePodLimit); got != wantUnbookedRestore {
 			t.Errorf("unbookedMemory with tmpfs restore = %d, want %d", got, wantUnbookedRestore)
 		}
+		// Failed openLeaf must clear restoreShmemBytes.
+		if _, err := svc.openRestoreActorLeafWith(ctx, restoreParams, tmpfsSnap, func(_ string, _, _, _ int64) (*cgroup.ActorLeaf, error) {
+			return nil, errors.New("cgroup open failed")
+		}); err == nil {
+			t.Fatal("expected error from failing openLeaf")
+		}
+		if got := svc.unbookedMemory(restorePodLimit); got != restorePodLimit-memoryReservedBytes-wantBase {
+			t.Errorf("unbookedMemory after failed openLeaf = %d, want %d", got, restorePodLimit-memoryReservedBytes-wantBase)
+		}
+		svc.borrow.PodMemory = nil
 		svc.actorsMu.Lock()
 		delete(svc.actors, restoreAttr.UID)
 		svc.actorsMu.Unlock()
-		svc.openActorLeaf = nil
 	} else {
-		t.Logf("skipping /dev/shm tmpfs openRestoreActorLeaf assertion: statfs err=%v type=0x%x", err, shmStat.Type)
+		t.Logf("skipping /dev/shm tmpfs openRestoreActorLeafWith assertion: statfs err=%v type=0x%x", err, shmStat.Type)
 	}
 	var diskStat unix.Statfs_t
 	if err := unix.Statfs(snapDir, &diskStat); err == nil && !isInMemoryFS(int64(diskStat.Type)) {
 		var gotLeafHigh int64
-		svc.openActorLeaf = func(_ string, _, _, memoryHigh int64) (*cgroup.ActorLeaf, error) {
-			gotLeafHigh = memoryHigh
-			return nil, nil
-		}
 		restoreAttr := resources.ActorAttribution{UID: "00000000-0000-4000-8000-000000000003"}
 		if _, _, err := svc.admitActor(restoreAttr, true, 512<<20, 512<<20); err != nil {
 			t.Fatal(err)
@@ -311,11 +342,14 @@ func TestMemoryWatchConfigAndBooking(t *testing.T) {
 				Limits:   &ateworkerpb.Resources{CpuMillicores: 1000, MemoryBytes: 512 << 20},
 			},
 		})
-		if _, err := svc.openRestoreActorLeaf(ctx, restoreParams, snapDir); err != nil {
-			t.Fatalf("openRestoreActorLeaf(disk) err = %v", err)
+		if _, err := svc.openRestoreActorLeafWith(ctx, restoreParams, snapDir, func(_ string, _, _, memoryHigh int64) (*cgroup.ActorLeaf, error) {
+			gotLeafHigh = memoryHigh
+			return nil, nil
+		}); err != nil {
+			t.Fatalf("openRestoreActorLeafWith(disk) err = %v", err)
 		}
 		if gotLeafHigh != wantBase {
-			t.Errorf("openRestoreActorLeaf(disk) memoryHigh = %d, want %d", gotLeafHigh, wantBase)
+			t.Errorf("openRestoreActorLeafWith(disk) memoryHigh = %d, want %d", gotLeafHigh, wantBase)
 		}
 		const restorePodLimit = int64(2 << 30)
 		wantUnbookedDisk := restorePodLimit - memoryReservedBytes - wantBase
@@ -325,9 +359,8 @@ func TestMemoryWatchConfigAndBooking(t *testing.T) {
 		svc.actorsMu.Lock()
 		delete(svc.actors, restoreAttr.UID)
 		svc.actorsMu.Unlock()
-		svc.openActorLeaf = nil
 	} else {
-		t.Logf("skipping non-tmpfs openRestoreActorLeaf assertion: statfs err=%v type=0x%x", err, diskStat.Type)
+		t.Logf("skipping non-tmpfs openRestoreActorLeafWith assertion: statfs err=%v type=0x%x", err, diskStat.Type)
 	}
 	svc.throttleMemory = false
 	if got := svc.leafMemoryHigh(512 << 20); got != 0 {

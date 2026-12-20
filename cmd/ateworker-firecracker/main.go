@@ -310,7 +310,6 @@ type AteWorkerService struct {
 	borrow              *memborrow.Ledger
 	throttleMemory      bool
 	cgroupKillAvailable bool
-	openActorLeaf       func(actorUID string, milliCPU, cpuWeight, memoryHigh int64) (*cgroup.ActorLeaf, error)
 	actorLogger         *actorlog.ActorLogger
 	tunnel              *atunnel.Tunnel
 	usage               *workerstats.UsageEmitter
