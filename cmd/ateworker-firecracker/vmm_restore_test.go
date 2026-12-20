@@ -486,9 +486,10 @@ func startFakeRestoreAgentServer(t *testing.T, methods map[string]ttrpc.Method) 
 	return sock
 }
 
-func TestReconnectAndSyncRestoredGuestActivatesEgressAfterReseed(t *testing.T) {
+func TestReconnectAndSyncRestoredGuestOrdering(t *testing.T) {
 	var (
 		reseedDone atomic.Bool
+		clockDone  atomic.Bool
 		egressDone atomic.Bool
 		probeRan   atomic.Bool
 		mu         sync.Mutex
@@ -518,41 +519,43 @@ func TestReconnectAndSyncRestoredGuestActivatesEgressAfterReseed(t *testing.T) {
 		"SetGuestDateTime": func(_ context.Context, unmarshal func(any) error) (any, error) {
 			var req agentpb.SetGuestDateTimeRequest
 			_ = unmarshal(&req)
+			clockDone.Store(true)
+			record("clock")
 			return &emptypb.Empty{}, nil
 		},
 	})
 
 	svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
-	svc.onActivateEgress = func(_ resources.ActorAttribution, _ *atunnel.ActorEgress) error {
+	activateEgress := func(_ resources.ActorAttribution, _ *atunnel.ActorEgress) error {
 		if !reseedDone.Load() {
 			t.Errorf("activateEgress ran before ReseedRandomDev returned")
+		}
+		if !clockDone.Load() {
+			t.Errorf("activateEgress ran before SetGuestDateTime returned")
 		}
 		egressDone.Store(true)
 		record("egress")
 		return nil
 	}
-	svc.wakeupProbeWait = func(_ context.Context, _ actorBootParams) error {
-		if !reseedDone.Load() {
-			t.Errorf("wakeupProbeWait ran before ReseedRandomDev returned")
-		}
-		if !egressDone.Load() {
-			t.Errorf("wakeupProbeWait ran before activateEgress returned")
+	waitProbe := func(_ context.Context, _ actorBootParams) error {
+		if !reseedDone.Load() || !clockDone.Load() || !egressDone.Load() {
+			t.Errorf("waitProbe ran before reseed/clock/egress finished")
 		}
 		probeRan.Store(true)
 		record("probe")
 		return nil
 	}
 
-	ac, _, err := svc.reconnectAndSyncRestoredGuest(context.Background(), actorBootParams{actorUID: "actor-1"}, sock, nil, nil)
+	ac, _, err := svc.reconnectAndSyncRestoredGuestWith(context.Background(), actorBootParams{actorUID: "actor-1"}, sock, nil, nil, activateEgress, waitProbe)
 	if err != nil {
-		t.Fatalf("reconnectAndSyncRestoredGuest: %v", err)
+		t.Fatalf("reconnectAndSyncRestoredGuestWith: %v", err)
 	}
 	defer func() { _ = ac.Close() }()
 
 	if !probeRan.Load() {
-		t.Fatal("expected wakeupProbeWait to run")
+		t.Fatal("expected waitProbe to run")
 	}
-	wantOrder := []string{"reseed", "egress", "probe"}
+	wantOrder := []string{"reseed", "clock", "egress", "probe"}
 	mu.Lock()
 	gotOrder := slices.Clone(order)
 	mu.Unlock()
@@ -561,7 +564,9 @@ func TestReconnectAndSyncRestoredGuestActivatesEgressAfterReseed(t *testing.T) {
 	}
 }
 
-func TestReconnectAndSyncRestoredGuestProbeErrorAndCancel(t *testing.T) {
+func TestReconnectAndSyncRestoredGuestErrors(t *testing.T) {
+	noopEgress := func(_ resources.ActorAttribution, _ *atunnel.ActorEgress) error { return nil }
+
 	t.Run("probe_error", func(t *testing.T) {
 		sock := startFakeRestoreAgentServer(t, map[string]ttrpc.Method{
 			"ReseedRandomDev": func(_ context.Context, unmarshal func(any) error) (any, error) {
@@ -576,18 +581,16 @@ func TestReconnectAndSyncRestoredGuestProbeErrorAndCancel(t *testing.T) {
 			},
 		})
 		svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
-		svc.wakeupProbeWait = func(_ context.Context, _ actorBootParams) error {
+		waitProbe := func(_ context.Context, _ actorBootParams) error {
 			return errors.New("probe refused")
 		}
-		_, _, err := svc.reconnectAndSyncRestoredGuest(context.Background(), actorBootParams{actorUID: "actor-1"}, sock, nil, nil)
+		_, _, err := svc.reconnectAndSyncRestoredGuestWith(context.Background(), actorBootParams{actorUID: "actor-1"}, sock, nil, nil, noopEgress, waitProbe)
 		if err == nil || !strings.Contains(err.Error(), "while waiting for container wakeup probe") || !strings.Contains(err.Error(), "probe refused") {
 			t.Fatalf("expected wrapped wakeup probe error, got %v", err)
 		}
 	})
 
-	t.Run("cancel_probe_on_clock_error", func(t *testing.T) {
-		probeStarted := make(chan struct{})
-		probeCanceled := make(chan struct{})
+	t.Run("clock_error_skips_egress_and_probe", func(t *testing.T) {
 		sock := startFakeRestoreAgentServer(t, map[string]ttrpc.Method{
 			"ReseedRandomDev": func(_ context.Context, unmarshal func(any) error) (any, error) {
 				var req agentpb.ReseedRandomDevRequest
@@ -597,25 +600,24 @@ func TestReconnectAndSyncRestoredGuestProbeErrorAndCancel(t *testing.T) {
 			"SetGuestDateTime": func(_ context.Context, unmarshal func(any) error) (any, error) {
 				var req agentpb.SetGuestDateTimeRequest
 				_ = unmarshal(&req)
-				<-probeStarted
 				return nil, errors.New("clock rejected")
 			},
 		})
+		var egressCalled, probeCalled atomic.Bool
 		svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
-		svc.wakeupProbeWait = func(pctx context.Context, _ actorBootParams) error {
-			close(probeStarted)
-			<-pctx.Done()
-			close(probeCanceled)
-			return pctx.Err()
-		}
-		_, _, err := svc.reconnectAndSyncRestoredGuest(context.Background(), actorBootParams{actorUID: "actor-1"}, sock, nil, nil)
+		_, _, err := svc.reconnectAndSyncRestoredGuestWith(
+			context.Background(), actorBootParams{actorUID: "actor-1"}, sock, nil, nil,
+			func(_ resources.ActorAttribution, _ *atunnel.ActorEgress) error { egressCalled.Store(true); return nil },
+			func(_ context.Context, _ actorBootParams) error { probeCalled.Store(true); return nil },
+		)
 		if apierror.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "clock rejected") {
 			t.Fatalf("expected Unavailable wrapping clock rejected, got %v", err)
 		}
-		select {
-		case <-probeCanceled:
-		default:
-			t.Fatal("expected wakeup probe context to be canceled before reconnectAndSyncRestoredGuest returned")
+		if egressCalled.Load() {
+			t.Error("activateEgress must not run when SetGuestDateTime fails")
+		}
+		if probeCalled.Load() {
+			t.Error("waitProbe must not run when SetGuestDateTime fails")
 		}
 	})
 
@@ -627,17 +629,13 @@ func TestReconnectAndSyncRestoredGuestProbeErrorAndCancel(t *testing.T) {
 		})
 		var egressCalled, probeCalled atomic.Bool
 		svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
-		svc.onActivateEgress = func(_ resources.ActorAttribution, _ *atunnel.ActorEgress) error {
-			egressCalled.Store(true)
-			return nil
-		}
-		svc.wakeupProbeWait = func(_ context.Context, _ actorBootParams) error {
-			probeCalled.Store(true)
-			return nil
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
-		_, _, err := svc.reconnectAndSyncRestoredGuest(ctx, actorBootParams{actorUID: "actor-1"}, sock, nil, nil)
+		_, _, err := svc.reconnectAndSyncRestoredGuestWith(
+			ctx, actorBootParams{actorUID: "actor-1"}, sock, nil, nil,
+			func(_ resources.ActorAttribution, _ *atunnel.ActorEgress) error { egressCalled.Store(true); return nil },
+			func(_ context.Context, _ actorBootParams) error { probeCalled.Store(true); return nil },
+		)
 		if err == nil {
 			t.Fatal("expected error when ReseedRandomDev fails")
 		}
@@ -645,7 +643,7 @@ func TestReconnectAndSyncRestoredGuestProbeErrorAndCancel(t *testing.T) {
 			t.Error("activateEgress must not run when ReseedRandomDev fails")
 		}
 		if probeCalled.Load() {
-			t.Error("wakeupProbeWait must not run when ReseedRandomDev fails")
+			t.Error("waitProbe must not run when ReseedRandomDev fails")
 		}
 	})
 }
@@ -660,13 +658,15 @@ func TestDialAgentRetryScheduleAttemptTimeouts(t *testing.T) {
 		}
 	}
 
-	schedule := []time.Duration{40 * time.Millisecond, 100 * time.Millisecond, 220 * time.Millisecond}
+	// Second-scale budgets keep the test immune to CI scheduling jitter while
+	// still completing in milliseconds because the fake dial returns immediately.
+	schedule := []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}
 	var gotBudgets []time.Duration
 	wantClient := &kata.AgentClient{}
 	ac, err := dialAgentRetryScheduleWith(
 		context.Background(),
 		"/tmp/fake.sock",
-		5*time.Second,
+		30*time.Second,
 		nil,
 		schedule,
 		2*time.Millisecond,
@@ -694,7 +694,7 @@ func TestDialAgentRetryScheduleAttemptTimeouts(t *testing.T) {
 	// Each attempt's budget should match its scheduled duration (clamped at the last entry).
 	wantSchedule := []time.Duration{schedule[0], schedule[1], schedule[2], schedule[2], schedule[2]}
 	for i, want := range wantSchedule {
-		if gotBudgets[i] <= want/2 || gotBudgets[i] > want+20*time.Millisecond {
+		if gotBudgets[i] <= want/2 || gotBudgets[i] > want+200*time.Millisecond {
 			t.Errorf("attempt %d budget = %v, want ~%v", i, gotBudgets[i], want)
 		}
 	}

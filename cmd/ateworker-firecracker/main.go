@@ -313,8 +313,6 @@ type AteWorkerService struct {
 	actorLogger         *actorlog.ActorLogger
 	tunnel              *atunnel.Tunnel
 	usage               *workerstats.UsageEmitter
-	onActivateEgress    func(resources.ActorAttribution, *atunnel.ActorEgress) error
-	wakeupProbeWait     func(context.Context, actorBootParams) error
 
 	actorsMu   sync.RWMutex
 	guestSlots chan struct{}
