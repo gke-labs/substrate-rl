@@ -1309,3 +1309,33 @@ func TestValidateCreateActorTemplateRequest_Privileged(t *testing.T) {
 		})
 	}
 }
+
+// FORK-ONLY(substrate-rl): rootless Docker-in-Docker in micro-VM actors.
+func TestValidateCreateActorTemplateRequest_UnmaskedProcMount(t *testing.T) {
+	unmasked := &ateapi.CreateActorTemplateRequest{ActorTemplate: validActorTemplate(func(tmpl *ateapi.ActorTemplate) {
+		tmpl.Containers[0].SecurityContext = &ateapi.SecurityContext{ProcMount: ateapi.ProcMountType_PROC_MOUNT_TYPE_UNMASKED}
+	})}
+	sc := field.NewPath("actor_template", "containers").Index(0).Child("security_context")
+	on := previewForTest(t, "UnmaskedProcMount")
+	for _, tc := range []struct {
+		name  string
+		gates *preview.Gates
+		ctx   context.Context
+		want  field.ErrorList
+	}{
+		{name: "allowed", gates: on, ctx: context.Background()},
+		{name: "gate off on the server", gates: previewForTest(t, ""), ctx: context.Background(), want: field.ErrorList{field.Forbidden(sc.Child("proc_mount"), "")}},
+		{name: "client did not opt in", gates: on, ctx: preview.ContextWithOptOut(context.Background()), want: field.ErrorList{field.Forbidden(sc.Child("proc_mount"), "")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertValidateErr(t, ValidateCreateActorTemplateRequest(tc.ctx, tc.gates, unmasked), tc.want)
+		})
+	}
+	t.Run("with a sidecar", func(t *testing.T) {
+		req := proto.Clone(unmasked).(*ateapi.CreateActorTemplateRequest)
+		side := proto.Clone(req.ActorTemplate.Containers[0]).(*ateapi.Container)
+		side.Name, side.SecurityContext = "sidecar", nil
+		req.ActorTemplate.Containers = append(req.ActorTemplate.Containers, side)
+		assertValidateErr(t, ValidateCreateActorTemplateRequest(context.Background(), on, req), field.ErrorList{field.Forbidden(sc.Child("proc_mount"), "")})
+	})
+}

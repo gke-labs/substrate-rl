@@ -265,7 +265,10 @@ func writeExt4RootAndLostFound(f *os.File, layout *ext4Layout) error {
 	inodeTableBlk := uint32(1) + layout.gdtBlocks + 2
 	inodeTableOff := int64(inodeTableBlk) * ext4BlockSize
 
-	rootInode := buildExt4DirInode(0o755, 3, layout.rootDataBlock)
+	// FORK-ONLY(substrate-rl): mode 1777, so a container that runs as
+	// non-root can write a durable-dir volume, and can't remove files of
+	// another uid.
+	rootInode := buildExt4DirInode(0o1777, 3, layout.rootDataBlock)
 	if _, err := f.WriteAt(rootInode, inodeTableOff+int64(ext4RootIno-1)*ext4InodeSize); err != nil {
 		return err
 	}

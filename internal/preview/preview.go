@@ -85,6 +85,10 @@ const (
 	// FORK-ONLY(substrate-rl): Docker-in-Docker in micro-VM actors.
 	GatePrivilegedContainers Gate = "PrivilegedContainers"
 
+	// GateUnmaskedProcMount controls securityContext.procMount on containers.
+	// FORK-ONLY(substrate-rl): rootless Docker-in-Docker in micro-VM actors.
+	GateUnmaskedProcMount Gate = "UnmaskedProcMount"
+
 	// GateGoldenEgressPolicy controls configuring a golden actor's egress policy on its template.
 	GateGoldenEgressPolicy Gate = "GoldenEgressPolicy"
 
@@ -162,6 +166,16 @@ var realGates = map[Gate]GateInfo{
 			"so a stock `docker:dind` runs unchanged. Root in the container is root in the guest kernel; the micro-VM stays the boundary.",
 		Docs: []DocLink{
 			{Title: "Privileged Containers", Path: "api-guide.md#privileged-containers-securitycontextprivileged"},
+		},
+	},
+	// FORK-ONLY(substrate-rl): rootless Docker-in-Docker in micro-VM actors.
+	GateUnmaskedProcMount: {
+		IntroducedIn: "v1.1",
+		ClientOptIn:  true,
+		Description: "Lets a container set `security_context.proc_mount` to `PROC_MOUNT_TYPE_UNMASKED`, so a rootless container engine such as " +
+			"`docker:dind-rootless` can mount its own procfs in a Firecracker actor without `privileged`. uid 0 in the container can become root in the guest.",
+		Docs: []DocLink{
+			{Title: "Unmasked /proc", Path: "api-guide.md#unmasked-proc-securitycontextprocmount"},
 		},
 	},
 	GateImageProviderPlugin: {

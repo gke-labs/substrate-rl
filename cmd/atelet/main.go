@@ -2389,6 +2389,8 @@ func (s *Atelet) prepareOCIBundlesForRuntime(
 				User:         user,
 				Cwd:          cwd,
 				Privileged:   ctr.GetSecurityContext().GetPrivileged(),
+				// FORK-ONLY(substrate-rl): rootless Docker-in-Docker.
+				UnmaskedProcMount: ctr.GetSecurityContext().GetUnmaskedProcMount(),
 			}
 			return nil
 		})

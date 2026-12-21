@@ -186,7 +186,8 @@ func clampBlockDiskBytes(n int64) int64 {
 }
 
 func upperTemplateName(size int64) string {
-	return fmt.Sprintf("upper-template-v2-%d.ext4", size)
+	// FORK-ONLY(substrate-rl): v4, the root directory is mode 1777.
+	return fmt.Sprintf("upper-template-v4-%d.ext4", size)
 }
 
 // removeStaleUpperTemplates deletes cached upper templates of other sizes,

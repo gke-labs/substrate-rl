@@ -57,11 +57,17 @@ type MicroVMOptions struct {
 	ContainerName string
 	// Privileged gives the container the whole guest; see shapePrivileged.
 	Privileged bool
+	// UnmaskedProcMount leaves out the masked and read-only paths under /proc,
+	// for rootless container engines that mount their own procfs.
+	// FORK-ONLY(substrate-rl): rootless Docker-in-Docker.
+	UnmaskedProcMount bool
 }
 
 // ShapeMicroVM repoints volume bind mounts to guest share paths, applies
 // containerd's default read-only paths and the subset of its default masked
-// paths that exists in the guest, fills in kata's default resources, and lifts
+// paths that exists in the guest (FORK-ONLY(substrate-rl): see
+// shapeRootlessEngine for /dev/net/tun and UnmaskedProcMount), fills in
+// kata's default resources, and lifts
 // the guest's privileged-port limit. With Privileged it shapes the spec with
 // shapePrivileged instead of the masks. It must run on an unshaped spec, and
 // errors on a bind it cannot place in the guest.
@@ -111,6 +117,7 @@ func ShapeMicroVM(spec *specs.Spec, o MicroVMOptions) error {
 	// files and keep most of /proc/sys read-only.
 	spec.Linux.MaskedPaths = guestMaskedFilePaths()
 	spec.Linux.ReadonlyPaths = guestReadonlyPaths()
+	shapeRootlessEngine(spec, o) // FORK-ONLY(substrate-rl)
 	// The container's own declared limits survive the merge; StartRootfsContainer
 	// sets CgroupsPath.
 	spec.Linux.Resources = mergeKataResources(spec.Linux.Resources)
@@ -233,6 +240,7 @@ func guestResources() *specs.LinuxResources {
 			dev("c", 5, 1, "rwm"),    // /dev/console
 			dev("c", 136, -1, "rwm"), // pts
 			dev("c", 5, 2, "rwm"),    // /dev/ptmx
+			dev("c", 10, 200, "rwm"), // /dev/net/tun; FORK-ONLY(substrate-rl)
 		},
 		CPU: &specs.LinuxCPU{Shares: &shares},
 	}
