@@ -20,6 +20,7 @@ package controlapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
@@ -81,4 +82,26 @@ func (w *ActorWorkflow) waitForTemplateDeleteLease(ctx context.Context, template
 		case <-timer.C:
 		}
 	}
+}
+
+// templateDeletePrecondition returns the precondition the delete checks. A
+// template that an earlier delete already marked has a newer version than
+// the caller read (the mark bumped it), so a retry that names its uid (or
+// none) checks the uid only.
+func (w *ActorWorkflow) templateDeletePrecondition(ctx context.Context, templateRef resources.ActorTemplateRef, precondition store.Precondition) (store.Precondition, error) {
+	if precondition.Version == 0 {
+		return precondition, nil
+	}
+	current, err := w.store.GetActorTemplate(ctx, templateRef)
+	if errors.Is(err, store.ErrNotFound) {
+		return precondition, nil
+	}
+	if err != nil {
+		return precondition, fmt.Errorf("while getting actor template %s: %w", templateRef, err)
+	}
+	uid := current.GetMetadata().GetUid()
+	if current.GetMetadata().GetDeleteTime() == nil || (precondition.UID != "" && precondition.UID != uid) {
+		return precondition, nil
+	}
+	return store.Precondition{UID: uid}, nil
 }

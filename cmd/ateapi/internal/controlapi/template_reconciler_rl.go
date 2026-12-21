@@ -116,6 +116,8 @@ type goldenResumeFailures struct {
 type goldenResumeEntry struct {
 	uid string
 	n   int
+	// recreated is set when a pass finds another uid than the last pass.
+	recreated bool
 }
 
 // observe records that a pass is reconciling the template with uid under
@@ -126,9 +128,24 @@ func (f *goldenResumeFailures) observe(ref resources.ActorTemplateRef, uid strin
 	if f.m == nil {
 		f.m = make(map[resources.ActorTemplateRef]goldenResumeEntry)
 	}
-	if e, ok := f.m[ref]; !ok || e.uid != uid {
-		f.m[ref] = goldenResumeEntry{uid: uid}
+	e, ok := f.m[ref]
+	if !ok || e.uid != uid {
+		f.m[ref] = goldenResumeEntry{uid: uid, recreated: ok}
 	}
+}
+
+// takeRecreated reports whether the last observe under ref found a new uid,
+// and clears the flag.
+func (f *goldenResumeFailures) takeRecreated(ref resources.ActorTemplateRef) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e, ok := f.m[ref]
+	if !ok || !e.recreated {
+		return false
+	}
+	e.recreated = false
+	f.m[ref] = e
+	return true
 }
 
 // recreated reports whether the last pass under ref reconciled a template

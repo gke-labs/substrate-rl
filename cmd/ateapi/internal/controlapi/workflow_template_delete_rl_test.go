@@ -194,3 +194,31 @@ func TestDeleteActorTemplate_VersionPreconditionWhileLeaseHeld(t *testing.T) {
 		t.Fatalf("GetActorTemplate after delete = %v, want ErrNotFound", err)
 	}
 }
+
+// A delete that gave up waiting has marked the template, which bumped its
+// version. A retry with the same uid and version must finish the delete.
+func TestDeleteActorTemplate_RetryWithSameVersionAfterGivingUp(t *testing.T) {
+	setTemplateDeleteLeaseTiming(t, time.Nanosecond, time.Nanosecond)
+	ctx := t.Context()
+	persistence := newTestPersistence(t)
+	tmpl := seedSubstrateTemplate(t, ctx, persistence, "tmpl")
+	templateRef := resources.ActorTemplateRefFromActorTemplate(tmpl)
+	workflow, _ := newFinalizeWorkflow(persistence)
+	precondition := store.PreconditionFrom(tmpl)
+
+	held, err := persistence.AcquireLease(ctx, "lease:actortemplate:"+templateRef.Atespace+":"+templateRef.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workflow.DeleteActorTemplate(ctx, templateRef, precondition); apierror.Code(err) != codes.Aborted {
+		t.Fatalf("DeleteActorTemplate with the lease held = %v, want Aborted", err)
+	}
+	held.Close()
+
+	if _, err := workflow.DeleteActorTemplate(ctx, templateRef, precondition); err != nil {
+		t.Fatalf("retried DeleteActorTemplate with the same version = %v, want success", err)
+	}
+	if _, err := persistence.GetActorTemplate(ctx, templateRef); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetActorTemplate after the retried delete = %v, want ErrNotFound", err)
+	}
+}

@@ -326,3 +326,30 @@ func TestRunAsLeader_ClearsFailureCounts(t *testing.T) {
 		t.Fatalf("count after clear = %d, want 1", got)
 	}
 }
+
+// When the old template's delayed retry runs before resync sees the new uid,
+// the pass on the new template still drops the old backoff.
+func TestProcessNextWorkItem_RecreatedTemplateDropsBackoff(t *testing.T) {
+	st := newFakeTemplateStore(testTemplate())
+	control := &fakeGoldenControl{exists: true, goldenState: ateapi.ActorState_ACTOR_STATE_SUSPENDED, resumeErr: errors.New("pull failed")}
+	r := newTestTemplateReconciler(t, st, control)
+	q := newTemplateQueue()
+	defer q.ShutDown()
+	pass := func() {
+		t.Helper()
+		q.Add(testTemplateRef)
+		if !r.processNextWorkItem(t.Context(), q) {
+			t.Fatal("processNextWorkItem stopped")
+		}
+	}
+	for range maxGoldenResumeFailures - 1 {
+		pass()
+	}
+	st.mu.Lock()
+	st.templates[testTemplateRef] = testTemplate(func(tmpl *ateapi.ActorTemplate) { tmpl.Metadata.Uid = "tmpl-uid-2" })
+	st.mu.Unlock()
+	pass()
+	if got := q.NumRequeues(testTemplateRef); got != 1 {
+		t.Fatalf("NumRequeues after the new template's first failure = %d, want 1", got)
+	}
+}
