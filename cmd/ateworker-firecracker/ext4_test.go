@@ -31,9 +31,12 @@ func TestFormatSparseExt4PassesE2fsck(t *testing.T) {
 			e2fsck = "/usr/sbin/e2fsck"
 		}
 	}
+	if e2fsck == "" {
+		t.Log("e2fsck not found in PATH or /usr/sbin/e2fsck; skipping e2fsck verification")
+	}
 	// 200 GiB has more than 128 groups, so its group descriptor table spans
 	// more than one block, the layout node-sized disks use.
-	sizes := []int64{4 << 20, 129 << 20, 130 << 20, 131 << 20, 256 << 20, 257 << 20, 8 << 30, 200 << 30}
+	sizes := []int64{4 << 20, 129 << 20, 130 << 20, 131 << 20, 256 << 20, 257 << 20, 8 << 30, 200 << 30, 500 << 30}
 	for _, size := range sizes {
 		img := filepath.Join(t.TempDir(), "test.ext4")
 		if err := formatSparseExt4(img, size); err != nil {
@@ -47,11 +50,12 @@ func TestFormatSparseExt4PassesE2fsck(t *testing.T) {
 			t.Fatalf("unexpected formatted size %d for requested %d", info.Size(), size)
 		}
 		if st, ok := info.Sys().(*syscall.Stat_t); ok && size >= 256<<20 {
-			// Metadata (inode tables, bitmaps) grows with size: about 69 MiB
-			// per TiB, so allow 4 MiB plus 128 KiB per GiB.
-			limit := int64(4<<20) + size/(1<<30)*(128<<10)
+			// With SPARSE_SUPER2 (no backup superblocks) and UNINIT groups
+			// (GDT_CSUM), only group 0 and the single GDT occupy blocks: even a
+			// 500 GiB disk stays well under 1 MiB allocated on disk.
+			const limit = int64(1 << 20)
 			if allocated := st.Blocks * 512; allocated > limit {
-				t.Errorf("expected sparse ext4 image, allocated=%d bytes for size=%d", allocated, size)
+				t.Errorf("expected compact sparse ext4 image, allocated=%d bytes for size=%d (limit=%d)", allocated, size, limit)
 			}
 		}
 		if e2fsck != "" {

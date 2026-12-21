@@ -23,23 +23,28 @@ import (
 )
 
 const (
-	ext4BlockSize       = 4096
-	ext4BlocksPerGroup  = 32768
-	ext4InodeSize       = 256
-	ext4ExtraIsize      = 32
-	ext4FirstNonResIno  = 11
-	ext4RootIno         = 2
-	ext4LostFoundIno    = 11
-	ext4SuperMagic      = 0xEF53
-	ext4ExtentMagic     = 0xF30A
-	ext4ExtentsFlag     = 0x80000
-	ext4CompatExtAttr   = 0x0008
-	ext4IncompatFiletyp = 0x0002
-	ext4IncompatExtents = 0x0040
-	ext4ROCompatSparse  = 0x0001
-	ext4ROCompatLarge   = 0x0002
-	ext4ROCompatDirNlnk = 0x0020
-	ext4ROCompatExIsize = 0x0040
+	ext4BlockSize          = 4096
+	ext4BlocksPerGroup     = 32768
+	ext4InodeSize          = 256
+	ext4ExtraIsize         = 32
+	ext4FirstNonResIno     = 11
+	ext4RootIno            = 2
+	ext4LostFoundIno       = 11
+	ext4SuperMagic         = 0xEF53
+	ext4ExtentMagic        = 0xF30A
+	ext4ExtentsFlag        = 0x80000
+	ext4CompatExtAttr      = 0x0008
+	ext4CompatSparseSuper2 = 0x0200
+	ext4IncompatFiletyp    = 0x0002
+	ext4IncompatExtents    = 0x0040
+	ext4ROCompatSparse     = 0x0001
+	ext4ROCompatLarge      = 0x0002
+	ext4ROCompatGdtCsum    = 0x0010
+	ext4ROCompatDirNlnk    = 0x0020
+	ext4ROCompatExIsize    = 0x0040
+	ext4BGInodeUninit      = 0x0001
+	ext4BGBlockUninit      = 0x0002
+	ext4BGInodeZeroed      = 0x0004
 )
 
 var ext4FixedUUIDBytes = [16]byte{
@@ -210,24 +215,37 @@ func writeExt4Group(f *os.File, layout *ext4Layout, gdt []byte, g uint32) (uint3
 	usedBlocks := (firstFreeBlk - groupStart) + usedData
 	freeBlocks := groupBlocks - usedBlocks
 
-	bmap := make([]byte, ext4BlockSize)
-	setBitmapRange(bmap, 0, usedBlocks)
-	setBitmapRange(bmap, groupBlocks, ext4BlockSize*8)
-	if _, err := f.WriteAt(bmap, int64(blockBitmapBlk)*ext4BlockSize); err != nil {
-		return 0, err
-	}
-
-	imap := make([]byte, ext4BlockSize)
 	freeInodes := layout.inodesPerGroup
 	usedDirs := uint16(0)
+	bgFlags := uint16(ext4BGInodeUninit | ext4BGBlockUninit | ext4BGInodeZeroed)
+	itableUnused := layout.inodesPerGroup
+
+	// Only group 0 holds initialized metadata (root and lost+found), and
+	// ext4/e2fsck requires the final group's block bitmap to be initialized
+	// (so tail padding beyond totalBlocks is materialized). All intermediate
+	// groups stay UNINIT via GDT_CSUM so large node-sized sparse disks avoid
+	// scattering thousands of 4 KiB bitmap extents across the file.
+	initBlockBitmap := g == 0 || g == layout.numGroups-1
+	if initBlockBitmap {
+		bmap := make([]byte, ext4BlockSize)
+		setBitmapRange(bmap, 0, usedBlocks)
+		setBitmapRange(bmap, groupBlocks, ext4BlockSize*8)
+		if _, err := f.WriteAt(bmap, int64(blockBitmapBlk)*ext4BlockSize); err != nil {
+			return 0, err
+		}
+		bgFlags &^= ext4BGBlockUninit
+	}
 	if g == 0 {
+		imap := make([]byte, ext4BlockSize)
 		setBitmapRange(imap, 0, ext4LostFoundIno)
 		freeInodes -= ext4LostFoundIno
 		usedDirs = 2
-	}
-	setBitmapRange(imap, layout.inodesPerGroup, ext4BlockSize*8)
-	if _, err := f.WriteAt(imap, int64(inodeBitmapBlk)*ext4BlockSize); err != nil {
-		return 0, err
+		setBitmapRange(imap, layout.inodesPerGroup, ext4BlockSize*8)
+		if _, err := f.WriteAt(imap, int64(inodeBitmapBlk)*ext4BlockSize); err != nil {
+			return 0, err
+		}
+		bgFlags &^= ext4BGInodeUninit
+		itableUnused = layout.inodesPerGroup - ext4LostFoundIno
 	}
 
 	desc := gdt[g*32 : (g+1)*32]
@@ -237,6 +255,9 @@ func writeExt4Group(f *os.File, layout *ext4Layout, gdt []byte, g uint32) (uint3
 	binary.LittleEndian.PutUint16(desc[12:14], uint16(freeBlocks))
 	binary.LittleEndian.PutUint16(desc[14:16], uint16(freeInodes))
 	binary.LittleEndian.PutUint16(desc[16:18], usedDirs)
+	binary.LittleEndian.PutUint16(desc[18:20], bgFlags)
+	binary.LittleEndian.PutUint16(desc[28:30], uint16(itableUnused))
+	binary.LittleEndian.PutUint16(desc[30:32], ext4GroupDescChecksum(ext4FixedUUIDBytes[:], g, desc[:30]))
 	return freeBlocks, nil
 }
 
@@ -321,9 +342,9 @@ func buildExt4Superblock(layout *ext4Layout) []byte {
 	binary.LittleEndian.PutUint32(sb[76:80], 1) // EXT2_DYNAMIC_REV
 	binary.LittleEndian.PutUint32(sb[84:88], ext4FirstNonResIno)
 	binary.LittleEndian.PutUint16(sb[88:90], ext4InodeSize)
-	binary.LittleEndian.PutUint32(sb[92:96], ext4CompatExtAttr)
+	binary.LittleEndian.PutUint32(sb[92:96], ext4CompatExtAttr|ext4CompatSparseSuper2)
 	binary.LittleEndian.PutUint32(sb[96:100], ext4IncompatFiletyp|ext4IncompatExtents)
-	binary.LittleEndian.PutUint32(sb[100:104], ext4ROCompatSparse|ext4ROCompatLarge|ext4ROCompatDirNlnk|ext4ROCompatExIsize)
+	binary.LittleEndian.PutUint32(sb[100:104], ext4ROCompatSparse|ext4ROCompatLarge|ext4ROCompatGdtCsum|ext4ROCompatDirNlnk|ext4ROCompatExIsize)
 	copy(sb[104:120], ext4FixedUUIDBytes[:])
 	binary.LittleEndian.PutUint16(sb[348:350], ext4ExtraIsize) // s_min_extra_isize
 	binary.LittleEndian.PutUint16(sb[350:352], ext4ExtraIsize) // s_want_extra_isize
@@ -331,20 +352,31 @@ func buildExt4Superblock(layout *ext4Layout) []byte {
 }
 
 func ext4GroupHasSuper(g uint32) bool {
-	if g <= 1 {
-		return true
-	}
-	return isPowerOf(g, 3) || isPowerOf(g, 5) || isPowerOf(g, 7)
+	// With SPARSE_SUPER2 and s_backup_bgs={0, 0}, only group 0 carries a
+	// superblock and group descriptor table.
+	return g == 0
 }
 
-func isPowerOf(n, base uint32) bool {
-	for n > 1 {
-		if n%base != 0 {
-			return false
+func ext4GroupDescChecksum(uuid []byte, group uint32, descPrefix []byte) uint16 {
+	var gbuf [4]byte
+	binary.LittleEndian.PutUint32(gbuf[:], group)
+	crc := ext4CRC16(0xFFFF, uuid)
+	crc = ext4CRC16(crc, gbuf[:])
+	return ext4CRC16(crc, descPrefix)
+}
+
+func ext4CRC16(crc uint16, data []byte) uint16 {
+	for _, b := range data {
+		crc ^= uint16(b)
+		for range 8 {
+			if crc&1 != 0 {
+				crc = (crc >> 1) ^ 0xA001
+			} else {
+				crc >>= 1
+			}
 		}
-		n /= base
 	}
-	return n == 1
+	return crc
 }
 
 func setBitmapRange(bmap []byte, start, end uint32) {

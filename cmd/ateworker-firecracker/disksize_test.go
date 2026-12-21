@@ -102,12 +102,27 @@ func TestNewDefaultDiskStoreUsesFixedSize(t *testing.T) {
 	}
 }
 
+func TestPrewarmUpperTemplateCreatesTemplate(t *testing.T) {
+	dir := t.TempDir()
+	st := newDiskStore(dir, nil, 8<<30)
+	st.prewarmUpperTemplate()
+	tmpl := filepath.Join(dir, upperTemplateName(8<<30))
+	info, err := os.Stat(tmpl)
+	if err != nil {
+		t.Fatalf("expected prewarmed template at %s: %v", tmpl, err)
+	}
+	if info.Size() != 8<<30 {
+		t.Fatalf("template size = %d, want %d", info.Size(), int64(8<<30))
+	}
+}
+
 func TestRemoveStaleUpperTemplates(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 	files := map[string]time.Time{
 		"upper-template-8589934592.ext4":       now,
-		"upper-template-214748364800.ext4":     now,
+		"upper-template-214748364800.ext4":     now, // v1 format: should be removed on upgrade
+		"upper-template-v2-214748364800.ext4":  now,
 		"upper-template-8589934592.ext4.tmp-1": now.Add(-2 * staleTempAge),
 		"upper-template-8589934592.ext4.tmp-2": now,
 		"etc-template.erofs":                   now,
@@ -123,7 +138,8 @@ func TestRemoveStaleUpperTemplates(t *testing.T) {
 	}
 	removeStaleUpperTemplates(dir, 200<<30, now)
 	for name, want := range map[string]bool{
-		"upper-template-214748364800.ext4":     true,  // current size
+		"upper-template-v2-214748364800.ext4":  true,  // current format and size
+		"upper-template-214748364800.ext4":     false, // legacy v1 template
 		"upper-template-8589934592.ext4":       false, // other size
 		"upper-template-8589934592.ext4.tmp-1": false, // old temp file
 		"upper-template-8589934592.ext4.tmp-2": true,  // a format may be running
