@@ -18,7 +18,9 @@
 # doubles as the pool's k8s namespace name in gpuprobe.yaml.tmpl.
 #
 # The template sets no GPU field: an actor on a GPU worker gets the GPUs of
-# that worker, and the workerSelector sends the actor there.
+# that worker, and the workerSelector sends the actor there. The selector
+# names the reserved key rl.ate.dev/nvidia-gpu, which is the opt-in: a GPU
+# worker takes no actor whose selector does not name it.
 
 metadata:
   atespace: ate-e2e-gpuprobe${FIXTURE_SUFFIX}
@@ -26,6 +28,7 @@ metadata:
 workerSelector:
   matchLabels:
     workload: gpuprobe${FIXTURE_SUFFIX}
+    rl.ate.dev/nvidia-gpu: "true"
 containers:
 - name: gpuprobe
   image: ko://go.ate.dev/substrate/internal/e2e/fixtures/gpuprobe

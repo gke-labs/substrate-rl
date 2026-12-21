@@ -36,6 +36,9 @@ metadata:
   namespace: ate-e2e-gpuprobe${FIXTURE_SUFFIX}
   labels:
     workload: gpuprobe${FIXTURE_SUFFIX}
+    # FORK-ONLY(substrate-rl): the reserved label of a GPU pool. A GPU worker
+    # takes only actors whose worker selector names this key.
+    rl.ate.dev/nvidia-gpu: "true"
 spec:
   # One worker, thus one GPU and room for one actor: the suite relies on it.
   replicas: 1
