@@ -46,7 +46,25 @@ the 2026-12-14 run uses that driver on `v8`. `v7` has no command output. GPU-0.3
 | GPU-1.9 | The atelet DaemonSet tolerates the `nvidia.com/gpu` node taint. | Test on the manifest |
 | GPU-1.10 | A GPU worker reports `nvidia_gpu_count`. A memory snapshot with that attribute does not match a worker with no GPU or with another count. A worker with no GPU support reports no new attribute. | Unit tests |
 
-## Phase 2: placement
+## Phase 2a: placement with a reserved selector label
+
+No API change. The opt-in is the reserved key `rl.ate.dev/nvidia-gpu` in the
+worker selector; see the plan.
+
+| ID | Criterion | Evidence |
+| :--- | :--- | :--- |
+| GPU-2a.1 | A worker that reports `nvidia_gpu_count` larger than 0 is a candidate only for an actor whose template selector or actor selector requires the key `rl.ate.dev/nvidia-gpu`. This includes an actor whose selector matches other labels of the GPU pool, and an actor with no selector. | Scheduler test |
+| GPU-2a.2 | An actor whose selector requires the key is never placed on a worker that does not carry the label, including when that worker has free CPU and memory. | Scheduler test |
+| GPU-2a.3 | With no worker that carries the label, placement of an actor whose selector requires the key returns `ErrNoCapacity`, and the API returns `ResourceExhausted`. | Scheduler test |
+| GPU-2a.4 | A GPU worker with no `rl.ate.dev/nvidia-gpu` label gets no actor. | Scheduler test |
+| GPU-2a.5 | The rule holds in each place that checks a worker for an actor: the first placement, the check of the assigned worker on resume, and the admit step. | Scheduler test |
+| GPU-2a.6 | A worker that reports no `nvidia_gpu_count`, or a count of 0, is placed as before. | Scheduler test |
+| GPU-2a.7 | The guide states the label, the selector, and that the label goes only on GPU pools. | Diff |
+
+## Phase 2: placement with a GPU count in the template
+
+Deferred; see the plan. GPU-2.2, GPU-2.3 and GPU-2.5 are covered by
+GPU-2a.1 to GPU-2a.3. GPU-2.4 is covered by GPU-1.8.
 
 | ID | Criterion | Evidence |
 | :--- | :--- | :--- |
