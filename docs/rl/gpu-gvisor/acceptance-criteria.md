@@ -95,7 +95,9 @@ the 2026-12-14 run uses that driver on `v8`. `v7` has no command output. GPU-0.3
 ## Future work: CUDA state in snapshots
 
 Not in scope. These criteria need `cuda-checkpoint`. They are kept for a later
-implementation; see the plan.
+implementation; see the plan. The plan now prefers an image volume in the
+ActorTemplate as the source of the tool, as upstream does. In the criteria
+below, "asset" means the tool from either source.
 
 | ID | Criterion | Evidence |
 | :--- | :--- | :--- |

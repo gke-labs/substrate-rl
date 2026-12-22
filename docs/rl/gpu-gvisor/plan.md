@@ -461,15 +461,25 @@ manual run of GPU-0.3 to GPU-0.5 to get numbers.
 
 - First step: the manual run of GPU-0.3 to GPU-0.5 (checkpoint by hand with
   `--cuda-checkpoint-path`, restore, compare, record times and sizes).
-- `cuda-checkpoint` is an asset of the `gvisor-gpu` SandboxConfig. atelet
-  already stages named assets. atelet fetches assets through the object-store
-  plugin (`gs://`, `s3://`) or anonymous GCS only, not from an `https://` URL,
-  so the binary must be mirrored to a bucket.
-- The worker binds the tool read-only into each GPU container at a fixed
-  container path, on run and on restore. `runsc restore` runs the tool again
-  at the path that the image recorded, so `RestoreWorkload` must make the same
-  bind before `runsc restore`.
-- The worker passes `--cuda-checkpoint-path` on memory checkpoints.
+- **Where the tool comes from.** Two options:
+  - An image volume in the ActorTemplate that holds `cuda-checkpoint`. The
+    upstream prototype does this (see
+    [NVIDIA design flags](#nvidia-design-flags), answers of 2026-12-21). GPU
+    nodes need no install, application images do not change, and a new tool
+    version is a new template. This is the preferred option, because it is
+    the upstream direction. Not checked on this fork: an image volume at the
+    path that `runsc restore` needs.
+  - An asset of the `gvisor-gpu` SandboxConfig, which was the first design of
+    this plan. atelet already stages named assets. atelet fetches assets
+    through the object-store plugin (`gs://`, `s3://`) or anonymous GCS only,
+    not from an `https://` URL, so the binary must be mirrored to a bucket.
+    The worker then binds the tool read-only into each GPU container.
+- The tool is at a fixed container path, on run and on restore. `runsc
+  restore` runs the tool again at the path that the image recorded, so the
+  same mount must be there before `runsc restore`.
+- The worker passes `--cuda-checkpoint-path` on memory checkpoints. Upstream
+  puts this in `ateworker-gvisor` for each sandbox that holds an NVIDIA GPU,
+  together with `--nvproxy` on create and restore.
 - NVIDIA's `cuda-checkpoint` binary is dynamically linked: interpreter
   `/lib64/ld-linux-x86-64.so.2`, `libc.so.6`, `libcuda.so.1` (checked on the
   x86_64 binary of the NVIDIA repository). gVisor runs it in the mount
@@ -482,9 +492,11 @@ manual run of GPU-0.3 to GPU-0.5 to get numbers.
   worker errors as crashes, and the worker deactivates the tunnel before it
   runs the checkpoint. The refusal thus happens in `ate-api-server`, before
   `MarkSuspending`:
-  - The worker knows if the tool is staged, because the asset is in the
-    sandbox asset directory of the actor next to `runsc`. No new field in
-    `CheckpointWorkloadRequest` is necessary.
+  - With the asset option, the worker knows if the tool is staged, because
+    the asset is in the sandbox asset directory of the actor next to `runsc`.
+    No new field in `CheckpointWorkloadRequest` is necessary. With the image
+    volume option, the template shows if the tool is there, thus the check
+    reads the template.
   - A GPU worker with the tool reports a snapshot capability for it. A suspend
     at memory fidelity of an actor on a GPU worker with no such capability
     returns `FailedPrecondition`, and the actor stays `RUNNING`. A template
@@ -509,7 +521,10 @@ manual run of GPU-0.3 to GPU-0.5 to get numbers.
 - Compatibility attributes gain `nvidia_gpu_model` and
   `nvidia_driver_version`. A resume with no worker that matches them, but with
   another eligible GPU worker, falls back to a cold boot at a lower fidelity
-  on that worker, as for a CPU mismatch.
+  on that worker, as for a CPU mismatch. Upstream has the same rule: the
+  `snapshotDeviceAttributes` of the `DeviceProfile` name the attributes (GPU
+  model and driver version for NVIDIA on gVisor), and an actor with no
+  matching worker cold starts from its files and volumes.
 
 ## Risks
 
@@ -586,7 +601,35 @@ Answers from the author of the design (2026-12-15, in #4594):
   when the worker passes `--cuda-checkpoint-path` to `runsc checkpoint` and
   keeps the GPU device nodes out of the `_sandbox` spec. This is input for
   [Future work](#future-work-cuda-state-in-snapshots).
-- A gated path on the extended resource until phase 1 lands: no answer yet.
+- A gated path on the extended resource until phase 1 lands: withdrawn on
+  2026-12-16. Upstream adds no API for one sandbox class only, thus the
+  trigger on the pool stays on this fork.
+
+Answers from the author of the design (2026-12-21, in #4594), on memory
+suspend with a live CUDA context in the upstream prototype:
+
+- **Source of `cuda-checkpoint`:** an image volume in the ActorTemplate. GPU
+  nodes need no install and application images do not change. A new tool
+  version is a new template. Tool versions in the `DeviceProfile` are future
+  work upstream. The tool version can depend on the driver version.
+- **Who passes the flags:** `ateworker-gvisor`. For a sandbox that holds an
+  NVIDIA GPU it adds `--nvproxy` on create and restore, and
+  `--cuda-checkpoint-path` on checkpoint. Flags in the SandboxConfig or in the
+  `DeviceProfile` are alternatives in the design ("Device runtime flags").
+- **What a resume needs:** the `snapshotDeviceAttributes` of the
+  `DeviceProfile`, which the vendor selects. For NVIDIA on gVisor these are
+  the GPU model and the driver version. With no matching worker, the actor
+  cold starts from its files and volumes.
+- **Memory and failure:** `cuda-checkpoint` copies the GPU memory of the
+  actor into host memory before the snapshot. A suspend needs that much free
+  host memory in addition to the memory of the actor. When the checkpoint
+  stops the sandbox, the actor is `CRASHED` and the worker continues. This
+  agrees with flag 4 below.
+- **microVM:** the design supports VFIO passthrough for microVM. Mediated
+  devices (vGPU) can come later as device classes. API remoting is out.
+
+The design notes in
+[Future work](#design-notes-for-a-later-implementation) use these answers.
 
 Flags with a run behind them:
 
