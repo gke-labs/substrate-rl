@@ -146,9 +146,30 @@ The Fork Policy Check runs on each PR (calling `checkpoint.py parse-pr-meta`). I
 
 - targets `upstream-main`;
 - is missing or has an invalid `Kind`, `Upstream`, `Depends on`, `Notes`, `Maintainer`, or `Description` field in its Fork Ledger Metadata block (including a `follow-up` PR that does not name exactly one target, a `fork ops` PR depending on a non-`fork ops` row, or an unlinked `substrate#N` mention);
-- edits `_fork/divergence.md` (only `fork ops` doc/glossary PRs may touch `_fork/divergence.md`, and never its `Divergences`, `Base`, or `Checkpoints` sections or table rows under `Checkpoint Queue`).
+- edits `_fork/divergence.md` (only `fork ops` doc/glossary PRs may touch `_fork/divergence.md`, and never its `Divergences`, `Base`, or `Checkpoints` sections or table rows under `Checkpoint Queue`);
+- has Postgres migration or `pkg/postgressetup/setup.sql` findings without ``- [x] `fork-pg-migration`: <reason>`` in the PR description;
+- has `breaking` or `addition` API/schema findings (protobufs, CRDs/CEL, `model.fga`, snapshot formats, preview gates, CLI flags, or dataplane/router/validation headers or flags) without ``- [x] `api-schema-divergence`: <changelog summary>`` in the PR description.
 
-The check warns, without failing, when a `soft` PR mixes core upstream files with RL-isolated files. Reviewers check the other rules.
+Trivial edits (such as proto comments, vendored `third_party/` protos, or internal router/dataplane refactors that change no headers or flags) do not warn or fail. Whenever any surface is touched, the workflow writes the full `api_audit` Markdown report into the GitHub Actions job summary without posting PR comments.
+
+The check warns, without failing, when:
+
+- a `soft` PR mixes core upstream files with RL-isolated files;
+- `fork-pg-migration` or `api-schema-divergence` is checked even though the PR has no matching `breaking` or `addition` findings.
+
+Reviewers check the other rules.
+
+### State, schema, and API lock-in
+
+Keep `cmd/ateapi/internal/store/atepg/migrations/` upstream-only by default. Substrate forbids `-- +goose Down` migrations and does not enable Goose out-of-order replay, so even an additive fork-only migration poisons sequential `schema_migrations` and is classified `breaking` (returning to upstream requires manual DDL and `schema_migrations` cleanup, or a DB reset); only an unmodified cherry-pick matching upstream `main` verbatim is upgrade-safe (`addition`). If the fork ever genuinely needs a fork-only Postgres schema change before upstream merges it, do not add it to `migrations/` or use high version offsets: introduce a separate Goose provider with its own ledger table (`fork_schema_migrations`, separate advisory lock, and `rl_migrations/` directory) and `rl_`-prefixed additive objects (nullable/defaulted columns, partial indexes, or fork-only tables) so upstream's `schema_migrations` stays clean and future upstream migrations cannot clash on object names.
+
+Additive protobuf tag numbers, CRD/CEL changes, snapshot format changes, preview gates, and CLI flags can also trap clusters off mainline upgrades or change user-facing contracts. `python3 _fork/tools/api_audit` classifies every finding into one of three change types (a PR or branch takes the highest type across its findings: `breaking` > `addition` > `trivial` > `none`):
+
+- **`breaking`**: Active collisions with upstream `main`, destructive schema or wire edits (modifying or deleting migrations, changing or removing protobuf fields/enums/RPCs, removing preview gates or CLI flags, deleting CRDs or snapshot format files), or any fork-only Postgres migration under `cmd/ateapi/internal/store/atepg/migrations/`. Blocks mainline upgrades or switchback without manual cleanup or a DB reset (or breaks live callers/listings if a persisted proto tag collides). PR CI fails unless explicitly declared, and releases must resolve or document the breaking migration step.
+- **`addition`**: Additive state, schema, or contract divergences (unclaimed persisted/plugin/ephemeral proto tags, new persisted or external-plugin proto files, unmodified upstream Postgres cherry-picks, `model.fga` edits, CRD/CEL edits, snapshot format or `OverlaySpec` edits, new preview gates, CLI flags, or dataplane/router/validation edits that change headers or flags). Works while unclaimed, but creates switchback cleanup (stripping fork CLI flags or `--preview` gates to avoid fail-closed startup crashes, deleting fork `SandboxConfig` objects or worker-specific durable snapshots) or latent persisted-proto tag-collision risk if dropped later. PR CI fails without a changelog declaration (`api-schema-divergence` or `fork-pg-migration`), and checkpoint reports record each item under `## API Changes` for maintainer sign-off and release notes.
+- **`trivial`**: Non-contract edits (proto comment/validation-only edits, non-directive comment-only edits to CRD Go types or `internal/preview/preview.go`, `description`-only edits in generated CRD manifests, vendored `third_party/` protos, new internal ephemeral protos, or internal dataplane/router/validation edits that change no headers or flags). No upgrade or switchback impact; silent in PR CI and auto-marked `Trivial.` in checkpoint reports.
+
+Running `scan --pr` checks only the current PR's commits against its target branch (PR CI runs offline against `HEAD^1..HEAD` without fetching upstream `main`, since `substrate-rl`'s upstream base only advances at checkpoints and failing PRs on moving upstream `main` would be disruptive); running `scan` with no `--base` checks the full divergence stack against the upstream base in `_fork/divergence.md`, and passing `--upstream-main [ref]` checks upstream `main` for collisions. `checkpoint.py report` checks upstream `main` by default at every checkpoint (recording the checked ref under `## Validation` and failing closed if missing unless `--no-upstream-main` is explicitly passed) and embeds the `## API Changes` table directly into the checkpoint report (carrying forward `addition` verdicts only when the finding content digest is unchanged, and marking new, modified, or `breaking` items `**FILL IN**` before `sign-off`), so release notes draw straight from the latest checkpoint report with no separate tracking file or issue. Use the `fork-api-audit` skill on PRs to draft changelog declarations and during checkpoints to review `## API Changes` independently against the full diff.
 
 ## Code and directory isolation
 

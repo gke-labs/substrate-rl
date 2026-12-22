@@ -14,6 +14,7 @@ Read "Start here", then the section for what you do in this repository.
 | [policy.md](policy.md) | The rules, as a reference |
 | [upstreaming.md](upstreaming.md) | Git commands for sending a change upstream |
 | [tools/checkpoint.py](tools/checkpoint.py) | The helper used at checkpoints |
+| [tools/api_audit/](tools/api_audit/) | The helper that audits state, schema, and API divergences |
 
 ## Start here
 
@@ -137,6 +138,7 @@ A fix or improvement that is not specific to RL should go upstream first. If the
 - One `Kind` from [policy.md](policy.md#kinds-of-divergence): `fork ops` for what the fork needs to exist, such as CI and these docs, and `soft` or `hard` for a feature. A change that needs both fork ops and a feature is two PRs.
 - The `Kind` `follow-up` when the PR fixes or updates an existing change (a commit hash in `Divergences` or an earlier pending `#N` PR on `dev`). Name that single target in `Depends on`, and the checkpoint squashes the PR into that commit.
 - A `FORK-ONLY(substrate-rl)` comment on each fork-only edit to one of upstream's files.
+- If the PR has `breaking` or `addition` state, schema, or API findings, check `fork-pg-migration` (for Postgres migrations or `pkg/postgressetup/setup.sql`) and/or `api-schema-divergence` (for other `breaking`/`addition` surfaces) in the PR description with a short reason or changelog summary. CI fails without them and stays silent on `trivial` edits; [policy.md](policy.md#state-schema-and-api-lock-in) defines the change types and upgrade implications.
 
 ### What happens after review
 
@@ -188,6 +190,7 @@ Read the resolution, confirm it or fix it, and test the feature again. Do this e
 - `## Fork Ledger Metadata (Required)` is filled in with the right `Kind`, `Upstream`, `Depends on`, and `Notes` (and `_fork/divergence.md` is untouched).
 - A fork ops change does not depend on a feature.
 - There is a plan for upstream: a link to the upstream PR, or a clear reason in `Notes`.
+- Check the PR's change type (`breaking`/`addition`) and `State, Schema, and API Impact` declaration against the Fork Policy Check job summary before merging ([policy.md](policy.md#state-schema-and-api-lock-in)).
 - Squash-merge, and keep `(#N)` in the title.
 
 ### Running a checkpoint
@@ -203,7 +206,7 @@ There are three kinds of run:
 1. Start an agent with the `fork-checkpoint` skill. Say which version branch, which kind of run, and the new base if it moves.
 2. The agent sorts the new commits into layers, rebases the stack if the base moves, runs the checks, and writes the report. It leaves the result on a local branch named `sync/preview-YYYY-MM-DD` and stops.
 3. Push the preview branch so CI runs on it.
-4. Read the report under [`checkpoints/`](checkpoints/) (following [`TEMPLATE.md`](checkpoints/TEMPLATE.md)). It records metadata, Validation, Absorbed by upstream, Dropped by decision, Carried Over (every commit in the new stack, noting conflicts, check failures, and partly absorbed rows), an Active stack snapshot matching the ledger's Divergences table, and Additional Notes.
+4. Read the report under [`checkpoints/`](checkpoints/) (following [`TEMPLATE.md`](checkpoints/TEMPLATE.md)). It records metadata, Validation, Absorbed by upstream, Dropped by decision, Carried Over (every commit in the new stack, noting conflicts, check failures, and partly absorbed rows), API Changes (state, schema, and API divergences sorted `breaking` -> `addition` -> `trivial`), an Active stack snapshot matching the ledger's Divergences table, and Additional Notes.
 5. Confirm each absorbed change: the report says how the fork's change differs from upstream's version. A change upstream never merged is dropped only by your decision, with your reason in the report. Go through every flagged item with its owner, and confirm each row the agent drafted. The agent never decides these.
 6. Re-run regression tests as needed, and check that CI is green on the preview.
 7. Promote. Tag the old tips of the version branch and `dev` under `archive/`. Push the new stack to the version branch and tag it `substrate-rl-X.Y-YYYY-MM-DD`. Pushing that tag runs `.github/workflows/fork-checkpoint-labels.yml`, which swaps `checkpoint/pending` to `checkpoint/<tag>` on every PR listed in the report's `- Included PRs:` header. Reset `dev` to it. Post the rebase command on every open PR.
@@ -239,13 +242,15 @@ When cherry-picks are no longer enough, a maintainer can checkpoint onto a chose
 - Record-based `ate-setup deploy --config` redeploys are not supported on checkpoint tags (upstream's upgrade check requires semver); re-run `ate-setup deploy` with flags directly.
 - On the first push of a new GHCR package, flip its visibility from private to public as a repo admin (or ask a `gke-labs` org admin if org policy restricts package visibility changes).
 - Go consumers pin fork commits via Go pseudo-versions (`v0.0.0-...`), which stay reachable on GitHub through the checkpoint tags.
+- Before cutting a release, verify every `breaking` and `addition` row in the latest checkpoint report's `## API Changes` table (populated by `checkpoint.py report` and vetted with the `fork-api-audit` skill) is resolved or confirmed, and copy the public-safe API and upgrade items into the release notes.
 - For a security bump, cherry-pick upstream's own bump when there is one. Otherwise it becomes a row of kind `override`, and stays flagged until the base has the fix.
 
 ## If you are an AI agent
 
-Read [`.agents/rules/fork-policy.md`](../.agents/rules/fork-policy.md) first. Two skills cover the fork's own work:
+Read [`.agents/rules/fork-policy.md`](../.agents/rules/fork-policy.md) first. Three skills cover the fork's own work:
 
 - [`fork-checkpoint`](../.agents/skills/fork-checkpoint/SKILL.md): the mechanical side of a checkpoint.
+- [`fork-api-audit`](../.agents/skills/fork-api-audit/SKILL.md): auditing PR or checkpoint state, schema, and API divergences (`api_audit` + independent diff review) and vetting the checkpoint report's `## API Changes` table.
 - [`fork-upstream-pr`](../.agents/skills/fork-upstream-pr/SKILL.md): preparing a branch for an upstream PR.
 
 Agents do the mechanical work. They never push, never decide a flagged item, and never pick a Kind.

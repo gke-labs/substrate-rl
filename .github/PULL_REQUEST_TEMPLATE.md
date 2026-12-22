@@ -30,3 +30,10 @@ Also confirm:
 
 - [ ] The PR has one purpose and does not mix fork-only code with changes meant for upstream.
 - [ ] Fork-only edits to upstream's files are marked `FORK-ONLY(substrate-rl):`, and fork-only additions inside core packages are in same-package `rl_*.*` / `*_rl.*` files.
+
+### State, Schema, and API Impact
+
+Leave both unchecked when this PR has no `breaking` or `addition` findings (trivial edits are silent in CI). The Fork Policy Check job summary includes the detailed `api_audit` report whenever any surface is touched.
+
+- [ ] `fork-pg-migration`: <!-- REQUIRED (CI fails without a reason) if touching `cmd/ateapi/internal/store/atepg/migrations/*.sql` (always `breaking` unless an unmodified upstream cherry-pick, since Substrate forbids Goose Down/out-of-order migrations) or `pkg/postgressetup/setup.sql`. State why this cannot land upstream first, or confirm it is an unmodified upstream cherry-pick. -->
+- [ ] `api-schema-divergence`: <!-- REQUIRED (CI fails without a changelog summary) when this PR has `breaking` or `addition` findings on `.proto` files, CRDs/CEL, `model.fga`, snapshot formats, preview gates, CLI flags, or dataplane/router/validation headers or flags. -->
