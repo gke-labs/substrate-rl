@@ -143,7 +143,7 @@ A GPU actor is not a new sandbox class and not a new actor type.
 - **Snapshots are kept apart by explicit compatibility attributes**, stamped by
   the worker, as `actor_ip_families` is for `ActorIPv6`. See
   [Snapshot separation](#snapshot-separation).
-- **An ActorTemplate asks for a GPU explicitly** from phase 2 (see
+- **An ActorTemplate asks for a GPU explicitly** from phase 2a (see
   [API shape](#api-shape)), and placement puts it only on a worker that has
   one.
 - **GPU count is a compatibility attribute, not a type.** The worker
@@ -189,9 +189,12 @@ Interim, behind a preview gate `ActorGPUs` (off by default):
   worker.
 - Phase 1 has no ActorTemplate field. Each actor that lands on a GPU worker
   gets its GPUs. The template reaches the pool through `workerSelector`.
-- Phase 2 adds a GPU count to the resource limits of the ActorTemplate. The
-  count must equal the count of the pool, because an actor gets all GPUs of
-  its worker.
+- Phase 2a adds no field. A GPU template names the reserved label key
+  `rl.ate.dev/nvidia-gpu` in its `workerSelector`, and only such a template
+  reaches a GPU worker.
+- Phase 2 (deferred) adds a GPU count to the resource limits of the
+  ActorTemplate. The count must equal the count of the pool, because an actor
+  gets all GPUs of its worker.
 
 This is the model that upstream removed. It is used here because the code
 exists and because it gives a working system to measure. When upstream settles
@@ -231,7 +234,47 @@ checkpoint with `--cuda-checkpoint-path` is future work.
   attribute (see [Snapshot separation](#snapshot-separation)).
 - The atelet DaemonSet tolerates the `nvidia.com/gpu` node taint.
 
-**Phase 2: placement.**
+**Phase 2a: placement with a reserved selector label.**
+
+Phase 2a gives the placement rules of phase 2 with no API change. It comes
+first, because the template field of phase 2 is not the shape that upstream
+takes (see [NVIDIA design flags](#nvidia-design-flags)): upstream names device
+requests in the template. A field of our own is a second API divergence that
+goes away when the upstream design lands. An ActorTemplate has no annotations
+or labels, thus the opt-in uses the one field that exists: the worker
+selector.
+
+- The label key `rl.ate.dev/nvidia-gpu` is reserved. The operator sets
+  `rl.ate.dev/nvidia-gpu: "true"` on the labels of a GPU WorkerPool. A GPU
+  template names the key in its worker selector. That is the opt-in.
+- A GPU worker is a worker that reports `nvidia_gpu_count` larger than 0 (see
+  [Snapshot separation](#snapshot-separation)). The scheduler reads the
+  attribute from the worker record. The static filter of the scheduler gets
+  one rule: a GPU worker is a candidate only for an actor whose template
+  selector or actor selector requires the reserved key. A broad selector (a
+  region or an environment label) thus no longer matches a GPU worker.
+- The other direction needs no new code. A selector with the reserved key
+  matches only a pool that carries the label. With no such worker, placement
+  returns `ErrNoCapacity` and the API returns `ResourceExhausted`.
+- The rule fails closed. A GPU pool with no label gets no actors. A pool with
+  the label and no GPU gets GPU actors that find no device; the guide tells
+  the operator to set the label only on GPU pools.
+- The worker does not change. It injects the GPUs into each actor that it
+  hosts, and the placement rule decides which actors those are. A check in
+  the worker for each actor needs a field in the run request, which is
+  phase 2.
+- The rule is in a fork-only file of the scheduling package. It needs no
+  gate of its own: only a worker with the `ActorGPUs` gate on reports the
+  attribute.
+- The admission rule of phase 3 uses the same opt-in: a template whose worker
+  selector requires the reserved key is a GPU template.
+- Not covered: a GPU count for each actor (a GPU worker gives all its GPUs to
+  its one actor), and an actor that selects a GPU pool through its actor
+  selector only (admission sees the template, not the actor).
+
+**Phase 2: placement with a GPU count in the template.** Deferred. Phase 2a
+gives the placement rules. This phase is kept for the case that the upstream
+device API does not land; when it lands, the fork moves to it instead.
 
 - The ActorTemplate gets a GPU count in its resource limits.
 - Worker capacity reports devices. The scheduler places an actor that asks for
@@ -247,9 +290,9 @@ checkpoint with `--cuda-checkpoint-path` is future work.
   is the GPU count of the template: a GPU worker is not a candidate for an
   actor that asks for no GPU, whatever its selector matches, and the worker
   injects GPUs only into an actor that asks for them.
-- Until this lands, the opt-in is a convention: a GPU pool carries a label
-  that no other pool has, GPU templates select it, and the pool carries no
-  label that other templates select. An actor that lands on a GPU worker
+- Until phase 2a lands, the opt-in is a convention: a GPU pool carries a
+  label that no other pool has, GPU templates select it, and the pool carries
+  no label that other templates select. An actor that lands on a GPU worker
   anyway gets the GPUs.
 
 **Phase 3: suspend and resume without `cuda-checkpoint`.**
@@ -264,8 +307,9 @@ its files across a suspend, not its CUDA state.
   CUDA context (GPU-3.9).
 - A memory suspend of a process with a live CUDA context fails and the actor
   crashes. The 2026-12-14 run shows this: the actor is `CRASHED`, the worker
-  pod stays up, and the next actor gets a clean GPU. The control plane cannot see if a context is open. Phase 2 gives
-  the template a GPU count. Phase 3 adds the admission rule: a GPU template
+  pod stays up, and the next actor gets a clean GPU. The control plane cannot see if a context is open. Phase 2a
+  makes a GPU template visible (its worker selector requires the reserved
+  key). Phase 3 adds the admission rule: a GPU template
   that asks for memory fidelity is rejected, for its suspends and for its
   golden snapshot. A GPU template sets `preferredFidelity: ROOTFS` or
   `VOLUMES`, and a golden snapshot at that fidelity or
@@ -287,7 +331,7 @@ its files across a suspend, not its CUDA state.
   exist.
 - With the gate on, a gVisor worker with no GPU stamps `nvidia_gpu_count=0`
   (see [Snapshot separation](#snapshot-separation)).
-- A resume with no GPU worker at all returns `ResourceExhausted` (phase 2); it
+- A resume with no GPU worker at all returns `ResourceExhausted` (phase 2a); it
   does not cold-boot on a worker with no GPU.
 - GPU model and driver version attributes are future work: they matter only
   for memory snapshots with CUDA state.
