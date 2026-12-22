@@ -343,6 +343,7 @@ func TestBuild_Annotations(t *testing.T) {
 		"HttpsRule.tls_effects":                         {Name: "EgressClientCertificates"},
 		"MintActorJwtRequest.client_certificate_sha256": {Name: "EgressClientCertificates"},
 		"SecurityContext.privileged":                    {Name: "PrivilegedContainers"},
+		"SecurityContext.proc_mount":                    {Name: "UnmaskedProcMount"}, // FORK-ONLY(substrate-rl)
 		"SnapshotConfig.storage_location":               {Name: "PerTemplateSnapshotLocation"},
 		"Volume.external":                               {Name: "ExternalVolumes"},
 	}
