@@ -143,6 +143,8 @@ kind: WorkerPool
 metadata:
   name: gpu-pool
   namespace: ate-demo
+  labels:
+    rl.ate.dev/nvidia-gpu: "true"
 spec:
   replicas: 2
   workerImage: ko://go.ate.dev/substrate/cmd/ateworker-gvisor
@@ -162,7 +164,25 @@ spec:
         nvidia.com/gpu: "1"
 ```
 
+An ActorTemplate opts in to the pool with the reserved label key in its worker
+selector:
+
+```yaml
+workerSelector:
+  matchLabels:
+    rl.ate.dev/nvidia-gpu: "true"
+```
+
 What happens:
+
+- Placement puts an actor on a GPU worker only when its template or the actor
+  itself names the key `rl.ate.dev/nvidia-gpu` in the `matchLabels` of a worker
+  selector. An actor with another selector, or with none, never lands on a GPU
+  worker, also when that selector matches other labels of the pool. Put the label only on GPU pools: a GPU
+  pool with no such label gets no actors, and an actor that selects the label
+  on a pool with no GPU finds no device.
+- With no free GPU worker, the start or resume of such an actor returns
+  `ResourceExhausted`.
 
 - When the device plugin has assigned a GPU to the pod (a `/dev/nvidiaN` node
   exists), `ateworker-gvisor` adds the GPUs to the OCI spec of each application
@@ -217,11 +237,8 @@ Requirements:
 
 Limits:
 
-- Placement does not know about GPUs. Each actor that lands on a GPU worker
-  gets the GPUs of that worker, whether its template wants one or not. A
-  worker selector matches each pool that carries its labels, so give a GPU
-  pool a label that no other pool has, select that label in GPU templates, and
-  do not put labels on a GPU pool that templates of other actors select.
+- A template cannot ask for a number of GPUs. An actor on a GPU worker gets
+  all GPUs of that worker.
 - A memory snapshot of an actor with an open CUDA context fails, and the
   sandbox exits. Set `snapshotConfig.preferredFidelity` to `ROOTFS` (or
   `VOLUMES`) on a template whose actors hold a CUDA context, and use a golden

@@ -451,6 +451,10 @@ func matchesStaticAnyState(worker *ateapi.Worker, constraints Constraints) bool 
 	if !constraints.RequiredCapabilities.WorkerMatches(worker.GetStatus(), workerClass) {
 		return false
 	}
+	// FORK-ONLY(substrate-rl): a GPU worker takes only actors that opt in.
+	if !matchesGPUOptIn(worker, constraints) {
+		return false
+	}
 	set := labels.Set(worker.GetLabels())
 	if constraints.TemplateSelector != nil && !constraints.TemplateSelector.Matches(set) {
 		return false
