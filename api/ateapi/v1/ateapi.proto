@@ -1613,6 +1613,8 @@ message ActorTemplate {
   // +k8s:subfield(limits)=+k8s:required
   // +k8s:subfield(limits)=+k8s:subfield(cpu_millicores)=+k8s:required
   // +k8s:subfield(limits)=+k8s:subfield(memory_bytes)=+k8s:required
+  // FORK-ONLY(substrate-rl): per-actor local storage limit has no scheduler requests yet (substrate#3602).
+  // +k8s:subfield(requests)=+k8s:subfield(ephemeral_storage_bytes)=+k8s:forbidden
   // +k8s:customValidation # requests must not exceed limits
   ResourceRequirements resources = 6;
 
@@ -1661,6 +1663,17 @@ message Resources {
   // +k8s:optional
   // +k8s:minimum=0
   int64 memory_bytes = 2;
+
+  // ephemeral_storage_bytes caps total local node writes in bytes across the
+  // actor's rootfs upper and durable-dir volumes. 0 means unset.
+  //
+  // FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+  //
+  // +k8s:ifDisabled(EphemeralStorageLimit)=+k8s:forbidden
+  // +k8s:optional
+  // +k8s:minimum=0
+  int64 ephemeral_storage_bytes = 3
+      [ (field).preview_gate.name = "EphemeralStorageLimit" ];
 }
 
 message GoldenSnapshotStatus {
@@ -1819,6 +1832,8 @@ message Container {
   //
   // +k8s:optional
   // +k8s:subfield(requests)=+k8s:forbidden
+  // FORK-ONLY(substrate-rl): ephemeral_storage_bytes is actor-level only (substrate#3602).
+  // +k8s:subfield(limits)=+k8s:subfield(ephemeral_storage_bytes)=+k8s:forbidden
   ResourceRequirements resources = 9;
 }
 
@@ -2050,7 +2065,17 @@ message ImageVolumeSource {
 
 // DurableDirVolumeSource is a durable directory on rootfs that persists
 // across resumes and participates in snapshots.
-message DurableDirVolumeSource {}
+message DurableDirVolumeSource {
+  // size_limit_bytes caps this durable-dir volume in bytes. 0 means unset.
+  //
+  // FORK-ONLY(substrate-rl): per-volume durableDir limit (substrate#3602).
+  //
+  // +k8s:ifDisabled(EphemeralStorageLimit)=+k8s:forbidden
+  // +k8s:optional
+  // +k8s:minimum=0
+  int64 size_limit_bytes = 1
+      [ (field).preview_gate.name = "EphemeralStorageLimit" ];
+}
 
 // ExternalVolumeTemplate provisions an external volume per actor; the volume
 // lives only as long as the actor.

@@ -30,6 +30,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,7 @@ import (
 	"go.ate.dev/substrate/internal/atunnel"
 	"go.ate.dev/substrate/internal/bootid"
 	"go.ate.dev/substrate/internal/hardware"
+	"go.ate.dev/substrate/internal/localstorage"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/otlprelay"
 	"go.ate.dev/substrate/internal/preview"
@@ -438,6 +440,9 @@ type AteWorkerService struct {
 	// Actors undergoing network cleanup still count against capacity.
 	draining  int
 	maxActors int
+
+	// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+	storageQuota storageQuotaEnforcer
 }
 
 var _ ateworkerpb.WorkerServer = (*AteWorkerService)(nil)
@@ -458,6 +463,7 @@ func NewService(podUID, chBinary string, guestDebug bool, maxActors int, tunnel 
 		tunnel:         tunnel,
 		actorLogger:    actorLogger,
 		bootID:         bootID,
+		storageQuota:   localstorage.NewQuotaManager(filepath.Join(nodepath.BasePath, "prjquota-ids")),
 	}
 	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory}
 	return s

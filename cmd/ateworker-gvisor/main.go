@@ -52,6 +52,7 @@ import (
 	"go.ate.dev/substrate/internal/atunnel"
 	"go.ate.dev/substrate/internal/bootid"
 	"go.ate.dev/substrate/internal/imagecache"
+	"go.ate.dev/substrate/internal/localstorage"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/ocispec"
 	"go.ate.dev/substrate/internal/otlprelay"
@@ -475,6 +476,9 @@ type AteWorkerService struct {
 
 	// gpu passes the worker's NVIDIA GPUs to actors. Nil passes none.
 	gpu *gpuSupport
+
+	// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+	storageQuota storageQuotaEnforcer
 }
 
 var _ ateworkerpb.WorkerServer = (*AteWorkerService)(nil)
@@ -496,6 +500,7 @@ func NewService(tunnel *atunnel.Tunnel, actorLogger *actorlog.ActorLogger, maxAc
 		exitChecks:       make(chan struct{}, containerExitChecks),
 		bootID:           bootID,
 		enableCoreTags:   enableCoreTags && checkCoreTagsSupported(),
+		storageQuota:     localstorage.NewQuotaManager(filepath.Join(nodepath.BasePath, "prjquota-ids")),
 	}
 	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory}
 	return s
@@ -751,16 +756,26 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	if err != nil {
 		return nil, err
 	}
+	size := sizing.FromResources(req.GetResources())
+	// FORK-ONLY(substrate-rl): apply ephemeral storage and durableDir size limits (substrate#3602).
+	durableLimits, err := s.applyStorageLimit(req.GetActorUid(), req.GetActorDirs(), req.GetSpec().GetContainers(), size.EphemeralStorageBytes)
+	if err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_ = s.unhostActor(cleanupCtx, req.GetActorUid())
+		return nil, err
+	}
 	rcmd := &runsc{
-		path:           req.GetRunscPath(),
-		actorUID:       req.GetActorUid(),
-		actorDirs:      req.GetActorDirs(),
-		size:           sizing.FromResources(req.GetResources()),
-		durableVolumes: durableVolumeNames(req.GetSpec()),
-		containers:     req.GetSpec().GetContainers(),
-		flags:          s.flags,
-		enableCoreTags: s.enableCoreTags,
-		gpu:            s.gpu,
+		path:                req.GetRunscPath(),
+		actorUID:            req.GetActorUid(),
+		actorDirs:           req.GetActorDirs(),
+		size:                size,
+		durableVolumes:      durableVolumeNames(req.GetSpec()),
+		durableVolumeLimits: durableLimits,
+		containers:          req.GetSpec().GetContainers(),
+		flags:               s.flags,
+		enableCoreTags:      s.enableCoreTags,
+		gpu:                 s.gpu,
 	}
 	var containersToDelete []string
 	defer func() {
@@ -1228,16 +1243,26 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	if err != nil {
 		return nil, err
 	}
+	size := sizing.FromResources(req.GetResources())
+	// FORK-ONLY(substrate-rl): apply ephemeral storage and durableDir size limits (substrate#3602).
+	durableLimits, err := s.applyStorageLimit(req.GetActorUid(), req.GetActorDirs(), req.GetSpec().GetContainers(), size.EphemeralStorageBytes)
+	if err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_ = s.unhostActor(cleanupCtx, req.GetActorUid())
+		return nil, err
+	}
 	rcmd := &runsc{
-		path:           req.GetRunscPath(),
-		actorUID:       req.GetActorUid(),
-		actorDirs:      req.GetActorDirs(),
-		size:           sizing.FromResources(req.GetResources()),
-		durableVolumes: durableVolumeNames(req.GetSpec()),
-		containers:     req.GetSpec().GetContainers(),
-		flags:          s.flags,
-		enableCoreTags: s.enableCoreTags,
-		gpu:            s.gpu,
+		path:                req.GetRunscPath(),
+		actorUID:            req.GetActorUid(),
+		actorDirs:           req.GetActorDirs(),
+		size:                size,
+		durableVolumes:      durableVolumeNames(req.GetSpec()),
+		durableVolumeLimits: durableLimits,
+		containers:          req.GetSpec().GetContainers(),
+		flags:               s.flags,
+		enableCoreTags:      s.enableCoreTags,
+		gpu:                 s.gpu,
 	}
 	var containersToDelete []string
 	defer func() {
@@ -1478,7 +1503,10 @@ func (s *AteWorkerService) teardownContainers(ctx context.Context, actorUID stri
 			return errors.Join(err, killErr)
 		}
 	}
-	return releaseContainers(actorDirs)
+	err := releaseContainers(actorDirs)
+	// FORK-ONLY(substrate-rl): clear and release per-actor project quota after teardown (substrate#3602).
+	s.releaseStorageLimit(ctx, actorUID)
+	return err
 }
 
 // killSandbox kills the sentry and removes the cgroup leaves of the sandbox

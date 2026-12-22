@@ -3716,6 +3716,8 @@ type ActorTemplate struct {
 	// +k8s:subfield(limits)=+k8s:required
 	// +k8s:subfield(limits)=+k8s:subfield(cpu_millicores)=+k8s:required
 	// +k8s:subfield(limits)=+k8s:subfield(memory_bytes)=+k8s:required
+	// FORK-ONLY(substrate-rl): per-actor local storage limit has no scheduler requests yet (substrate#3602).
+	// +k8s:subfield(requests)=+k8s:subfield(ephemeral_storage_bytes)=+k8s:forbidden
 	// +k8s:customValidation # requests must not exceed limits
 	Resources *ResourceRequirements `protobuf:"bytes,6,opt,name=resources,proto3" json:"resources,omitempty"`
 	// Egress policy for the golden Actor during initialization. The template
@@ -3894,9 +3896,18 @@ type Resources struct {
 	//
 	// +k8s:optional
 	// +k8s:minimum=0
-	MemoryBytes   int64 `protobuf:"varint,2,opt,name=memory_bytes,json=memoryBytes,proto3" json:"memory_bytes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	MemoryBytes int64 `protobuf:"varint,2,opt,name=memory_bytes,json=memoryBytes,proto3" json:"memory_bytes,omitempty"`
+	// ephemeral_storage_bytes caps total local node writes in bytes across the
+	// actor's rootfs upper and durable-dir volumes. 0 means unset.
+	//
+	// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+	//
+	// +k8s:ifDisabled(EphemeralStorageLimit)=+k8s:forbidden
+	// +k8s:optional
+	// +k8s:minimum=0
+	EphemeralStorageBytes int64 `protobuf:"varint,3,opt,name=ephemeral_storage_bytes,json=ephemeralStorageBytes,proto3" json:"ephemeral_storage_bytes,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *Resources) Reset() {
@@ -3939,6 +3950,13 @@ func (x *Resources) GetCpuMillicores() int64 {
 func (x *Resources) GetMemoryBytes() int64 {
 	if x != nil {
 		return x.MemoryBytes
+	}
+	return 0
+}
+
+func (x *Resources) GetEphemeralStorageBytes() int64 {
+	if x != nil {
+		return x.EphemeralStorageBytes
 	}
 	return 0
 }
@@ -4268,6 +4286,8 @@ type Container struct {
 	//
 	// +k8s:optional
 	// +k8s:subfield(requests)=+k8s:forbidden
+	// FORK-ONLY(substrate-rl): ephemeral_storage_bytes is actor-level only (substrate#3602).
+	// +k8s:subfield(limits)=+k8s:subfield(ephemeral_storage_bytes)=+k8s:forbidden
 	Resources     *ResourceRequirements `protobuf:"bytes,9,opt,name=resources,proto3" json:"resources,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -4979,9 +4999,17 @@ func (x *ImageVolumeSource) GetReference() string {
 // DurableDirVolumeSource is a durable directory on rootfs that persists
 // across resumes and participates in snapshots.
 type DurableDirVolumeSource struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// size_limit_bytes caps this durable-dir volume in bytes. 0 means unset.
+	//
+	// FORK-ONLY(substrate-rl): per-volume durableDir limit (substrate#3602).
+	//
+	// +k8s:ifDisabled(EphemeralStorageLimit)=+k8s:forbidden
+	// +k8s:optional
+	// +k8s:minimum=0
+	SizeLimitBytes int64 `protobuf:"varint,1,opt,name=size_limit_bytes,json=sizeLimitBytes,proto3" json:"size_limit_bytes,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *DurableDirVolumeSource) Reset() {
@@ -5012,6 +5040,13 @@ func (x *DurableDirVolumeSource) ProtoReflect() protoreflect.Message {
 // Deprecated: Use DurableDirVolumeSource.ProtoReflect.Descriptor instead.
 func (*DurableDirVolumeSource) Descriptor() ([]byte, []int) {
 	return file_api_ateapi_v1_ateapi_proto_rawDescGZIP(), []int{51}
+}
+
+func (x *DurableDirVolumeSource) GetSizeLimitBytes() int64 {
+	if x != nil {
+		return x.SizeLimitBytes
+	}
+	return 0
 }
 
 // ExternalVolumeTemplate provisions an external volume per actor; the volume
@@ -12894,10 +12929,13 @@ const file_api_ateapi_v1_ateapi_proto_rawDesc = "" +
 	"\x06status\x18\a \x01(\v2(.substrate.ateapi.v1.ActorTemplateStatusR\x06status:\x16\x82\xb5\x18\x12\x18\x01\"\x0eActorTemplates\"\x8a\x01\n" +
 	"\x14ResourceRequirements\x126\n" +
 	"\x06limits\x18\x01 \x01(\v2\x1e.substrate.ateapi.v1.ResourcesR\x06limits\x12:\n" +
-	"\brequests\x18\x02 \x01(\v2\x1e.substrate.ateapi.v1.ResourcesR\brequests\"U\n" +
+	"\brequests\x18\x02 \x01(\v2\x1e.substrate.ateapi.v1.ResourcesR\brequests\"\xac\x01\n" +
 	"\tResources\x12%\n" +
 	"\x0ecpu_millicores\x18\x01 \x01(\x03R\rcpuMillicores\x12!\n" +
-	"\fmemory_bytes\x18\x02 \x01(\x03R\vmemoryBytes\"\xbb\x01\n" +
+	"\fmemory_bytes\x18\x02 \x01(\x03R\vmemoryBytes\x12U\n" +
+	"\x17ephemeral_storage_bytes\x18\x03 \x01(\x03B\x1d\x82\xb5\x18\x19\n" +
+	"\x17\n" +
+	"\x15EphemeralStorageLimitR\x15ephemeralStorageBytes\"\xbb\x01\n" +
 	"\x14GoldenSnapshotStatus\x12=\n" +
 	"\n" +
 	"golden_tag\x18\x01 \x01(\v2\x1e.substrate.ateapi.v1.ObjectRefR\tgoldenTag\x12?\n" +
@@ -12965,8 +13003,11 @@ const file_api_ateapi_v1_ateapi_proto_rawDesc = "" +
 	"\x14ExternalVolumeSource\x12G\n" +
 	"\btemplate\x18\x01 \x01(\v2+.substrate.ateapi.v1.ExternalVolumeTemplateR\btemplate\"1\n" +
 	"\x11ImageVolumeSource\x12\x1c\n" +
-	"\treference\x18\x01 \x01(\tR\treference\"\x18\n" +
-	"\x16DurableDirVolumeSource\"\xad\x01\n" +
+	"\treference\x18\x01 \x01(\tR\treference\"a\n" +
+	"\x16DurableDirVolumeSource\x12G\n" +
+	"\x10size_limit_bytes\x18\x01 \x01(\x03B\x1d\x82\xb5\x18\x19\n" +
+	"\x17\n" +
+	"\x15EphemeralStorageLimitR\x0esizeLimitBytes\"\xad\x01\n" +
 	"\x16ExternalVolumeTemplate\x12%\n" +
 	"\x0ecapacity_bytes\x18\x01 \x01(\x03R\rcapacityBytes\x12R\n" +
 	"\x15external_volume_class\x18\x03 \x01(\v2\x1e.substrate.ateapi.v1.ObjectRefR\x13externalVolumeClassJ\x04\b\x02\x10\x03R\x12storage_class_name\"\xb6\x01\n" +

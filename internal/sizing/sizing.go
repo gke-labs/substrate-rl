@@ -53,12 +53,20 @@ type SandboxSize struct {
 	RequestMilliCPU int64
 	// MemoryBytes is the memory limit in bytes, or 0 if unset.
 	MemoryBytes int64
+	// EphemeralStorageBytes is the local storage limit in bytes across rootfs
+	// upper and durable-dir volumes, or 0 if unset.
+	// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+	EphemeralStorageBytes int64
 }
 
 // FromLimits builds a SandboxSize from an actor's declared limits as carried
 // on the worker RPCs. Negative values are clamped to zero ("unset").
 func FromLimits(l *ateworkerpb.Resources) SandboxSize {
-	return SandboxSize{MilliCPU: max(l.GetCpuMillicores(), 0), MemoryBytes: max(l.GetMemoryBytes(), 0)}
+	return SandboxSize{
+		MilliCPU:              max(l.GetCpuMillicores(), 0),
+		MemoryBytes:           max(l.GetMemoryBytes(), 0),
+		EphemeralStorageBytes: max(l.GetEphemeralStorageBytes(), 0),
+	}
 }
 
 // FromResources builds a SandboxSize from an actor's declared resource

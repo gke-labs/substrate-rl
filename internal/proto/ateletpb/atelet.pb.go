@@ -1150,9 +1150,17 @@ type Resources struct {
 	//
 	// +k8s:optional
 	// +k8s:minimum=0
-	MemoryBytes   int64 `protobuf:"varint,2,opt,name=memory_bytes,json=memoryBytes,proto3" json:"memory_bytes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	MemoryBytes int64 `protobuf:"varint,2,opt,name=memory_bytes,json=memoryBytes,proto3" json:"memory_bytes,omitempty"`
+	// ephemeral_storage_bytes caps total local node writes in bytes across the
+	// actor's rootfs upper and durable-dir volumes. 0 means unset.
+	//
+	// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+	//
+	// +k8s:optional
+	// +k8s:minimum=0
+	EphemeralStorageBytes int64 `protobuf:"varint,3,opt,name=ephemeral_storage_bytes,json=ephemeralStorageBytes,proto3" json:"ephemeral_storage_bytes,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *Resources) Reset() {
@@ -1195,6 +1203,13 @@ func (x *Resources) GetCpuMillicores() int64 {
 func (x *Resources) GetMemoryBytes() int64 {
 	if x != nil {
 		return x.MemoryBytes
+	}
+	return 0
+}
+
+func (x *Resources) GetEphemeralStorageBytes() int64 {
+	if x != nil {
+		return x.EphemeralStorageBytes
 	}
 	return 0
 }
@@ -2394,9 +2409,16 @@ func (x *WorkloadSpec) GetVolumes() []*Volume {
 }
 
 type DurableDirVolumeSource struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// size_limit_bytes caps this durable-dir volume in bytes. 0 means unset.
+	//
+	// FORK-ONLY(substrate-rl): per-volume durableDir limit (substrate#3602).
+	//
+	// +k8s:optional
+	// +k8s:minimum=0
+	SizeLimitBytes int64 `protobuf:"varint,1,opt,name=size_limit_bytes,json=sizeLimitBytes,proto3" json:"size_limit_bytes,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *DurableDirVolumeSource) Reset() {
@@ -2427,6 +2449,13 @@ func (x *DurableDirVolumeSource) ProtoReflect() protoreflect.Message {
 // Deprecated: Use DurableDirVolumeSource.ProtoReflect.Descriptor instead.
 func (*DurableDirVolumeSource) Descriptor() ([]byte, []int) {
 	return file_internal_proto_ateletpb_atelet_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *DurableDirVolumeSource) GetSizeLimitBytes() int64 {
+	if x != nil {
+		return x.SizeLimitBytes
+	}
+	return 0
 }
 
 type ExternalVolumeSource struct {
@@ -4733,10 +4762,11 @@ const file_internal_proto_ateletpb_atelet_proto_rawDesc = "" +
 	"\x06actors\x18\x03 \x01(\x05R\x06actors\"p\n" +
 	"\x14ResourceRequirements\x12)\n" +
 	"\x06limits\x18\x01 \x01(\v2\x11.atelet.ResourcesR\x06limits\x12-\n" +
-	"\brequests\x18\x02 \x01(\v2\x11.atelet.ResourcesR\brequests\"U\n" +
+	"\brequests\x18\x02 \x01(\v2\x11.atelet.ResourcesR\brequests\"\x8d\x01\n" +
 	"\tResources\x12%\n" +
 	"\x0ecpu_millicores\x18\x01 \x01(\x03R\rcpuMillicores\x12!\n" +
-	"\fmemory_bytes\x18\x02 \x01(\x03R\vmemoryBytes\"\x18\n" +
+	"\fmemory_bytes\x18\x02 \x01(\x03R\vmemoryBytes\x126\n" +
+	"\x17ephemeral_storage_bytes\x18\x03 \x01(\x03R\x15ephemeralStorageBytes\"\x18\n" +
 	"\x16RegisterWorkerResponse\"\x7f\n" +
 	"\x1aRequestActorSuspendRequest\x12%\n" +
 	"\x0eactor_atespace\x18\x01 \x01(\tR\ractorAtespace\x12\x1d\n" +
@@ -4812,8 +4842,9 @@ const file_internal_proto_ateletpb_atelet_proto_rawDesc = "" +
 	"\n" +
 	"containers\x18\x01 \x03(\v2\x11.atelet.ContainerR\n" +
 	"containers\x12(\n" +
-	"\avolumes\x18\x02 \x03(\v2\x0e.atelet.VolumeR\avolumes\"\x18\n" +
-	"\x16DurableDirVolumeSource\"\xc0\x03\n" +
+	"\avolumes\x18\x02 \x03(\v2\x0e.atelet.VolumeR\avolumes\"B\n" +
+	"\x16DurableDirVolumeSource\x12(\n" +
+	"\x10size_limit_bytes\x18\x01 \x01(\x03R\x0esizeLimitBytes\"\xc0\x03\n" +
 	"\x14ExternalVolumeSource\x12*\n" +
 	"\x11storage_volume_id\x18\x01 \x01(\tR\x0fstorageVolumeId\x12\x1f\n" +
 	"\vdriver_name\x18\x02 \x01(\tR\n" +

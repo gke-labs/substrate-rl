@@ -621,6 +621,15 @@ These limits subdivide the sandbox that [`resources`](#sandbox-right-sizing-reso
 
 Each limit is validated on its own at apply, but the sum across the actor's containers is only checked when the actor first runs, against the real guest size. A template whose limits do not fit is accepted by the API server and fails on its first actor.
 
+<!-- FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602). -->
+### Ephemeral Storage Limits
+
+`resources.limits.ephemeralStorageBytes` caps total local node writes an actor can make across its rootfs upper and `durableDir` volumes. Individual `durableDir` volumes may also set `sizeLimitBytes`. When an actor reaches its limit, writes fail with `ENOSPC` inside that actor only.
+
+- **Preview.** Both fields are behind the `EphemeralStorageLimit` [preview gate](preview-gates.md). Scheduler disk accounting is not yet included, so `resources.requests.ephemeralStorageBytes` and per-container `ephemeralStorageBytes` are rejected.
+- **Firecracker.** Each writable sparse ext4 disk is formatted to its planned size. Without `durableDir` volumes, `upper.ext4` gets the full `ephemeralStorageBytes`. With `N` `durableDir` volumes, declared `sizeLimitBytes` are allocated first and the remaining budget splits equally across the rootfs upper and any unsized `durableDir` volumes (`L / (1 + N)` when none declare `sizeLimitBytes`).
+- **Cloud Hypervisor and gVisor.** Workers enforce the cap with a Linux project quota on the actor's host directories when `/var/lib/ate` is on a `prjquota`-enabled XFS or ext4 filesystem. gVisor also applies `size=` to each `durableDir` tmpfs mount when a per-volume size is resolved.
+
 ### Container Wakeup Probe (`wakeupProbe`)
 
 Each entry in `containers` may declare an optional **HTTP wakeup probe** so `ResumeActor` only returns once the workload is actually serving traffic. Unlike a Kubernetes `readinessProbe`, which reruns for the life of the pod to gate traffic to it, this is a one-shot gate on each wakeup: `ResumeActor` blocks until the endpoint returns 200, and the probe does not run again while the actor stays `RUNNING`.

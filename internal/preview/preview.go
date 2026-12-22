@@ -77,6 +77,11 @@ const (
 	// GateEgressClientCertificates controls HTTPS egress client authentication.
 	GateEgressClientCertificates Gate = "EgressClientCertificates"
 
+	// GateEphemeralStorageLimit controls per-actor local storage limits
+	// (resources.limits.ephemeral_storage_bytes and durableDir.size_limit_bytes).
+	// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+	GateEphemeralStorageLimit Gate = "EphemeralStorageLimit"
+
 	// GateExternalVolumes controls whether external volumes are supported.
 	GateExternalVolumes Gate = "ExternalVolumes"
 
@@ -139,6 +144,15 @@ var realGates = map[Gate]GateInfo{
 		Docs: []DocLink{
 			{Title: "MintActorCertificate", Path: "api-guide.md#mintactorcertificate"},
 			{Title: "Actor JWTs", Path: "../guides/actor-jwts.md"},
+		},
+	},
+	// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+	GateEphemeralStorageLimit: {
+		IntroducedIn: "v1.1",
+		ClientOptIn:  true,
+		Description:  "Caps local node writes per actor via `resources.limits.ephemeral_storage_bytes` and optional `durable_dir.size_limit_bytes`, returning `ENOSPC` only to that actor.",
+		Docs: []DocLink{
+			{Title: "Ephemeral Storage Limits", Path: "api-guide.md#ephemeral-storage-limits"},
 		},
 	},
 	GateExternalVolumes: {

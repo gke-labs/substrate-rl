@@ -43,6 +43,9 @@ type runsc struct {
 	size sizing.SandboxSize
 	// durableVolumes are the durable-dir volume names declared to the sandbox.
 	durableVolumes []string
+	// durableVolumeLimits maps a durable-dir volume name to its tmpfs size cap.
+	// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+	durableVolumeLimits map[string]int64
 	// containers are the workload's containers, from the request.
 	containers []*ateworkerpb.Container
 	// flags holds the configured flags; must not be nil.
@@ -185,11 +188,12 @@ func (r *runsc) writeSpec(containerName string) error {
 		spec = ocispec.Build(ocispec.Options{ActorUID: r.actorUID, ActorDirs: r.actorDirs, Container: r.containers[i]})
 	}
 	ocispec.ShapeGVisor(spec, ocispec.GVisorOptions{
-		ActorUID:       r.actorUID,
-		ActorDirs:      r.actorDirs,
-		ContainerName:  containerName,
-		DurableVolumes: r.durableVolumes,
-		Size:           r.size,
+		ActorUID:                r.actorUID,
+		ActorDirs:               r.actorDirs,
+		ContainerName:           containerName,
+		DurableVolumes:          r.durableVolumes,
+		DurableVolumeSizeLimits: r.durableVolumeLimits,
+		Size:                    r.size,
 	})
 	return ocispec.Save(bundlePath, spec)
 }

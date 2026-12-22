@@ -38,6 +38,10 @@ type GVisorOptions struct {
 	ContainerName string
 	// DurableVolumes are declared on the sandbox spec only.
 	DurableVolumes []string
+	// DurableVolumeSizeLimits maps a durable-dir volume name to its byte cap
+	// for runsc's tmpfs mount options ("size=<bytes>").
+	// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+	DurableVolumeSizeLimits map[string]int64
 	// Size sizes the container's cgroup leaf and caps its /tmp. Only gVisor
 	// applies it; a microVM container's limits come from its own declared
 	// resources (see sizing).
@@ -65,7 +69,12 @@ func ShapeGVisor(spec *specs.Spec, o GVisorOptions) {
 			spec.Annotations["dev.gvisor.spec.mount."+v+".source"] = filepath.Join(o.ActorDirs.GetDurableDirVolumeMountsDir(), v)
 			// A tmpfs root is 01777 by default. Make it 0777, as Kubernetes
 			// creates an emptyDir.
-			spec.Annotations["dev.gvisor.spec.mount."+v+".options"] = "mode=0777"
+			// FORK-ONLY(substrate-rl): cap durableDir tmpfs mount size when configured (substrate#3602).
+			opts := "mode=0777"
+			if sz := o.DurableVolumeSizeLimits[v]; sz > 0 {
+				opts += fmt.Sprintf(",size=%d", sz)
+			}
+			spec.Annotations["dev.gvisor.spec.mount."+v+".options"] = opts
 		}
 	} else {
 		spec.Annotations["io.kubernetes.cri.container-type"] = "container"

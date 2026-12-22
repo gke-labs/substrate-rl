@@ -208,7 +208,8 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 	}
 	tBundles := time.Now()
 
-	disks, err := s.disks.prepareActorDisks(ctx, p.actorDirs, p.containers, &restoreSource{
+	// FORK-ONLY(substrate-rl): enforce actor ephemeral_storage_bytes on restored disks (substrate#3602).
+	disks, err := s.disks.prepareActorDisksWithLimit(ctx, p.actorDirs, p.containers, p.size.EphemeralStorageBytes, &restoreSource{
 		dir:      restoreDir,
 		fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
 		preserve: preserveRestoreDir,

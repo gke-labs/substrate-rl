@@ -433,7 +433,7 @@ func TestEnsureBundleVMDKSpecAndVerifyDiskImages(t *testing.T) {
 
 	// Missing rootfs upper tarball on ROOTFS restore returns FailedPrecondition.
 	if err := st.stageLegacyTarUppers(context.Background(), filepath.Join(t.TempDir(), "u.ext4"),
-		[]*ateworkerpb.Container{{Name: "app"}}, t.TempDir()); apierror.Code(err) != codes.FailedPrecondition {
+		[]*ateworkerpb.Container{{Name: "app"}}, t.TempDir(), st.upperBytes); apierror.Code(err) != codes.FailedPrecondition {
 		t.Errorf("expected FailedPrecondition for missing legacy tars, got %v", err)
 	}
 

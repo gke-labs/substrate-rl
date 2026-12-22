@@ -1,0 +1,210 @@
+//go:build linux
+
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"go.ate.dev/substrate/internal/apierror"
+	"go.ate.dev/substrate/internal/imagecache"
+	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"google.golang.org/grpc/codes"
+)
+
+func TestPrepareActorDisksWithEphemeralStorageLimit(t *testing.T) {
+	const mib = int64(1 << 20)
+	st := newTestDiskStore(t)
+
+	setupBundle := func(t *testing.T) (*ateworkerpb.ActorDirs, *imagecache.VMDKSpec) {
+		t.Helper()
+		dirs := makeTestActorDirs(t)
+		vmdk := &imagecache.VMDKSpec{
+			Key:            "img-limit",
+			Path:           filepath.Join(t.TempDir(), "image.vmdk"),
+			ManifestDigest: "sha256:1111",
+		}
+		writeFakeBundleSpec(t, dirs, "app", &imagecache.OverlaySpec{
+			StoreLayers: []string{"/cache/layers/l1"},
+			VMDK:        vmdk,
+		})
+		return dirs, vmdk
+	}
+
+	t.Run("no durables gives full limit to upper", func(t *testing.T) {
+		dirs, _ := setupBundle(t)
+		ctrs := []*ateworkerpb.Container{{Name: "app"}}
+		disks, err := st.prepareActorDisksWithLimit(context.Background(), dirs, ctrs, 16*mib, nil)
+		if err != nil {
+			t.Fatalf("prepareActorDisksWithLimit: %v", err)
+		}
+		info, err := os.Stat(disks.upper)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() != 16*mib {
+			t.Fatalf("upper size = %d, want %d", info.Size(), 16*mib)
+		}
+	})
+
+	t.Run("equal split across upper and unsized durables", func(t *testing.T) {
+		dirs, _ := setupBundle(t)
+		ctrs := []*ateworkerpb.Container{{
+			Name: "app",
+			DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{
+				{Name: "a", MountPath: "/a"},
+				{Name: "b", MountPath: "/b"},
+			},
+		}}
+		disks, err := st.prepareActorDisksWithLimit(context.Background(), dirs, ctrs, 30*mib, nil)
+		if err != nil {
+			t.Fatalf("prepareActorDisksWithLimit: %v", err)
+		}
+		if info, err := os.Stat(disks.upper); err != nil || info.Size() != 10*mib {
+			t.Fatalf("upper size = %d (err %v), want %d", info.Size(), err, 10*mib)
+		}
+		for _, dv := range disks.durables {
+			if info, err := os.Stat(dv.path); err != nil || info.Size() != 10*mib {
+				t.Fatalf("durable %q size = %d (err %v), want %d", dv.name, info.Size(), err, 10*mib)
+			}
+		}
+	})
+
+	t.Run("explicit durable size overrides split and leaves remainder for upper", func(t *testing.T) {
+		dirs, _ := setupBundle(t)
+		ctrs := []*ateworkerpb.Container{{
+			Name: "app",
+			DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{
+				{Name: "data", MountPath: "/data", SizeLimitBytes: 20 * mib},
+			},
+		}}
+		disks, err := st.prepareActorDisksWithLimit(context.Background(), dirs, ctrs, 28*mib, nil)
+		if err != nil {
+			t.Fatalf("prepareActorDisksWithLimit: %v", err)
+		}
+		if info, err := os.Stat(disks.upper); err != nil || info.Size() != 8*mib {
+			t.Fatalf("upper size = %d (err %v), want %d", info.Size(), err, 8*mib)
+		}
+		if len(disks.durables) != 1 {
+			t.Fatalf("durables count = %d, want 1", len(disks.durables))
+		}
+		if info, err := os.Stat(disks.durables[0].path); err != nil || info.Size() != 20*mib {
+			t.Fatalf("durable size = %d (err %v), want %d", info.Size(), err, 20*mib)
+		}
+	})
+
+	t.Run("restore rejects snapshot disk larger than lowered limit", func(t *testing.T) {
+		dirs, _ := setupBundle(t)
+		ctrs := []*ateworkerpb.Container{{
+			Name: "app",
+			DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{
+				{Name: "data", MountPath: "/data", SizeLimitBytes: 12 * mib},
+			},
+		}}
+		disks, err := st.prepareActorDisksWithLimit(context.Background(), dirs, ctrs, 20*mib, nil)
+		if err != nil {
+			t.Fatalf("initial prepare: %v", err)
+		}
+		snapDir := t.TempDir()
+		if _, err := disks.capture(context.Background(), snapDir, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS); err != nil {
+			t.Fatalf("capture: %v", err)
+		}
+
+		// Lowering durable size from 12 MiB to 8 MiB must fail restore with FailedPrecondition.
+		lowerCtrs := []*ateworkerpb.Container{{
+			Name: "app",
+			DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{
+				{Name: "data", MountPath: "/data", SizeLimitBytes: 8 * mib},
+			},
+		}}
+		_, err = st.prepareActorDisksWithLimit(context.Background(), dirs, lowerCtrs, 16*mib, &restoreSource{
+			dir:      snapDir,
+			fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+		})
+		if err == nil {
+			t.Fatal("expected restore error when snapshot durable disk exceeds lowered limit")
+		}
+		if got := apierror.Code(err); got != codes.FailedPrecondition {
+			t.Fatalf("code = %v (err %v), want FailedPrecondition", got, err)
+		}
+
+		// Raising durable size to 16 MiB keeps the snapshot disk cleanly.
+		higherCtrs := []*ateworkerpb.Container{{
+			Name: "app",
+			DurableDirVolumeMounts: []*ateworkerpb.VolumeMount{
+				{Name: "data", MountPath: "/data", SizeLimitBytes: 16 * mib},
+			},
+		}}
+		restored, err := st.prepareActorDisksWithLimit(context.Background(), dirs, higherCtrs, 28*mib, &restoreSource{
+			dir:      snapDir,
+			fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+		})
+		if err != nil {
+			t.Fatalf("restore with higher limit failed: %v", err)
+		}
+		if info, err := os.Stat(restored.durables[0].path); err != nil || info.Size() != 12*mib {
+			t.Fatalf("restored durable size = %d (err %v), want snapshot size %d", info.Size(), err, 12*mib)
+		}
+	})
+}
+
+func TestEvictExcessUpperTemplates(t *testing.T) {
+	dir := t.TempDir()
+	st := newDiskStore(dir, nil, 8<<20)
+	base := time.Now().Add(-time.Hour)
+	for i := 0; i < maxCachedUpperTemplates+5; i++ {
+		sz := int64(8+i) << 20
+		p := filepath.Join(dir, upperTemplateName(sz))
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts := base.Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	activeSize := int64(8+maxCachedUpperTemplates+4) << 20
+	st.evictExcessUpperTemplates(activeSize)
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	var hasDefault, hasActive bool
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "upper-template-v2-") {
+			count++
+		}
+		if e.Name() == upperTemplateName(st.upperBytes) {
+			hasDefault = true
+		}
+		if e.Name() == upperTemplateName(activeSize) {
+			hasActive = true
+		}
+	}
+	if count != maxCachedUpperTemplates {
+		t.Fatalf("cached templates = %d, want %d", count, maxCachedUpperTemplates)
+	}
+	if !hasDefault || !hasActive {
+		t.Fatalf("hasDefault=%v hasActive=%v, want both true", hasDefault, hasActive)
+	}
+}

@@ -60,6 +60,14 @@ Enables HTTPS upstream client certificates and certificate-bound actor JWTs (`tl
 - Version: introduced in v1.1 (off by default).
 - Docs: [MintActorCertificate](api-guide.md#mintactorcertificate), [Actor JWTs](../guides/actor-jwts.md)
 
+### `EphemeralStorageLimit`
+
+Caps local node writes per actor via `resources.limits.ephemeral_storage_bytes` and optional `durable_dir.size_limit_bytes`, returning `ENOSPC` only to that actor.
+
+- Enable: `--preview=EphemeralStorageLimit` on the server and client opt-in (`kubectl ate --preview` or `Ate-Preview-Allowed: true`).
+- Version: introduced in v1.1 (off by default).
+- Docs: [Ephemeral Storage Limits](api-guide.md#ephemeral-storage-limits)
+
 ### `ExternalVolumes`
 
 Integrates Agent Substrate with Container Storage Interface (CSI) drivers to dynamically provision per-actor external volumes whose state persists across suspends and resumes.

@@ -112,6 +112,24 @@ func ValidateCustom_Container(_ context.Context, _ operation.Operation, fldPath 
 	}
 
 	var errs field.ErrorList
+	// FORK-ONLY(substrate-rl): size_limit_bytes is only valid on durable-dir mounts (substrate#3602).
+	for _, list := range []struct {
+		name   string
+		mounts []*ateworkerpb.VolumeMount
+	}{
+		{"external_volume_mounts", value.GetExternalVolumeMounts()},
+		{"system_info_volume_mounts", value.GetSystemInfoVolumeMounts()},
+		{"image_volume_mounts", value.GetImageVolumeMounts()},
+	} {
+		for i, m := range list.mounts {
+			if m.GetSizeLimitBytes() != 0 {
+				errs = append(errs, field.Forbidden(
+					fldPath.Child(list.name).Index(i).Child("size_limit_bytes"),
+					"only supported on durable_dir_volume_mounts",
+				))
+			}
+		}
+	}
 	firstList := make(map[string]string, len(mounts))
 	paths := make([]string, len(mounts))
 	for i, m := range mounts {
