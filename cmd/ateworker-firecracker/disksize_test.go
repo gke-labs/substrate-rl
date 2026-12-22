@@ -141,6 +141,7 @@ func TestRemoveStaleUpperTemplates(t *testing.T) {
 	removeStaleUpperTemplates(dir, 200<<30, now)
 	for name, want := range map[string]bool{
 		"upper-template-v4-214748364800.ext4":  true,  // current format and size
+		"upper-template-v3-214748364800.ext4":  false, // v3 test builds
 		"upper-template-v2-214748364800.ext4":  false, // older v2 template
 		"upper-template-214748364800.ext4":     false, // legacy v1 template
 		"upper-template-8589934592.ext4":       false, // other size

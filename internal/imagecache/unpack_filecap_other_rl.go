@@ -19,10 +19,13 @@
 package imagecache
 
 import (
-	"errors"
+	"fmt"
 	"os"
+	"syscall"
 )
 
+// fsetxattr reports ENOTSUP, so setFileCapability skips the capabilities
+// with a warning, as on a filesystem without xattrs.
 func fsetxattr(*os.File, string, []byte) error {
-	return errors.New("file capabilities need Linux")
+	return fmt.Errorf("file capabilities need Linux: %w", syscall.ENOTSUP)
 }
