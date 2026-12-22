@@ -238,6 +238,11 @@ func (r *ActorTemplateReconciler) processNextWorkItem(ctx context.Context, q wor
 	defer q.Done(ref)
 
 	requeueAfter, err := r.reconcileOne(ctx, ref)
+	// FORK-ONLY(substrate-rl): a template created again under the same name
+	// doesn't keep the old one's backoff.
+	if r.resumeFailures.takeRecreated(ref) {
+		q.Forget(ref)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return false

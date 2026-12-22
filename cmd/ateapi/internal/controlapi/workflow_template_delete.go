@@ -32,6 +32,12 @@ import (
 // the row for a retry to rediscover them by.
 func (w *ActorWorkflow) DeleteActorTemplate(ctx context.Context, templateRef resources.ActorTemplateRef, precondition store.Precondition) (*ateapi.ActorTemplate, error) {
 	ctx = preview.ContextWithOptIn(ctx)
+	// FORK-ONLY(substrate-rl): a retry of a delete that already marked the
+	// template checks only its uid; see templateDeletePrecondition.
+	precondition, err := w.templateDeletePrecondition(ctx, templateRef, precondition)
+	if err != nil {
+		return nil, err
+	}
 	callCtx := ctx // FORK-ONLY(substrate-rl): acquireLease returns a nil ctx on error.
 	// Serializes against the reconciler, which creates the golden actor and
 	// tag under the same lease.
