@@ -843,13 +843,13 @@ func TestMultiImageChurnBoundedMemory(t *testing.T) {
 	// Verify computeMemoryBudget clamps a 4 GiB pod safely below OOM.
 	const fourGiB = int64(4) << 30
 	cBytes, wBytes, memLim := computeMemoryBudget(fourGiB, 2<<30, 2<<30, 0)
-	if memLim != (fourGiB*70)/100 {
-		t.Errorf("goMemLimit = %d, want %d", memLim, (fourGiB*70)/100)
+	if memLim != (fourGiB*65)/100 {
+		t.Errorf("goMemLimit = %d, want %d", memLim, (fourGiB*65)/100)
 	}
-	if cBytes+wBytes > (fourGiB*45)/100 {
-		t.Errorf("combined cache %d exceeds 45%% of 4 GiB (%d)", cBytes+wBytes, (fourGiB*45)/100)
+	if cBytes+wBytes > (fourGiB*40)/100 {
+		t.Errorf("combined cache %d exceeds 40%% of 4 GiB (%d)", cBytes+wBytes, (fourGiB*40)/100)
 	}
-	// Verify cgroup memory limit parsing.
+	// Verify cgroup memory limit parsing, including privileged host-root /proc/self/cgroup resolution.
 	cgDir := t.TempDir()
 	v2 := filepath.Join(cgDir, "memory.max")
 	if err := os.WriteFile(v2, []byte("4294967296\n"), 0o644); err != nil {
@@ -863,5 +863,37 @@ func TestMultiImageChurnBoundedMemory(t *testing.T) {
 	}
 	if got := parseCgroupMemoryLimitFiles(v2, filepath.Join(cgDir, "missing")); got != 0 {
 		t.Errorf("parseCgroupMemoryLimitFiles(max) = %d, want 0", got)
+	}
+
+	// Privileged pod scenario: /sys/fs/cgroup/memory.max does not exist,
+	// /kubepods.slice has node-wide 184 GiB limit, and container scope has 4 GiB limit.
+	hostCG := t.TempDir()
+	scopeRel := "kubepods.slice/kubepods-burstable.slice/pod123.slice/cri-containerd-abc.scope"
+	scopeDir := filepath.Join(hostCG, scopeRel)
+	if err := os.MkdirAll(scopeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostCG, "kubepods.slice", "memory.max"), []byte("184236105728\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scopeDir, "memory.max"), []byte("4294967296\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	procCG := filepath.Join(t.TempDir(), "cgroup")
+	if err := os.WriteFile(procCG, []byte("0::/"+scopeRel+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectCgroupMemoryLimitFrom(procCG, hostCG); got != fourGiB {
+		t.Errorf("detectCgroupMemoryLimitFrom(privileged leaf 4GiB) = %d, want %d", got, fourGiB)
+	}
+	// Pod-level limit fallback when leaf scope is "max".
+	if err := os.WriteFile(filepath.Join(scopeDir, "memory.max"), []byte("max\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(scopeDir), "memory.max"), []byte("2147483648\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectCgroupMemoryLimitFrom(procCG, hostCG); got != 2<<30 {
+		t.Errorf("detectCgroupMemoryLimitFrom(pod slice 2GiB) = %d, want %d", got, int64(2<<30))
 	}
 }

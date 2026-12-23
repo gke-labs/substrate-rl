@@ -42,18 +42,82 @@ func validateRangeProxyTLS(tlsCert, tlsKey string) error {
 	return nil
 }
 
-// detectCgroupMemoryLimit returns the container cgroup v2 or v1 memory limit in
-// bytes, or 0 if unbounded / unavailable.
+// detectCgroupMemoryLimit returns the tightest container cgroup v2 or v1 memory
+// limit in bytes, or 0 if unbounded / unavailable. It resolves the process's
+// own path from /proc/self/cgroup so privileged containers (which see the host
+// /sys/fs/cgroup root without a cgroup namespace) still detect their container
+// and pod memory limits accurately.
 func detectCgroupMemoryLimit() int64 {
-	return parseCgroupMemoryLimitFiles(
-		"/sys/fs/cgroup/memory.max",
-		"/sys/fs/cgroup/memory/memory.limit_in_bytes",
-	)
+	return detectCgroupMemoryLimitFrom("/proc/self/cgroup", "/sys/fs/cgroup")
+}
+
+func detectCgroupMemoryLimitFrom(procCgroupPath, cgroupRoot string) int64 {
+	var v2Rel, v1Rel string
+	if b, err := os.ReadFile(procCgroupPath); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			parts := strings.SplitN(line, ":", 3)
+			if len(parts) != 3 {
+				continue
+			}
+			subsys, rel := parts[1], strings.TrimPrefix(parts[2], "/")
+			if parts[0] == "0" && subsys == "" {
+				v2Rel = rel
+				continue
+			}
+			for _, s := range strings.Split(subsys, ",") {
+				if s == "memory" {
+					v1Rel = rel
+				}
+			}
+		}
+	}
+
+	best := int64(0)
+	updateBest := func(v int64) {
+		if v > 0 && (best == 0 || v < best) {
+			best = v
+		}
+	}
+
+	// Walk cgroup v2 from container leaf up to cgroupRoot (handles both
+	// privileged host-root mounts and namespaced 0::/ mounts).
+	walkLimit := func(root, rel, filename string) {
+		cleanRoot := filepath.Clean(root)
+		cur := cleanRoot
+		if rel != "" {
+			cur = filepath.Clean(filepath.Join(cleanRoot, rel))
+		}
+		for {
+			if cur != cleanRoot && !strings.HasPrefix(cur, cleanRoot+string(os.PathSeparator)) {
+				break
+			}
+			updateBest(parseCgroupMemoryLimitFiles(filepath.Join(cur, filename), ""))
+			if cur == cleanRoot {
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+
+	walkLimit(cgroupRoot, v2Rel, "memory.max")
+	walkLimit(filepath.Join(cgroupRoot, "memory"), v1Rel, "memory.limit_in_bytes")
+	return best
 }
 
 func parseCgroupMemoryLimitFiles(v2Path, v1Path string) int64 {
 	const maxReasonableLimit = int64(1) << 50 // ignore kernel "unlimited" sentinels (>= 1 PiB)
 	for _, p := range []string{v2Path, v1Path} {
+		if p == "" {
+			continue
+		}
 		b, err := os.ReadFile(p)
 		if err != nil {
 			continue
@@ -70,10 +134,10 @@ func parseCgroupMemoryLimitFiles(v2Path, v1Path string) int64 {
 }
 
 // computeMemoryBudget computes bounded chunk/window cache budgets and a soft
-// Go memory limit (70% of container memory limit, leaving 30% headroom for OS
+// Go memory limit (65% of container memory limit, leaving 35% headroom for OS
 // page cache from image.boot reads, FUSE buffers, and burst allocations).
 // Combined L1+L2 cache bytes are clamped to maxCacheBytes (when > 0) and to
-// 45% of containerLimitBytes (when > 0) so Go GC never OOMKills at container limit.
+// 40% of containerLimitBytes (when > 0) so Go GC never OOMKills at container limit.
 func computeMemoryBudget(containerLimitBytes, chunkCacheBytes, windowCacheBytes, maxCacheBytes int64) (chunkBytes, windowBytes, goMemLimit int64) {
 	if chunkCacheBytes < 0 {
 		chunkCacheBytes = 0
@@ -83,8 +147,8 @@ func computeMemoryBudget(containerLimitBytes, chunkCacheBytes, windowCacheBytes,
 	}
 	effectiveCacheCap := maxCacheBytes
 	if containerLimitBytes > 0 {
-		goMemLimit = (containerLimitBytes * 70) / 100
-		safeCacheCap := (containerLimitBytes * 45) / 100
+		goMemLimit = (containerLimitBytes * 65) / 100
+		safeCacheCap := (containerLimitBytes * 40) / 100
 		if effectiveCacheCap <= 0 || safeCacheCap < effectiveCacheCap {
 			effectiveCacheCap = safeCacheCap
 		}
