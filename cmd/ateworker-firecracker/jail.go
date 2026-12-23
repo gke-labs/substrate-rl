@@ -184,6 +184,8 @@ func jailRoot(fcBinary, actorUID string) string {
 	return filepath.Join(jailDir(fcBinary, actorUID), "root")
 }
 
+const snapshotStageDirName = "fc-snapshot-stage"
+
 // snapshotStageDir is where a jailed VMM writes snapshots. It stays for the
 // VM's life, unlike checkpoint_dir, which is recreated before each snapshot
 // and so can't stay bind-mounted. Placing it beside checkpoint_dir keeps it on
@@ -192,9 +194,16 @@ func jailRoot(fcBinary, actorUID string) string {
 // copying across filesystems.
 func snapshotStageDir(actorRootDir, checkpointDir string) string {
 	if checkpointDir != "" {
-		return filepath.Join(filepath.Dir(checkpointDir), "fc-snapshot-stage")
+		clean := filepath.Clean(checkpointDir)
+		parent := filepath.Dir(clean)
+		if parent != "/" && parent != "." && parent != clean {
+			return filepath.Join(parent, snapshotStageDirName)
+		}
 	}
-	return filepath.Join(actorRootDir, "fc-snapshot-stage")
+	if actorRootDir == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(actorRootDir), snapshotStageDirName)
 }
 
 // jailLaunch selects the jailer for one VMM launch.
@@ -231,9 +240,11 @@ func newJailLaunch(jailer, actorUID, actorRootDir, checkpointDir, upperDir, kern
 	if err != nil {
 		return nil, err
 	}
+	stageDir := snapshotStageDir(actorRootDir, checkpointDir)
 	spec := jailSpec{
-		rw: []string{kata.VMDir(actorUID), upperDir, snapshotStageDir(actorRootDir, checkpointDir)},
-		ro: []string{kernel, image, restoreDir},
+		rw:            []string{kata.VMDir(actorUID), upperDir, stageDir},
+		ro:            []string{kernel, image, restoreDir},
+		snapshotStage: stageDir,
 	}
 	for _, p := range drivePaths {
 		if !slices.ContainsFunc(spec.rw, func(d string) bool { return strings.HasPrefix(p, d+"/") }) {
@@ -265,6 +276,10 @@ type jailSpec struct {
 	rw []string
 	// ro are shared files or directories the VMM only reads.
 	ro []string
+	// snapshotStage is the per-actor snapshot staging directory inside rw.
+	// prepareJail resets it before granting jail access so stale files from
+	// a crashed worker or previous jailed VMM cannot survive a restart.
+	snapshotStage string
 }
 
 // prepareJail builds the actor's chroot. It replaces any chroot left from an
@@ -272,6 +287,11 @@ type jailSpec struct {
 func prepareJail(fcBinary, actorUID string, uid uint32, spec jailSpec) error {
 	if err := teardownJail(fcBinary, actorUID); err != nil {
 		return err
+	}
+	if spec.snapshotStage != "" {
+		if err := os.RemoveAll(spec.snapshotStage); err != nil {
+			return fmt.Errorf("resetting %s: %w", spec.snapshotStage, err)
+		}
 	}
 	root := jailRoot(fcBinary, actorUID)
 	if err := os.MkdirAll(root, 0o755); err != nil {

@@ -441,6 +441,11 @@ func (s *AteWorkerService) teardownActor(
 	if err := os.RemoveAll(rootfsUpperDir(actorDirs)); err != nil {
 		slog.WarnContext(ctx, "Failed to remove rootfs upper dir", slog.String("actorUID", id), slog.Any("err", err))
 	}
+	if stageDir := snapshotStageDir(actorDirs.GetRootDir(), actorDirs.GetCheckpointDir()); stageDir != "" {
+		if err := os.RemoveAll(stageDir); err != nil {
+			slog.WarnContext(ctx, "Failed to remove snapshot stage dir", slog.String("actorUID", id), slog.Any("err", err))
+		}
+	}
 	if err := imagecache.UnmountAllUnder(actorDirs.GetOciBundleDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("while unmounting bundle rootfs overlays: %w", err)
 	}
