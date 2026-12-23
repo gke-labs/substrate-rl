@@ -363,7 +363,7 @@ func TestConfigureAndDialColdVMStopsProcOnError(t *testing.T) {
 
 	svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
 	disks := &actorDisks{etc: "/tmp/etc", upper: "/tmp/upper"}
-	if _, err := svc.configureAndDialColdVM(context.Background(), "actor-1", proc, fc.NewClient(sock), "/k", "/img", 1, 128, disks); err == nil {
+	if _, err := svc.configureAndDialColdVM(context.Background(), "actor-1", proc, fc.NewClient(sock), "/k", "/img", 1, 128, nil, disks); err == nil {
 		t.Fatal("expected ConfigureAndStart error")
 	}
 	if !proc.Stopped() {
