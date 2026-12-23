@@ -138,19 +138,22 @@ func TestParseMountsUnder(t *testing.T) {
 
 func TestNewJailLaunch(t *testing.T) {
 	useTempJailState(t, "000001ffffffffff")
-	if j, err := newJailLaunch("", "u", "/actors/u", "/actors/u/rootfs-upper", "k", "i", "", nil); j != nil || err != nil {
+	if j, err := newJailLaunch("", "u", "/actors/u", "/snapshots/u/checkpoint-state", "/actors/u/rootfs-upper", "k", "i", "", nil); j != nil || err != nil {
 		t.Errorf("newJailLaunch without a jailer = %v, %v, want nil, nil", j, err)
 	}
-	j, err := newJailLaunch("/actors/u/sandbox-assets/jailer", "u", "/actors/u", "/actors/u/rootfs-upper",
+	j, err := newJailLaunch("/actors/u/sandbox-assets/jailer", "u", "/actors/u", "/snapshots/u/checkpoint-state", "/actors/u/rootfs-upper",
 		"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore",
 		[]string{"/actors/u/rootfs-upper/upper.ext4", "/cache/vmdk/abc/image.vmdk"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{kata.VMDir("u"), "/actors/u/rootfs-upper", snapshotStageDir("/actors/u")} {
+	for _, want := range []string{kata.VMDir("u"), "/actors/u/rootfs-upper", "/snapshots/u/fc-snapshot-stage"} {
 		if !slices.Contains(j.spec.rw, want) {
 			t.Errorf("rw = %v, want %s", j.spec.rw, want)
 		}
+	}
+	if got := snapshotStageDir("/actors/u", ""); got != "/actors/u/fc-snapshot-stage" {
+		t.Errorf("snapshotStageDir fallback = %q, want /actors/u/fc-snapshot-stage", got)
 	}
 	for _, want := range []string{"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore", "/cache/vmdk/abc"} {
 		if !slices.Contains(j.spec.ro, want) {
@@ -164,8 +167,46 @@ func TestNewJailLaunch(t *testing.T) {
 		t.Errorf("owner = %d:%d, want the jail's", uid, gid)
 	}
 	readProcStatus = func() ([]byte, error) { return []byte("CapEff:\t00000000002000db\n"), nil }
-	if _, err := newJailLaunch("/actors/v/sandbox-assets/jailer", "v", "/actors/v", "/actors/v/rootfs-upper", "k", "i", "", nil); err == nil {
+	if _, err := newJailLaunch("/actors/v/sandbox-assets/jailer", "v", "/actors/v", "/snapshots/v/checkpoint-state", "/actors/v/rootfs-upper", "k", "i", "", nil); err == nil {
 		t.Error("newJailLaunch without the jailer capabilities: want an error")
+	}
+}
+
+func TestFinalizeSnapshotFilesSameFSRename(t *testing.T) {
+	root := t.TempDir()
+	stage := filepath.Join(root, "fc-snapshot-stage", "run1")
+	ckpt := filepath.Join(root, "checkpoint-state")
+	for _, d := range []string{stage, ckpt} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srcState := filepath.Join(stage, vmStateFile)
+	srcMem := filepath.Join(stage, memoryRangesFile)
+	if err := os.WriteFile(srcState, []byte("vmstate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16384)
+	copy(buf[:4], []byte("HEAD"))
+	if err := os.WriteFile(srcMem, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var srcSt syscall.Stat_t
+	if err := syscall.Stat(srcMem, &srcSt); err != nil {
+		t.Fatal(err)
+	}
+	if err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false); err != nil {
+		t.Fatalf("finalizeSnapshotFiles: %v", err)
+	}
+	var dstSt syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(ckpt, memoryRangesFile), &dstSt); err != nil {
+		t.Fatal(err)
+	}
+	if dstSt.Ino != srcSt.Ino {
+		t.Errorf("expected same-FS rename preserving inode %d, got %d", srcSt.Ino, dstSt.Ino)
+	}
+	if _, err := os.Stat(srcMem); !os.IsNotExist(err) {
+		t.Errorf("expected staged %s to be moved away, stat err = %v", memoryRangesFile, err)
 	}
 }
 

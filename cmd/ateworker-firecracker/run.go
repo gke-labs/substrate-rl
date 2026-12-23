@@ -302,7 +302,7 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 		return nil, "", nil, err
 	}
 	defer leaf.Close()
-	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), rootfsUpperDir(p.actorDirs), kernel, image, "", disks.drivePaths())
+	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), p.actorDirs.GetCheckpointDir(), rootfsUpperDir(p.actorDirs), kernel, image, "", disks.drivePaths())
 	if err != nil {
 		return nil, "", nil, err
 	}

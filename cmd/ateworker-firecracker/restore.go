@@ -228,7 +228,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		return err
 	}
 	defer leaf.Close()
-	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), rootfsUpperDir(p.actorDirs), p.assetPaths[assetKernel], image, restoreDir, disks.drivePaths())
+	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), p.actorDirs.GetCheckpointDir(), rootfsUpperDir(p.actorDirs), p.assetPaths[assetKernel], image, restoreDir, disks.drivePaths())
 	if err != nil {
 		return err
 	}

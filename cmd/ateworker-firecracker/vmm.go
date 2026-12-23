@@ -290,23 +290,51 @@ func chooseSnapshotFn(client *fc.Client, ra *runningActor) (bool, func(context.C
 
 func finalizeSnapshotFiles(ctx context.Context, stage, checkpointDir string, full, merge bool) error {
 	if stage != checkpointDir {
-		copyMem := fc.CopySparseFile
-		if merge {
-			// CopyExtents preserves explicit zeroed pages in a Diff delta so they overwrite non-zero base pages.
-			copyMem = fc.CopyExtents
+		moved, err := tryMoveSnapshotFiles(stage, checkpointDir)
+		if err != nil {
+			return err
 		}
-		if err := fc.CopySparseFile(ctx, filepath.Join(stage, vmStateFile), filepath.Join(checkpointDir, vmStateFile)); err != nil {
-			return fmt.Errorf("copying staged %s: %w", vmStateFile, err)
+		if !moved {
+			copyMem := fc.CopySparseFile
+			if merge {
+				// CopyExtents preserves explicit zeroed pages in a Diff delta so they overwrite non-zero base pages.
+				copyMem = fc.CopyExtents
+			}
+			if err := fc.CopySparseFile(ctx, filepath.Join(stage, vmStateFile), filepath.Join(checkpointDir, vmStateFile)); err != nil {
+				return fmt.Errorf("copying staged %s: %w", vmStateFile, err)
+			}
+			if err := copyMem(ctx, filepath.Join(stage, memoryRangesFile), filepath.Join(checkpointDir, memoryRangesFile)); err != nil {
+				return fmt.Errorf("copying staged %s: %w", memoryRangesFile, err)
+			}
+			return nil
 		}
-		if err := copyMem(ctx, filepath.Join(stage, memoryRangesFile), filepath.Join(checkpointDir, memoryRangesFile)); err != nil {
-			return fmt.Errorf("copying staged %s: %w", memoryRangesFile, err)
-		}
-		return nil
 	}
 	if full || !merge {
 		return sparsifyInPlace(ctx, filepath.Join(checkpointDir, memoryRangesFile))
 	}
 	return nil
+}
+
+// tryMoveSnapshotFiles renames staged snapshot files into checkpointDir when both
+// live on the same filesystem, avoiding a full-file copy on tmpfs. Returns
+// (false, nil) on EXDEV so callers fall back to sparse/extent copying.
+func tryMoveSnapshotFiles(stage, checkpointDir string) (bool, error) {
+	srcState, dstState := filepath.Join(stage, vmStateFile), filepath.Join(checkpointDir, vmStateFile)
+	if err := os.Rename(srcState, dstState); err != nil {
+		if errors.Is(err, unix.EXDEV) {
+			return false, nil
+		}
+		return false, fmt.Errorf("moving staged %s: %w", vmStateFile, err)
+	}
+	srcMem, dstMem := filepath.Join(stage, memoryRangesFile), filepath.Join(checkpointDir, memoryRangesFile)
+	if err := os.Rename(srcMem, dstMem); err != nil {
+		if errors.Is(err, unix.EXDEV) {
+			_ = os.Rename(dstState, srcState)
+			return false, nil
+		}
+		return false, fmt.Errorf("moving staged %s: %w", memoryRangesFile, err)
+	}
+	return true, nil
 }
 
 func sparsifyInPlace(ctx context.Context, path string) error {

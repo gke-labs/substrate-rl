@@ -186,9 +186,14 @@ func jailRoot(fcBinary, actorUID string) string {
 
 // snapshotStageDir is where a jailed VMM writes snapshots. It stays for the
 // VM's life, unlike checkpoint_dir, which is recreated before each snapshot
-// and so can't stay bind-mounted. It is on the same disk as checkpoint_dir,
-// so moving the files there is a rename.
-func snapshotStageDir(actorRootDir string) string {
+// and so can't stay bind-mounted. Placing it beside checkpoint_dir keeps it on
+// the same filesystem (typically tmpfs) so finalizing the snapshot is an O(1)
+// rename rather than writing gigabytes of guest RAM to the node boot disk and
+// copying across filesystems.
+func snapshotStageDir(actorRootDir, checkpointDir string) string {
+	if checkpointDir != "" {
+		return filepath.Join(filepath.Dir(checkpointDir), "fc-snapshot-stage")
+	}
 	return filepath.Join(actorRootDir, "fc-snapshot-stage")
 }
 
@@ -211,7 +216,7 @@ func (j *jailLaunch) owner(actorUID string) (int, int) {
 // newJailLaunch returns the jail for a VMM, or nil when the SandboxConfig has
 // no jailer asset. rw are the actor's own directories; ro are the kernel, the
 // guest image, restoreDir if set, and the directories of drives outside rw.
-func newJailLaunch(jailer, actorUID, actorRootDir, upperDir, kernel, image, restoreDir string, drivePaths []string) (*jailLaunch, error) {
+func newJailLaunch(jailer, actorUID, actorRootDir, checkpointDir, upperDir, kernel, image, restoreDir string, drivePaths []string) (*jailLaunch, error) {
 	if jailer == "" {
 		return nil, nil
 	}
@@ -227,7 +232,7 @@ func newJailLaunch(jailer, actorUID, actorRootDir, upperDir, kernel, image, rest
 		return nil, err
 	}
 	spec := jailSpec{
-		rw: []string{kata.VMDir(actorUID), upperDir, snapshotStageDir(actorRootDir)},
+		rw: []string{kata.VMDir(actorUID), upperDir, snapshotStageDir(actorRootDir, checkpointDir)},
 		ro: []string{kernel, image, restoreDir},
 	}
 	for _, p := range drivePaths {
@@ -538,7 +543,7 @@ func (p actorBootParams) jailSnapshotStage() string {
 	if p.assetPaths[assetJailer] == "" {
 		return ""
 	}
-	return snapshotStageDir(p.actorDirs.GetRootDir())
+	return snapshotStageDir(p.actorDirs.GetRootDir(), p.actorDirs.GetCheckpointDir())
 }
 
 // jailed reports whether the actor's VMM runs under the jailer.
