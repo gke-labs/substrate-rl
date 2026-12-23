@@ -117,7 +117,7 @@ func restoreMemoryRangesSize(ctx context.Context, restoreDir string, fallbackByt
 	if restoreDir != "" {
 		memPath := filepath.Join(restoreDir, memoryRangesFile)
 		if fi, err := os.Stat(memPath); err == nil && fi.Size() > 0 {
-			return fi.Size()
+			return min(fi.Size(), fallbackBytes)
 		} else if err != nil {
 			slog.WarnContext(ctx, "Failed to stat restore memory-ranges; using guest RAM size for shmem allowance",
 				slog.String("path", memPath), slog.Any("err", err))

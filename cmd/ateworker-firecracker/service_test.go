@@ -225,6 +225,20 @@ func TestMemoryWatchConfigAndBooking(t *testing.T) {
 	if gotHigh, gotShmem := svc.restoreMemoryAllowanceForFS(ctx, unix.TMPFS_MAGIC, snapDir, 512<<20); gotHigh != wantBase+memRangesSize || gotShmem != memRangesSize {
 		t.Errorf("restoreMemoryAllowanceForFS(tmpfs, with file) = (%d, %d), want (%d, %d)", gotHigh, gotShmem, wantBase+memRangesSize, memRangesSize)
 	}
+	// Oversized sparse memory-ranges file must be capped at guest RAM size so
+	// malformed files cannot starve memborrow or overflow memory.high.
+	hugeSnapDir := t.TempDir()
+	hugeMemFile, err := os.Create(filepath.Join(hugeSnapDir, memoryRangesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hugeMemFile.Truncate(1 << 40); err != nil {
+		t.Fatal(err)
+	}
+	_ = hugeMemFile.Close()
+	if gotHigh, gotShmem := svc.restoreMemoryAllowanceForFS(ctx, unix.TMPFS_MAGIC, hugeSnapDir, 512<<20); gotHigh != wantBase+(512<<20) || gotShmem != 512<<20 {
+		t.Errorf("restoreMemoryAllowanceForFS(tmpfs, huge sparse file) = (%d, %d), want (%d, %d)", gotHigh, gotShmem, wantBase+(512<<20), int64(512<<20))
+	}
 	// Missing memory-ranges file falls back to guest RAM size as the shmem upper bound.
 	emptyDir := t.TempDir()
 	if gotHigh, gotShmem := svc.restoreMemoryAllowanceForFS(ctx, unix.RAMFS_MAGIC, emptyDir, 512<<20); gotHigh != wantBase+(512<<20) || gotShmem != 512<<20 {
