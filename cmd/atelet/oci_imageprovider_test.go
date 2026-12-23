@@ -378,6 +378,13 @@ func TestPrepareOCIDirectoryBuildVMDKWithImageProvider(t *testing.T) {
 	}
 
 	// 2. An EROFS provider serves LAYER_FORM_EROFS directly without pulling into imageCache.
+	erofsFile := filepath.Join(t.TempDir(), "test.erofs")
+	if err := imagecache.WriteSingleDirEROFS(erofsFile, map[string]imagecache.EROFSFile{
+		"etc/passwd": {Data: []byte("root:x:0:0:root:/root:/bin/sh\nappuser:x:1000:1001::/home/appuser:/bin/sh\n"), Mode: 0o644},
+		"etc/group":  {Data: []byte("root:x:0:\nappgrp:x:1001:\nstaff:x:2000:appuser\n"), Mode: 0o644},
+	}); err != nil {
+		t.Fatalf("WriteSingleDirEROFS: %v", err)
+	}
 	erofsProvider := providermock.New("nydus-erofs")
 	erofsProvider.CanProvideFunc = func(_ context.Context, req *providerclient.PrepareRequest) (bool, error) {
 		return req.Form == imageprovider.LayerForm_LAYER_FORM_EROFS, nil
@@ -385,23 +392,59 @@ func TestPrepareOCIDirectoryBuildVMDKWithImageProvider(t *testing.T) {
 	erofsProvider.PrepareImageFunc = func(_ context.Context, req *providerclient.PrepareRequest) (*providerclient.PrepareResult, error) {
 		return &providerclient.PrepareResult{
 			ImageDigest:  testStreamedDigest,
-			Config:       &v1.Config{User: "root", Cmd: []string{"/bin/sh"}},
+			Config:       &v1.Config{User: "appuser", Cmd: []string{"/bin/sh"}},
 			Form:         imageprovider.LayerForm_LAYER_FORM_EROFS,
-			EROFSLayers:  []providerclient.EROFSLayer{{Path: "/var/lib/ate/nydus-erofs/test.erofs", Digest: testStreamedDigest}},
+			EROFSLayers:  []providerclient.EROFSLayer{{Path: erofsFile, Digest: testStreamedDigest}},
 			ProviderName: "nydus-erofs",
 		}, nil
 	}
 	emptyStore := newImageVolumeStore(t)
 	erofsImages := imageSource{cache: emptyStore, provider: erofsProvider, authModes: &providerAuthModes{}, gates: gates}
-	if _, _, err := prepareOCIDirectory(t.Context(), erofsImages, emptyStore, "actor-erofs", "app", ref, nil, nil, true); err != nil {
+	img, _, err := prepareOCIDirectory(t.Context(), erofsImages, emptyStore, "actor-erofs", "app", ref, nil, nil, true)
+	if err != nil {
 		t.Fatalf("prepareOCIDirectory(buildVMDK=true, erofs): %v", err)
 	}
 	erofsSpec, err := imagecache.ReadSpec(ateletpath.OCIBundlePath("actor-erofs", "app"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if erofsSpec.VMDK == nil || erofsSpec.VMDK.Path != "/var/lib/ate/nydus-erofs/test.erofs" || erofsSpec.LeaseID != "actor-erofs/app" {
+	if erofsSpec.VMDK == nil || erofsSpec.VMDK.Path != erofsFile || erofsSpec.LeaseID != "actor-erofs/app" {
 		t.Fatalf("expected provider EROFS spec, got %+v", erofsSpec)
+	}
+	// Verify resolveImageUser resolves named non-root, root, bare numeric UID
+	// (with login GID + supplementary groups), and explicit numeric UID:GID
+	// directly from the EROFS image's /etc/passwd and /etc/group.
+	for _, tc := range []struct {
+		user       string
+		wantUID    uint32
+		wantGID    uint32
+		wantGroups []uint32
+		wantErr    bool
+	}{
+		{user: "root", wantUID: 0, wantGID: 0},
+		{user: "appuser", wantUID: 1000, wantGID: 1001, wantGroups: []uint32{2000}},
+		{user: "appuser:staff", wantUID: 1000, wantGID: 2000},
+		{user: "1000", wantUID: 1000, wantGID: 1001, wantGroups: []uint32{2000}},
+		{user: "2000:2001", wantUID: 2000, wantGID: 2001},
+		{user: "nosuchuser", wantErr: true},
+	} {
+		imgCopy := *img
+		imgCopy.Config.User = tc.user
+		got, err := resolveImageUser(&imgCopy, nil)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("resolveImageUser(%q) succeeded, want error", tc.user)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("resolveImageUser(%q) err = %v", tc.user, err)
+			continue
+		}
+		if got.GetUid() != tc.wantUID || got.GetGid() != tc.wantGID || !slices.Equal(got.GetAdditionalGids(), tc.wantGroups) {
+			t.Errorf("resolveImageUser(%q) = uid=%d gid=%d groups=%v, want uid=%d gid=%d groups=%v",
+				tc.user, got.GetUid(), got.GetGid(), got.GetAdditionalGids(), tc.wantUID, tc.wantGID, tc.wantGroups)
+		}
 	}
 
 	// populateContainerVMDKs must reject specs that have LowerDirs without StoreLayers.

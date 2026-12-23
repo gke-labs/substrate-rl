@@ -24,6 +24,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,6 +34,70 @@ import (
 	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	"google.golang.org/grpc"
 )
+
+func validateRangeProxyTLS(tlsCert, tlsKey string) error {
+	if (strings.TrimSpace(tlsCert) == "") != (strings.TrimSpace(tlsKey) == "") {
+		return fmt.Errorf("--proxy-tls-cert and --proxy-tls-key must either both be set or both be empty")
+	}
+	return nil
+}
+
+// detectCgroupMemoryLimit returns the container cgroup v2 or v1 memory limit in
+// bytes, or 0 if unbounded / unavailable.
+func detectCgroupMemoryLimit() int64 {
+	return parseCgroupMemoryLimitFiles(
+		"/sys/fs/cgroup/memory.max",
+		"/sys/fs/cgroup/memory/memory.limit_in_bytes",
+	)
+}
+
+func parseCgroupMemoryLimitFiles(v2Path, v1Path string) int64 {
+	const maxReasonableLimit = int64(1) << 50 // ignore kernel "unlimited" sentinels (>= 1 PiB)
+	for _, p := range []string{v2Path, v1Path} {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		s := strings.TrimSpace(string(b))
+		if s == "" || s == "max" {
+			continue
+		}
+		if v, err := strconv.ParseInt(s, 10, 64); err == nil && v > 0 && v < maxReasonableLimit {
+			return v
+		}
+	}
+	return 0
+}
+
+// computeMemoryBudget computes bounded chunk/window cache budgets and a soft
+// Go memory limit (70% of container memory limit, leaving 30% headroom for OS
+// page cache from image.boot reads, FUSE buffers, and burst allocations).
+// Combined L1+L2 cache bytes are clamped to maxCacheBytes (when > 0) and to
+// 45% of containerLimitBytes (when > 0) so Go GC never OOMKills at container limit.
+func computeMemoryBudget(containerLimitBytes, chunkCacheBytes, windowCacheBytes, maxCacheBytes int64) (chunkBytes, windowBytes, goMemLimit int64) {
+	if chunkCacheBytes < 0 {
+		chunkCacheBytes = 0
+	}
+	if windowCacheBytes < 0 {
+		windowCacheBytes = 0
+	}
+	effectiveCacheCap := maxCacheBytes
+	if containerLimitBytes > 0 {
+		goMemLimit = (containerLimitBytes * 70) / 100
+		safeCacheCap := (containerLimitBytes * 45) / 100
+		if effectiveCacheCap <= 0 || safeCacheCap < effectiveCacheCap {
+			effectiveCacheCap = safeCacheCap
+		}
+	}
+	chunkBytes = chunkCacheBytes
+	windowBytes = windowCacheBytes
+	if effectiveCacheCap > 0 && chunkBytes+windowBytes > effectiveCacheCap {
+		total := chunkBytes + windowBytes
+		chunkBytes = (chunkBytes * effectiveCacheCap) / total
+		windowBytes = effectiveCacheCap - chunkBytes
+	}
+	return chunkBytes, windowBytes, goMemLimit
+}
 
 func readTrimmedFile(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
@@ -96,6 +163,8 @@ func main() {
 		drainTimeout        = flag.Duration("drain-timeout", 5*time.Minute, "Max time to wait for active leases to release during graceful drain")
 		chunkCacheMiB       = flag.Int64("chunk-cache-mib", 512, "In-memory content-addressed decompressed chunk LRU size (MiB)")
 		windowCacheMiB      = flag.Int64("window-cache-mib", 512, "In-memory HTTP Range window LRU size (MiB)")
+		maxCacheBytes       = flag.Int64("max-cache-bytes", 0, "Optional combined cap (bytes) across chunk + window LRU caches (0 = auto from container memory limit)")
+		maxMemoryMiB        = flag.Int64("max-memory-mib", 0, "Optional container memory budget (MiB) for GOMEMLIMIT and cache auto-sizing (0 = auto-detect cgroup limit)")
 		windowSizeKiB       = flag.Int64("window-size-kib", 512, "HTTP Range fetch window size (KiB)")
 		blobMirror          = flag.String("blob-mirror", "", "Optional comma-separated HTTPS registry mirror/cache proxy base URLs for data blob Range reads; requires --blob-mirror-hosts")
 		blobMirrorHeadless  = flag.String("blob-mirror-headless", "", "Optional headless Kubernetes Service host:port resolved via DNS for rendezvous-hashed Range reads; requires --blob-mirror-hosts")
@@ -117,6 +186,10 @@ func main() {
 		allowed := splitCSV(*proxyAllowedHosts)
 		if len(allowed) == 0 {
 			slog.Error("--proxy-allowed-hosts is required in --mode=range-proxy")
+			os.Exit(1)
+		}
+		if err := validateRangeProxyTLS(*proxyTLSCertFile, *proxyTLSKeyFile); err != nil {
+			slog.Error("invalid range-proxy TLS configuration", slog.Any("err", err))
 			os.Exit(1)
 		}
 		tok, err := readTrimmedFile(*proxyAuthTokenFile)
@@ -164,9 +237,24 @@ func main() {
 		os.Exit(1)
 	}
 
+	containerMemLimit := *maxMemoryMiB << 20
+	if containerMemLimit <= 0 {
+		containerMemLimit = detectCgroupMemoryLimit()
+	}
+	effChunkBytes, effWindowBytes, softMemLimit := computeMemoryBudget(
+		containerMemLimit,
+		*chunkCacheMiB<<20,
+		*windowCacheMiB<<20,
+		*maxCacheBytes,
+	)
+	if softMemLimit > 0 && os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(softMemLimit)
+	}
+
 	store := newBlobStoreWithOptions(BlobStoreOptions{
-		ChunkCacheBytes:     *chunkCacheMiB << 20,
-		WindowCacheBytes:    *windowCacheMiB << 20,
+		ChunkCacheBytes:     effChunkBytes,
+		WindowCacheBytes:    effWindowBytes,
+		MaxCacheBytes:       *maxCacheBytes,
 		WindowSizeBytes:     uint64(*windowSizeKiB) << 10,
 		BlobMirrorURLs:      mirrorURLs,
 		BlobMirrorHeadless:  mirrorHeadless,
@@ -192,7 +280,8 @@ func main() {
 	initialMirrorPeers := len(store.blobMirrorURLs)
 	store.mirrorMu.RUnlock()
 	slog.Info("mounted lazy Nydus EROFS FUSE", slog.String("mountDir", *mountDir),
-		slog.Int64("chunkCacheMiB", *chunkCacheMiB), slog.Int64("windowCacheMiB", *windowCacheMiB),
+		slog.Int64("chunkCacheMiB", effChunkBytes>>20), slog.Int64("windowCacheMiB", effWindowBytes>>20),
+		slog.Int64("softMemLimitMiB", softMemLimit>>20), slog.Int64("containerMemLimitMiB", containerMemLimit>>20),
 		slog.Int64("windowSizeKiB", *windowSizeKiB), slog.String("blobMirrorHeadless", store.blobMirrorHeadless),
 		slog.Int("mirrorPeers", initialMirrorPeers))
 
@@ -219,6 +308,8 @@ func main() {
 			store.mirrorMu.RLock()
 			nPeers := len(store.blobMirrorURLs)
 			store.mirrorMu.RUnlock()
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
 			slog.Info("nydus-erofs stats",
 				slog.Int("images", nImgs),
 				slog.Int("leases", nLeases),
@@ -232,7 +323,12 @@ func main() {
 				slog.Int64("mirrorHits", store.mirrorHits.Load()),
 				slog.Int64("mirrorFallbacks", store.mirrorFallbacks.Load()),
 				slog.Int64("ar429s", store.ar429s.Load()),
-				slog.Int64("httpMiB", store.httpBytes.Load()/(1<<20)))
+				slog.Int64("httpMiB", store.httpBytes.Load()/(1<<20)),
+				slog.Int64("chunkCacheMiB", store.chunkCache.Bytes()/(1<<20)),
+				slog.Int64("windowCacheMiB", store.windowCache.Bytes()/(1<<20)),
+				slog.Int64("metaMiB", srv.TotalMetaBytes()/(1<<20)),
+				slog.Uint64("heapAllocMiB", ms.HeapAlloc/(1<<20)),
+				slog.Uint64("heapInuseMiB", ms.HeapInuse/(1<<20)))
 		}
 	}()
 
@@ -312,6 +408,10 @@ func runRangeProxy(listenAddr string, cacheMiB int64, warmupHost string, allowed
 		_ = httpSrv.Shutdown(ctx)
 	}()
 	slog.Info("listening for range-proxy HTTP", slog.String("addr", listenAddr), slog.Int64("cacheMiB", cacheMiB))
+	if err := validateRangeProxyTLS(tlsCert, tlsKey); err != nil {
+		slog.Error("invalid range-proxy TLS configuration", slog.Any("err", err))
+		os.Exit(1)
+	}
 	var err error
 	if tlsCert != "" && tlsKey != "" {
 		err = httpSrv.ListenAndServeTLS(tlsCert, tlsKey)

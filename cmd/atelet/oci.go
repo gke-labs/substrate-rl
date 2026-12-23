@@ -564,18 +564,6 @@ func resolveImageUser(img *imagecache.Image, securityContext *ateletpb.SecurityC
 		if group, err = readOptionalImageFile(img, "etc/group"); err != nil {
 			return nil, err
 		}
-		// FORK-ONLY(substrate-rl): LAYER_FORM_EROFS images are mounted as a single
-		// read-only block image rather than unpacked host directories, so host-side
-		// etc/passwd and etc/group are unavailable; provide standard root entries so
-		// images declaring "USER root" resolve to uid/gid 0 cleanly.
-		if img.ProviderEROFSPath != "" {
-			if passwd == nil {
-				passwd = strings.NewReader("root:x:0:0:root:/root:/bin/sh\n")
-			}
-			if group == nil {
-				group = strings.NewReader("root:x:0:\n")
-			}
-		}
 	}
 	return resolveUser(img.Config.User, securityContext, passwd, group)
 }

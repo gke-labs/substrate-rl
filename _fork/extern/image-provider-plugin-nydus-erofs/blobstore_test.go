@@ -19,6 +19,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -444,5 +446,64 @@ func TestAuthManagerLeaseIsolationAndExplicitPrecedence(t *testing.T) {
 	}
 	if got := am.AuthHeaderForDigest(context.Background(), d2, host, false); got != "Bearer tok-b" {
 		t.Fatalf("lease-b affected by lease-a delete: got %q", got)
+	}
+}
+
+func TestFetchWindowEndOverflowClamped(t *testing.T) {
+	var gotRange string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRange = r.Header.Get("Range")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer up.Close()
+	upHost := strings.TrimPrefix(up.URL, "http://")
+
+	const winSize = uint64(4096)
+	bs := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		WindowSizeBytes:  winSize,
+		UpstreamScheme:   "http",
+	})
+	// winIdx = math.MaxUint64 / winSize => start = math.MaxUint64 - 4095.
+	// Adding winSize-1 would overflow uint64 without clamping.
+	winIdx := uint64(math.MaxUint64) / winSize
+	start := winIdx * winSize
+	if _, err := bs.fetchWindow(context.Background(), strings.Repeat("7", 64), upHost, "p/r", strings.Repeat("a", 64), 0, winIdx); err != nil {
+		t.Fatalf("fetchWindow near MaxUint64 failed: %v", err)
+	}
+	wantRange := fmt.Sprintf("bytes=%d-%d", start, uint64(math.MaxUint64))
+	if gotRange != wantRange {
+		t.Fatalf("Range header = %q, want %q", gotRange, wantRange)
+	}
+}
+
+func TestShardedLRUStrictCapAndExactCapacity(t *testing.T) {
+	const budget = int64(256 * 1024)
+	lru := newShardedLRU(budget)
+	for i := 0; i < 500; i++ {
+		// Deliberately pass a slice with 2x spare capacity (like io.ReadAll produces).
+		raw := make([]byte, 1024, 2048)
+		raw[0] = byte(i)
+		key := fmt.Sprintf("k-%04d", i)
+		lru.Put(key, raw)
+		if got, ok := lru.Get(key); ok && cap(got) != len(got) {
+			t.Fatalf("cached slice retained excess capacity: len=%d cap=%d", len(got), cap(got))
+		}
+	}
+	if got := lru.Bytes(); got > budget {
+		t.Fatalf("shardedLRU.Bytes() = %d, exceeded budget %d", got, budget)
+	}
+
+	exact, err := readBoundedExact(bytes.NewReader(bytes.Repeat([]byte("Z"), 512*1024)), 512*1024)
+	if err != nil {
+		t.Fatalf("readBoundedExact: %v", err)
+	}
+	if len(exact) != 512*1024 || cap(exact) != len(exact) {
+		t.Fatalf("readBoundedExact len=%d cap=%d, want exact %d", len(exact), cap(exact), 512*1024)
+	}
+	if _, err := readBoundedExact(bytes.NewReader(bytes.Repeat([]byte("Z"), 512*1024+1)), 512*1024); err == nil {
+		t.Fatal("readBoundedExact accepted oversized stream")
 	}
 }

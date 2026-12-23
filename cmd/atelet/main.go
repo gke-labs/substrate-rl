@@ -2439,6 +2439,7 @@ func (s *Atelet) releaseProviderLeases(ctx context.Context, actorUID string) {
 		}
 		if spec.LeaseID != "" {
 			rel := images
+			// FORK-ONLY(substrate-rl): LAYER_FORM_EROFS leases use a single .erofs block file.
 			if spec.VMDK != nil && strings.HasSuffix(spec.VMDK.Path, ".erofs") {
 				rel.form = imageprovider.LayerForm_LAYER_FORM_EROFS
 			}
@@ -2447,6 +2448,7 @@ func (s *Atelet) releaseProviderLeases(ctx context.Context, actorUID string) {
 		for _, v := range spec.ImageVolumes {
 			if v.LeaseID != "" {
 				rel := images
+				// FORK-ONLY(substrate-rl): LAYER_FORM_EROFS volume leases use a single .erofs block file.
 				if v.VMDK != nil && strings.HasSuffix(v.VMDK.Path, ".erofs") {
 					rel.form = imageprovider.LayerForm_LAYER_FORM_EROFS
 				}

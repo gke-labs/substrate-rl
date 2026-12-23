@@ -18,10 +18,13 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 )
 
 const (
@@ -140,50 +143,95 @@ type RAFSImage struct {
 	BootFile  *os.File
 	BootSize  uint64
 	TotalSize uint64
+	MetaBytes int64
 	Devices   []RAFSDevice
+
+	bootMu sync.RWMutex
+	closed bool
 }
 
-// Close releases the underlying image.boot file descriptor.
-func (img *RAFSImage) Close() error {
-	if img != nil && img.BootFile != nil {
-		return img.BootFile.Close()
+// ReadBootAt reads metadata bytes from image.boot while synchronized against Close.
+func (img *RAFSImage) ReadBootAt(p []byte, off int64) (int, error) {
+	if img == nil {
+		return 0, os.ErrClosed
 	}
-	return nil
+	img.bootMu.RLock()
+	defer img.bootMu.RUnlock()
+	if img.closed || img.BootFile == nil {
+		return 0, os.ErrClosed
+	}
+	return img.BootFile.ReadAt(p, off)
+}
+
+// Close releases the underlying image.boot file descriptor safely while
+// synchronizing with concurrent FUSE metadata reads.
+func (img *RAFSImage) Close() error {
+	if img == nil {
+		return nil
+	}
+	img.bootMu.Lock()
+	defer img.bootMu.Unlock()
+	if img.closed || img.BootFile == nil {
+		return nil
+	}
+	img.closed = true
+	return img.BootFile.Close()
 }
 
 // ParseRAFSv6Boot parses a Nydus RAFS v6 EROFS image.boot file on disk.
+// It reads only the superblock, device table, blob table, and chunk table via
+// ReadAt rather than loading the entire image.boot file (which can be 10-60 MiB
+// of EROFS inode/dirent metadata) onto the Go heap.
 func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (*RAFSImage, error) {
 	if !isHex64(digestHex) {
 		return nil, fmt.Errorf("invalid image digest hex %q", digestHex)
 	}
-	data, err := os.ReadFile(bootPath)
+	f, err := os.Open(bootPath)
 	if err != nil {
-		return nil, fmt.Errorf("reading boot file %q: %w", bootPath, err)
+		return nil, fmt.Errorf("opening boot file %q: %w", bootPath, err)
 	}
-	fileLen := uint64(len(data))
+	keepFile := false
+	defer func() {
+		if !keepFile {
+			_ = f.Close()
+		}
+	}()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat boot file %q: %w", bootPath, err)
+	}
+	if fi.Size() < 0 {
+		return nil, fmt.Errorf("boot file %q has negative size %d", bootPath, fi.Size())
+	}
+	fileLen := uint64(fi.Size())
 	if fileLen < erofsSuperOffset+256 {
-		return nil, fmt.Errorf("boot file %q too small (%d bytes)", bootPath, len(data))
+		return nil, fmt.Errorf("boot file %q too small (%d bytes)", bootPath, fileLen)
 	}
 
-	magic := binary.LittleEndian.Uint32(data[erofsSuperOffset:])
+	var sbBuf [256]byte
+	if _, err := f.ReadAt(sbBuf[:], erofsSuperOffset); err != nil {
+		return nil, fmt.Errorf("reading superblock from %q: %w", bootPath, err)
+	}
+	magic := binary.LittleEndian.Uint32(sbBuf[0:])
 	if magic != erofsSuperMagic {
 		return nil, fmt.Errorf("boot file %q: unexpected EROFS magic 0x%08x", bootPath, magic)
 	}
-	blkszbits := data[erofsSuperOffset+12]
+	blkszbits := sbBuf[12]
 	if blkszbits != 12 {
 		return nil, fmt.Errorf("boot file %q: unsupported EROFS blkszbits %d (want 12)", bootPath, blkszbits)
 	}
-	extraDevices := int(binary.LittleEndian.Uint16(data[erofsSuperOffset+86:]))
-	devtSlotOff := int(binary.LittleEndian.Uint16(data[erofsSuperOffset+88:]))
+	extraDevices := int(binary.LittleEndian.Uint16(sbBuf[86:]))
+	devtSlotOff := int(binary.LittleEndian.Uint16(sbBuf[88:]))
 	if extraDevices <= 0 {
 		return nil, fmt.Errorf("boot file %q: no extra_devices in EROFS superblock", bootPath)
 	}
 
-	// RAFS v6 extended superblock at 0x480.
-	blobTableOff := binary.LittleEndian.Uint64(data[rafsV6SBExtOffset+8:])
-	blobTableSize := uint64(binary.LittleEndian.Uint32(data[rafsV6SBExtOffset+16:]))
-	chunkTableOff := binary.LittleEndian.Uint64(data[rafsV6SBExtOffset+24:])
-	chunkTableSize := binary.LittleEndian.Uint64(data[rafsV6SBExtOffset+32:])
+	// RAFS v6 extended superblock at 0x480 (offset 128 relative to erofsSuperOffset).
+	const extRel = rafsV6SBExtOffset - erofsSuperOffset
+	blobTableOff := binary.LittleEndian.Uint64(sbBuf[extRel+8:])
+	blobTableSize := uint64(binary.LittleEndian.Uint32(sbBuf[extRel+16:]))
+	chunkTableOff := binary.LittleEndian.Uint64(sbBuf[extRel+24:])
+	chunkTableSize := binary.LittleEndian.Uint64(sbBuf[extRel+32:])
 
 	if blobTableOff > fileLen || blobTableSize > fileLen-blobTableOff || blobTableSize%rafsV6BlobEntSize != 0 {
 		return nil, fmt.Errorf("boot file %q: invalid blob table off=%d size=%d len=%d", bootPath, blobTableOff, blobTableSize, fileLen)
@@ -201,21 +249,27 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 		compSize   uint64
 		uncompSize uint64
 	}
+	blobTableRaw := make([]byte, blobTableSize)
+	if blobTableSize > 0 {
+		if _, err := f.ReadAt(blobTableRaw, int64(blobTableOff)); err != nil {
+			return nil, fmt.Errorf("reading blob table from %q: %w", bootPath, err)
+		}
+	}
 	blobs := make([]blobMeta, numBlobs)
 	blobsByID := make(map[string]int, numBlobs)
 	for i := 0; i < numBlobs; i++ {
-		off := int(blobTableOff) + i*rafsV6BlobEntSize
-		bid := strings.TrimRight(string(data[off:off+64]), "\x00")
+		off := i * rafsV6BlobEntSize
+		bid := strings.TrimRight(string(blobTableRaw[off:off+64]), "\x00")
 		if !isHex64(bid) {
 			return nil, fmt.Errorf("boot file %q: blob %d has invalid BlobID %q", bootPath, i, bid)
 		}
-		compAlgo := binary.LittleEndian.Uint32(data[off+0x4c:])
-		digestAlgo := binary.LittleEndian.Uint32(data[off+0x50:])
+		compAlgo := binary.LittleEndian.Uint32(blobTableRaw[off+0x4c:])
+		digestAlgo := binary.LittleEndian.Uint32(blobTableRaw[off+0x50:])
 		if digestAlgo != digestAlgoBlake3 && digestAlgo != digestAlgoSha256 {
 			return nil, fmt.Errorf("boot file %q: blob %d has unsupported digest algo %d", bootPath, i, digestAlgo)
 		}
-		compSize := binary.LittleEndian.Uint64(data[off+0x58:])
-		uncompSize := binary.LittleEndian.Uint64(data[off+0x60:])
+		compSize := binary.LittleEndian.Uint64(blobTableRaw[off+0x58:])
+		uncompSize := binary.LittleEndian.Uint64(blobTableRaw[off+0x60:])
 		blobs[i] = blobMeta{
 			blobID:     bid,
 			compAlgo:   compAlgo,
@@ -225,12 +279,17 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 		}
 		blobsByID[bid] = i
 	}
+	blobTableRaw = nil
 
 	// Parse EROFS device table at devtSlotOff * 128.
 	devBase := uint64(devtSlotOff) * erofsDevSlotSize
 	devTableSize := uint64(extraDevices) * erofsDevSlotSize
 	if devBase > fileLen || devTableSize > fileLen-devBase {
 		return nil, fmt.Errorf("boot file %q: device table out of range", bootPath)
+	}
+	devTableRaw := make([]byte, devTableSize)
+	if _, err := f.ReadAt(devTableRaw, int64(devBase)); err != nil {
+		return nil, fmt.Errorf("reading device table from %q: %w", bootPath, err)
 	}
 	devices := make([]RAFSDevice, extraDevices)
 	totalSize := fileLen
@@ -239,13 +298,13 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 	}
 	devByBlobIdx := make(map[uint32]int, extraDevices)
 	for i := 0; i < extraDevices; i++ {
-		off := int(devBase) + i*erofsDevSlotSize
-		tag := strings.TrimRight(string(data[off:off+64]), "\x00")
+		off := i * erofsDevSlotSize
+		tag := strings.TrimRight(string(devTableRaw[off:off+64]), "\x00")
 		if !isHex64(tag) {
 			return nil, fmt.Errorf("boot file %q: device %d has invalid BlobID %q", bootPath, i, tag)
 		}
-		blocks := binary.LittleEndian.Uint32(data[off+64:])
-		mappedBlk := binary.LittleEndian.Uint32(data[off+68:])
+		blocks := binary.LittleEndian.Uint32(devTableRaw[off+64:])
+		mappedBlk := binary.LittleEndian.Uint32(devTableRaw[off+68:])
 		vStart := uint64(mappedBlk) * erofsBlockSize
 		vLen := uint64(blocks) * erofsBlockSize
 		if vStart > math.MaxUint64-vLen {
@@ -278,63 +337,74 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 		}
 		devByBlobIdx[uint32(bidx)] = i
 	}
+	devTableRaw = nil
 
-	// Parse 80-byte RAFS v6 chunk table entries.
+	// Stream 80-byte RAFS v6 chunk table entries in fixed-size batches to avoid
+	// allocating the full file or full raw chunk table on the heap.
 	numChunks := int(chunkTableSize / rafsV6ChunkSize)
-	for i := 0; i < numChunks; i++ {
-		off := int(chunkTableOff) + i*rafsV6ChunkSize
-		var c RAFSChunk
-		copy(c.ChunkID[:], data[off:off+32])
-		c.BlobIndex = binary.LittleEndian.Uint32(data[off+32:])
-		c.Flags = binary.LittleEndian.Uint32(data[off+36:])
-		c.CompSize = binary.LittleEndian.Uint32(data[off+40:])
-		c.UncompSize = binary.LittleEndian.Uint32(data[off+44:])
-		c.CompOff = binary.LittleEndian.Uint64(data[off+48:])
-		c.UncompOff = binary.LittleEndian.Uint64(data[off+56:])
-		if c.UncompSize == 0 {
-			continue
+	const chunkBatchEntries = 1024
+	chunkBuf := make([]byte, chunkBatchEntries*rafsV6ChunkSize)
+	for base := 0; base < numChunks; base += chunkBatchEntries {
+		batch := min(chunkBatchEntries, numChunks-base)
+		nBytes := batch * rafsV6ChunkSize
+		if _, err := io.ReadFull(io.NewSectionReader(f, int64(chunkTableOff)+int64(base)*rafsV6ChunkSize, int64(nBytes)), chunkBuf[:nBytes]); err != nil {
+			return nil, fmt.Errorf("reading chunk table from %q: %w", bootPath, err)
 		}
-		if c.UncompSize > maxChunkUncompSize {
-			return nil, fmt.Errorf("boot file %q: chunk %d uncomp size %d exceeds max %d", bootPath, i, c.UncompSize, maxChunkUncompSize)
-		}
-		if c.CompSize == 0 || c.CompSize > maxChunkCompSize {
-			return nil, fmt.Errorf("boot file %q: chunk %d comp size %d out of bounds", bootPath, i, c.CompSize)
-		}
-		if c.UncompOff > math.MaxUint64-uint64(c.UncompSize) {
-			return nil, fmt.Errorf("boot file %q: chunk %d uncomp offset overflow", bootPath, i)
-		}
-		devIdx, ok := devByBlobIdx[c.BlobIndex]
-		if !ok {
-			if int(c.BlobIndex) < len(devices) {
-				devIdx = int(c.BlobIndex)
-			} else {
-				return nil, fmt.Errorf("boot file %q: chunk %d references unknown blob index %d", bootPath, i, c.BlobIndex)
+		for j := 0; j < batch; j++ {
+			i := base + j
+			off := j * rafsV6ChunkSize
+			var c RAFSChunk
+			copy(c.ChunkID[:], chunkBuf[off:off+32])
+			c.BlobIndex = binary.LittleEndian.Uint32(chunkBuf[off+32:])
+			c.Flags = binary.LittleEndian.Uint32(chunkBuf[off+36:])
+			c.CompSize = binary.LittleEndian.Uint32(chunkBuf[off+40:])
+			c.UncompSize = binary.LittleEndian.Uint32(chunkBuf[off+44:])
+			c.CompOff = binary.LittleEndian.Uint64(chunkBuf[off+48:])
+			c.UncompOff = binary.LittleEndian.Uint64(chunkBuf[off+56:])
+			if c.UncompSize == 0 {
+				continue
 			}
+			if c.UncompSize > maxChunkUncompSize {
+				return nil, fmt.Errorf("boot file %q: chunk %d uncomp size %d exceeds max %d", bootPath, i, c.UncompSize, maxChunkUncompSize)
+			}
+			if c.CompSize == 0 || c.CompSize > maxChunkCompSize {
+				return nil, fmt.Errorf("boot file %q: chunk %d comp size %d out of bounds", bootPath, i, c.CompSize)
+			}
+			if c.UncompOff > math.MaxUint64-uint64(c.UncompSize) {
+				return nil, fmt.Errorf("boot file %q: chunk %d uncomp offset overflow", bootPath, i)
+			}
+			devIdx, ok := devByBlobIdx[c.BlobIndex]
+			if !ok {
+				if int(c.BlobIndex) < len(devices) {
+					devIdx = int(c.BlobIndex)
+				} else {
+					return nil, fmt.Errorf("boot file %q: chunk %d references unknown blob index %d", bootPath, i, c.BlobIndex)
+				}
+			}
+			dev := &devices[devIdx]
+			if dev.CompSize == 0 || c.CompOff > dev.CompSize || uint64(c.CompSize) > dev.CompSize-c.CompOff {
+				return nil, fmt.Errorf("boot file %q: chunk %d compressed range [%d+%d) out of blob %s size %d",
+					bootPath, i, c.CompOff, c.CompSize, shortDigest(dev.BlobID), dev.CompSize)
+			}
+			dev.Chunks = append(dev.Chunks, c)
 		}
-		dev := &devices[devIdx]
-		if dev.CompSize == 0 || c.CompOff > dev.CompSize || uint64(c.CompSize) > dev.CompSize-c.CompOff {
-			return nil, fmt.Errorf("boot file %q: chunk %d compressed range [%d+%d) out of blob %s size %d",
-				bootPath, i, c.CompOff, c.CompSize, shortDigest(dev.BlobID), dev.CompSize)
-		}
-		dev.Chunks = append(dev.Chunks, c)
 	}
 
-	// Sort chunks per device by UncompOff ascending for O(log N) binary search.
+	// Sort and compact chunks per device to eliminate append over-allocation slack.
+	var metaBytes int64
 	for i := range devices {
+		devices[i].Chunks = slices.Clip(devices[i].Chunks)
 		sort.Slice(devices[i].Chunks, func(a, b int) bool {
 			return devices[i].Chunks[a].UncompOff < devices[i].Chunks[b].UncompOff
 		})
+		metaBytes += int64(len(devices[i].Chunks))*64 + 128
 	}
 	// Sort devices by VirtualStart ascending.
 	sort.Slice(devices, func(a, b int) bool {
 		return devices[a].VirtualStart < devices[b].VirtualStart
 	})
 
-	f, err := os.Open(bootPath)
-	if err != nil {
-		return nil, fmt.Errorf("opening boot file %q: %w", bootPath, err)
-	}
-
+	keepFile = true
 	return &RAFSImage{
 		DigestHex: digestHex,
 		ImageRef:  imageRef,
@@ -344,6 +414,7 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 		BootFile:  f,
 		BootSize:  fileLen,
 		TotalSize: totalSize,
+		MetaBytes: metaBytes,
 		Devices:   devices,
 	}, nil
 }

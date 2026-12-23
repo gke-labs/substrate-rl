@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,9 +33,10 @@ import (
 // erofsRoot is the FUSE root directory exposing <digest_hex>.erofs regular files.
 type erofsRoot struct {
 	fs.Inode
-	mu     sync.RWMutex
-	store  *BlobStore
-	images map[string]*RAFSImage // filename ("<hex>.erofs") -> *RAFSImage
+	mu      sync.RWMutex
+	store   *BlobStore
+	images  map[string]*RAFSImage // filename ("<hex>.erofs") -> *RAFSImage
+	mounted atomic.Bool
 }
 
 var (
@@ -62,6 +64,10 @@ func (r *erofsRoot) Unregister(name string) {
 	r.mu.Lock()
 	delete(r.images, name)
 	r.mu.Unlock()
+	if r.mounted.Load() {
+		r.RmChild(name)
+		_ = r.NotifyEntry(name)
+	}
 }
 
 func (r *erofsRoot) Get(name string) (*RAFSImage, bool) {
@@ -102,8 +108,9 @@ func (r *erofsRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 	out.SetAttrTimeout(time.Hour)
 
 	child := r.NewPersistentInode(ctx, &erofsFileNode{
+		root:  r,
 		store: r.store,
-		img:   img,
+		name:  name,
 		ino:   ino,
 	}, fs.StableAttr{Mode: fuse.S_IFREG, Ino: ino})
 	return child, 0
@@ -125,8 +132,9 @@ func (r *erofsRoot) Readdir(_ context.Context) (fs.DirStream, syscall.Errno) {
 
 type erofsFileNode struct {
 	fs.Inode
+	root  *erofsRoot
 	store *BlobStore
-	img   *RAFSImage
+	name  string
 	ino   uint64
 }
 
@@ -137,24 +145,35 @@ var (
 )
 
 func (n *erofsFileNode) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	img, ok := n.root.Get(n.name)
+	if !ok {
+		return syscall.ENOENT
+	}
 	out.Mode = fuse.S_IFREG | 0o444
-	out.Size = n.img.TotalSize
+	out.Size = img.TotalSize
 	out.Ino = n.ino
 	out.Nlink = 1
 	out.Blksize = erofsBlockSize
-	out.Blocks = (n.img.TotalSize + 511) / 512
+	out.Blocks = (img.TotalSize + 511) / 512
 	return 0
 }
 
 func (n *erofsFileNode) Open(_ context.Context, _ uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if _, ok := n.root.Get(n.name); !ok {
+		return nil, 0, syscall.ENOENT
+	}
 	// Immutable content-addressed EROFS image: keep kernel page cache across opens/VMs.
 	return nil, fuse.FOPEN_KEEP_CACHE, 0
 }
 
 func (n *erofsFileNode) Read(ctx context.Context, _ fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-	nr, err := n.store.ReadAt(ctx, n.img, dest, off)
+	img, ok := n.root.Get(n.name)
+	if !ok {
+		return nil, syscall.ENOENT
+	}
+	nr, err := n.store.ReadAt(ctx, img, dest, off)
 	if err != nil && err != io.EOF {
-		slog.Warn("FUSE ReadAt failed", slog.String("digest", shortDigest(n.img.DigestHex)), slog.Int64("off", off), slog.Int("len", len(dest)), slog.Any("err", err))
+		slog.Warn("FUSE ReadAt failed", slog.String("digest", shortDigest(img.DigestHex)), slog.Int64("off", off), slog.Int("len", len(dest)), slog.Any("err", err))
 		return nil, syscall.EIO
 	}
 	return fuse.ReadResultData(dest[:nr]), 0
@@ -179,5 +198,10 @@ func mountEROFSFUSE(mountDir string, root *erofsRoot) (*fuse.Server, error) {
 		EntryTimeout: &entryTimeout,
 		AttrTimeout:  &attrTimeout,
 	}
-	return fs.Mount(mountDir, root, opts)
+	srv, err := fs.Mount(mountDir, root, opts)
+	if err != nil {
+		return nil, err
+	}
+	root.mounted.Store(true)
+	return srv, nil
 }

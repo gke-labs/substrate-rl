@@ -520,6 +520,10 @@ func TestProviderExtraDirsRecordingAndCreation(t *testing.T) {
 	if !foundMount {
 		t.Fatalf("helper mounts missing %s -> /mnt/rootfs: %+v", wantSrc, agent.lastHelper.OCI.Mounts)
 	}
+	caps := agent.lastHelper.OCI.Process.GetCapabilities()
+	if !slices.Contains(caps.GetEffective(), "CAP_DAC_OVERRIDE") || !slices.Contains(caps.GetPermitted(), "CAP_DAC_OVERRIDE") {
+		t.Fatalf("extra-dirs helper must grant CAP_DAC_OVERRIDE for non-root/0555 parents, got %+v", caps)
+	}
 
 	// Execute providerExtraDirsScript directly against a temp rootfs with symlinks,
 	// parent escapes, existing dirs, and a non-directory conflict.

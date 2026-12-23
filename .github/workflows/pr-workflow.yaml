@@ -188,6 +188,15 @@ jobs:
           --jsonfile "${ARTIFACTS}/junittool.json" \
           --format pkgname-and-test-fails --format-hide-empty-pkg \
           -- -race ./...
+    # FORK-ONLY(substrate-rl): pure-Go Nydus RAFS v6 EROFS image provider plugin module
+    - name: nydus-erofs plugin tests
+      working-directory: _fork/extern/image-provider-plugin-nydus-erofs
+      run: |
+        go -C ../../../tools/junittool run . register "${ARTIFACTS}/nydus-erofs.xml"
+        ../../../hack/run-tool.sh gotestsum --junitfile "${ARTIFACTS}/nydus-erofs.xml" \
+          --jsonfile "${ARTIFACTS}/nydus-erofs.json" \
+          --format pkgname-and-test-fails --format-hide-empty-pkg \
+          -- -race ./...
     - name: Restore cargo cache
       id: cargo-cache
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

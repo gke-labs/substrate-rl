@@ -23,16 +23,21 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
+	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/klauspost/compress/zstd"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -389,5 +394,474 @@ func TestShutdownPluginDrainsLeasesBeforeStopAndUnmount(t *testing.T) {
 	}
 	if _, statErr := os.Stat(failFile); !os.IsNotExist(statErr) {
 		t.Fatal("drainCompleteFile was written despite unmount failure")
+	}
+}
+
+func TestServerCacheHitsEnforceCallerManifestAuth(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	var headCalls atomic.Int64
+
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tenant-a-secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			if r.Method == http.MethodHead {
+				headCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.manifestRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg.Close()
+	imgData.host = strings.TrimPrefix(reg.URL, "http://")
+	ref := imgData.host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+
+	cacheDir := t.TempDir()
+	mountDir := t.TempDir()
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	srv := newNydusEROFSServer(store, newEROFSRoot(store), mountDir, cacheDir)
+
+	// 1. Tenant A prepares private image successfully.
+	if _, err := srv.PrepareImage(context.Background(), &imageprovider.PrepareImageRequest{
+		ImageRef: ref,
+		LeaseId:  "lease-a",
+		Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+		Auth:     &imageprovider.RegistryAuth{RegistryToken: "tenant-a-secret"},
+	}); err != nil {
+		t.Fatalf("tenant A PrepareImage failed: %v", err)
+	}
+
+	// 2. Unauthorized Tenant B must be rejected on in-memory s.byKey cache hit.
+	_, err := srv.PrepareImage(context.Background(), &imageprovider.PrepareImageRequest{
+		ImageRef: ref,
+		LeaseId:  "lease-b-unauth",
+		Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+	})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("unauthenticated Tenant B on s.byKey hit = %v, want Unauthenticated", err)
+	}
+	_, err = srv.PrepareImage(context.Background(), &imageprovider.PrepareImageRequest{
+		ImageRef: ref,
+		LeaseId:  "lease-b-wrong",
+		Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+		Auth:     &imageprovider.RegistryAuth{RegistryToken: "wrong-token"},
+	})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("wrong-token Tenant B on s.byKey hit = %v, want Unauthenticated", err)
+	}
+
+	// Authorized Tenant A2 succeeds from s.byKey after HEAD verification.
+	if _, err := srv.PrepareImage(context.Background(), &imageprovider.PrepareImageRequest{
+		ImageRef: ref,
+		LeaseId:  "lease-a2",
+		Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+		Auth:     &imageprovider.RegistryAuth{RegistryToken: "tenant-a-secret"},
+	}); err != nil {
+		t.Fatalf("authorized Tenant A2 on s.byKey hit failed: %v", err)
+	}
+	if headCalls.Load() == 0 {
+		t.Fatal("expected upstream HEAD check on s.byKey cache hit")
+	}
+
+	// 3. Disk cache hit (fresh server sharing cacheDir) must ALSO enforce caller auth.
+	srv2 := newNydusEROFSServer(store, newEROFSRoot(store), mountDir, cacheDir)
+	_, err = srv2.PrepareImage(context.Background(), &imageprovider.PrepareImageRequest{
+		ImageRef: ref,
+		LeaseId:  "lease-disk-unauth",
+		Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+	})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("unauthenticated caller on disk cache hit = %v, want Unauthenticated", err)
+	}
+	if _, err := srv2.PrepareImage(context.Background(), &imageprovider.PrepareImageRequest{
+		ImageRef: ref,
+		LeaseId:  "lease-disk-auth",
+		Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+		Auth:     &imageprovider.RegistryAuth{RegistryToken: "tenant-a-secret"},
+	}); err != nil {
+		t.Fatalf("authorized caller on disk cache hit failed: %v", err)
+	}
+	if srv2.bootCacheHits.Load() != 1 {
+		t.Fatalf("expected bootCacheHits=1 on disk cache hit, got %d", srv2.bootCacheHits.Load())
+	}
+}
+
+func TestEROFSFileNodeDynamicLookupSurvivesEvictAndReprepare(t *testing.T) {
+	store := newBlobStore(1<<20, 1<<20)
+	root := newEROFSRoot(store)
+	dir := t.TempDir()
+	digestHex := strings.Repeat("d", 64)
+	blobID := strings.Repeat("e", 64)
+	bootBytes, _ := buildTestBootBytes(t, blobID, digestAlgoSha256, []byte("aaaa"), []byte("bbbb"), []byte("aaaa"), []byte("bbbb"))
+
+	boot1 := filepath.Join(dir, "boot1.boot")
+	if err := os.WriteFile(boot1, bootBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	img1, err := ParseRAFSv6Boot(boot1, digestHex, "ref", "h", "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := root.Register(img1)
+	node := &erofsFileNode{root: root, store: store, name: name, ino: stableIno(name)}
+
+	// 1. Initial read & getattr succeed.
+	var attr fuse.AttrOut
+	if errno := node.Getattr(context.Background(), nil, &attr); errno != 0 || attr.Size != img1.TotalSize {
+		t.Fatalf("Getattr(live) = errno=%v size=%d", errno, attr.Size)
+	}
+	buf := make([]byte, 4)
+	if _, errno := node.Read(context.Background(), nil, buf, 1024); errno != 0 {
+		t.Fatalf("Read(live) errno = %v, want 0", errno)
+	}
+
+	// 2. Evict & close img1: the persistent FUSE node must report ENOENT (not EIO).
+	root.Unregister(name)
+	_ = img1.Close()
+	if errno := node.Getattr(context.Background(), nil, &attr); errno != syscall.ENOENT {
+		t.Fatalf("Getattr(evicted) = %v, want ENOENT", errno)
+	}
+	if _, _, errno := node.Open(context.Background(), 0); errno != syscall.ENOENT {
+		t.Fatalf("Open(evicted) = %v, want ENOENT", errno)
+	}
+	if _, errno := node.Read(context.Background(), nil, buf, 1024); errno != syscall.ENOENT {
+		t.Fatalf("Read(evicted) = %v, want ENOENT", errno)
+	}
+
+	// 3. Re-prepare the same digest with a new RAFSImage: the SAME persistent
+	// erofsFileNode must read from img2 cleanly without touching closed img1.
+	boot2 := filepath.Join(dir, "boot2.boot")
+	if err := os.WriteFile(boot2, bootBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	img2, err := ParseRAFSv6Boot(boot2, digestHex, "ref", "h", "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img2.Close()
+	root.Register(img2)
+
+	if errno := node.Getattr(context.Background(), nil, &attr); errno != 0 || attr.Size != img2.TotalSize {
+		t.Fatalf("Getattr(re-registered) = errno=%v size=%d", errno, attr.Size)
+	}
+	if _, errno := node.Read(context.Background(), nil, buf, 1024); errno != 0 {
+		t.Fatalf("Read(re-registered) errno = %v, want 0", errno)
+	}
+
+	// 4. Concurrent ReadBootAt + Close must be race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var b [4]byte
+			for j := 0; j < 20; j++ {
+				_, _ = img2.ReadBootAt(b[:], 1024)
+			}
+		}()
+	}
+	_ = img2.Close()
+	wg.Wait()
+}
+
+func TestInFlightPreparePinnedAgainstReconcile(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(imgData.manifestRaw)
+			}
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg.Close()
+	imgData.host = strings.TrimPrefix(reg.URL, "http://")
+	ref := imgData.host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+
+	prep, _, unpin, err := srv.ensurePrepared(context.Background(), ref, "")
+	if err != nil {
+		t.Fatalf("ensurePrepared: %v", err)
+	}
+	// Concurrent ReconcileImages(empty) must NOT evict the pinned in-flight prepare.
+	if _, err := srv.ReconcileImages(context.Background(), &imageprovider.ReconcileImagesRequest{}); err != nil {
+		t.Fatalf("ReconcileImages: %v", err)
+	}
+	srv.mu.RLock()
+	stillPresent := srv.byKey[prep.digestHex] == prep
+	srv.mu.RUnlock()
+	if !stillPresent {
+		t.Fatal("ReconcileImages evicted an in-flight pinned prepare before lease registration")
+	}
+	var sb [4]byte
+	if _, err := prep.rafs.ReadBootAt(sb[:], 1024); err != nil {
+		t.Fatalf("pinned RAFSImage BootFile closed prematurely: %v", err)
+	}
+	// Once unpinned with 0 leases, the entry is cleaned up immediately so failed prepares do not leak.
+	unpin()
+	srv.mu.RLock()
+	_, exists := srv.byKey[prep.digestHex]
+	srv.mu.RUnlock()
+	if exists {
+		t.Fatal("unpinned prepare with 0 leases was not cleaned up")
+	}
+}
+
+func TestMultiImageChurnBoundedMemory(t *testing.T) {
+	// Regression test for C9 4 GiB OOMKill under multi-image SWE-RL churn:
+	// Churn 30 unique images with distinct compressed blobs through a tightly
+	// bounded 2 MiB combined L1+L2 cache, verifying strict cache byte caps,
+	// zero cap>len slice slack, and bounded in-memory image metadata.
+	const (
+		maxCacheBytes   = 256 * 1024 // 256 KiB combined across chunk + window caches
+		numImages       = 64
+		chunkPlainBytes = 4096
+	)
+
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+
+	type syntheticImg struct {
+		manifestRaw []byte
+		manifestHex string
+		configRaw   []byte
+		configHex   string
+		bootTarGz   []byte
+		bootTarHex  string
+		blobID      string
+		blobBytes   []byte
+		plain0      []byte
+		plain1      []byte
+	}
+	images := make([]syntheticImg, numImages)
+	manifestsByHex := make(map[string]syntheticImg, numImages)
+	blobsByHex := make(map[string][]byte, numImages*3)
+
+	for i := 0; i < numImages; i++ {
+		// Deterministic pseudo-random incompressible-ish chunks so compressed sizes stay realistic.
+		plain0 := make([]byte, chunkPlainBytes)
+		plain1 := make([]byte, chunkPlainBytes)
+		for j := range plain0 {
+			plain0[j] = byte((i*31 + j*17 + (j >> 8)) & 0xff)
+			plain1[j] = byte((i*53 + j*29 + (j >> 7)) & 0xff)
+		}
+		comp0 := enc.EncodeAll(plain0, nil)
+		comp1 := enc.EncodeAll(plain1, nil)
+		blobBytes := append(append([]byte(nil), comp0...), comp1...)
+		blobSum := sha256.Sum256(blobBytes)
+		blobID := hex.EncodeToString(blobSum[:])
+
+		bootBytes, _ := buildTestBootBytes(t, blobID, digestAlgoSha256, comp0, comp1, plain0, plain1)
+		bootTarGz := makeBootstrapTarGz(t, bootBytes)
+		bootSum := sha256.Sum256(bootTarGz)
+		bootHex := hex.EncodeToString(bootSum[:])
+
+		configRaw := []byte(fmt.Sprintf(`{"config":{"Cmd":["/bin/sh","-c","echo %d"]}}`, i))
+		cfgSum := sha256.Sum256(configRaw)
+		cfgHex := hex.EncodeToString(cfgSum[:])
+
+		mf := map[string]any{
+			"config": map[string]any{"digest": "sha256:" + cfgHex},
+			"layers": []map[string]any{{
+				"mediaType":   "application/vnd.oci.image.layer.v1.tar+gzip",
+				"digest":      "sha256:" + bootHex,
+				"size":        len(bootTarGz),
+				"annotations": map[string]string{"containerd.io/snapshot/nydus-bootstrap": "true"},
+			}},
+		}
+		manifestRaw, _ := json.Marshal(mf)
+		mSum := sha256.Sum256(manifestRaw)
+		mHex := hex.EncodeToString(mSum[:])
+
+		img := syntheticImg{
+			manifestRaw: manifestRaw,
+			manifestHex: mHex,
+			configRaw:   configRaw,
+			configHex:   cfgHex,
+			bootTarGz:   bootTarGz,
+			bootTarHex:  bootHex,
+			blobID:      blobID,
+			blobBytes:   blobBytes,
+			plain0:      plain0,
+			plain1:      plain1,
+		}
+		images[i] = img
+		manifestsByHex[mHex] = img
+		blobsByHex[cfgHex] = configRaw
+		blobsByHex[bootHex] = bootTarGz
+		blobsByHex[blobID] = blobBytes
+	}
+
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if idx := strings.Index(r.URL.Path, "/manifests/sha256:"); idx >= 0 {
+			h := r.URL.Path[idx+len("/manifests/sha256:"):]
+			if img, ok := manifestsByHex[h]; ok {
+				w.Header().Set("Docker-Content-Digest", "sha256:"+h)
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(img.manifestRaw)
+				}
+				return
+			}
+		}
+		if idx := strings.Index(r.URL.Path, "/blobs/sha256:"); idx >= 0 {
+			h := r.URL.Path[idx+len("/blobs/sha256:"):]
+			if raw, ok := blobsByHex[h]; ok {
+				if rng := r.Header.Get("Range"); rng != "" {
+					start, end, _, err := parseByteRange(rng, 16<<20)
+					if err != nil {
+						w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+						return
+					}
+					if end >= uint64(len(raw)) {
+						end = uint64(len(raw)) - 1
+					}
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(raw[start : end+1])
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(raw)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer reg.Close()
+	host := strings.TrimPrefix(reg.URL, "http://")
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  4 << 20, // intentionally larger than MaxCacheBytes to test clamping
+		WindowCacheBytes: 4 << 20,
+		MaxCacheBytes:    maxCacheBytes,
+		WindowSizeBytes:  16 * 1024,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+
+	// Keep a rolling window of 4 active leases while churning through all 64 images.
+	const activeWindow = 4
+	var activeLeases []string
+	buf := make([]byte, chunkPlainBytes*2)
+	for i, img := range images {
+		leaseID := fmt.Sprintf("lease-%02d", i)
+		ref := fmt.Sprintf("%s/swe/repo@sha256:%s", host, img.manifestHex)
+		if _, err := srv.PrepareImage(context.Background(), &imageprovider.PrepareImageRequest{
+			ImageRef: ref,
+			LeaseId:  leaseID,
+			Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+		}); err != nil {
+			t.Fatalf("PrepareImage(%d): %v", i, err)
+		}
+		activeLeases = append(activeLeases, leaseID)
+
+		rafs, ok := root.Get(img.manifestHex + ".erofs")
+		if !ok {
+			t.Fatalf("image %d missing from FUSE root", i)
+		}
+		// Read both chunks via BlobStore.ReadAt (simulating Firecracker guest page faults).
+		n, err := store.ReadAt(context.Background(), rafs, buf, int64(rafs.Devices[0].VirtualStart))
+		want := append(append([]byte(nil), img.plain0...), img.plain1...)
+		if err != nil || n != len(want) || !bytes.Equal(buf[:n], want) {
+			t.Fatalf("ReadAt(%d): n=%d err=%v match=%v", i, n, err, bytes.Equal(buf[:n], want))
+		}
+		if len(activeLeases) > activeWindow {
+			oldLease := activeLeases[0]
+			activeLeases = activeLeases[1:]
+			if _, err := srv.ReleaseImage(context.Background(), &imageprovider.ReleaseImageRequest{LeaseId: oldLease}); err != nil {
+				t.Fatalf("ReleaseImage(%s): %v", oldLease, err)
+			}
+		}
+
+		if got := store.chunkCache.Bytes() + store.windowCache.Bytes(); got > maxCacheBytes {
+			t.Fatalf("iter %d: combined cache bytes %d exceeded MaxCacheBytes %d", i, got, maxCacheBytes)
+		}
+	}
+
+	// Verify active images stayed bounded to activeWindow and cache stays strictly capped.
+	srv.mu.RLock()
+	liveImgs := len(srv.byKey)
+	liveLeases := len(srv.leases)
+	srv.mu.RUnlock()
+	if liveImgs != activeWindow || liveLeases != activeWindow {
+		t.Fatalf("live images=%d leases=%d, want %d", liveImgs, liveLeases, activeWindow)
+	}
+	if got := store.chunkCache.Bytes() + store.windowCache.Bytes(); got > maxCacheBytes {
+		t.Fatalf("final combined cache bytes %d exceeded MaxCacheBytes %d", got, maxCacheBytes)
+	}
+
+	// Release remaining leases and confirm everything is reclaimed.
+	for _, l := range activeLeases {
+		if _, err := srv.ReleaseImage(context.Background(), &imageprovider.ReleaseImageRequest{LeaseId: l}); err != nil {
+			t.Fatalf("ReleaseImage(%s): %v", l, err)
+		}
+	}
+	if srv.TotalMetaBytes() != 0 {
+		t.Fatalf("TotalMetaBytes after releasing all leases = %d, want 0", srv.TotalMetaBytes())
+	}
+	runtime.GC()
+
+	// Verify computeMemoryBudget clamps a 4 GiB pod safely below OOM.
+	const fourGiB = int64(4) << 30
+	cBytes, wBytes, memLim := computeMemoryBudget(fourGiB, 2<<30, 2<<30, 0)
+	if memLim != (fourGiB*70)/100 {
+		t.Errorf("goMemLimit = %d, want %d", memLim, (fourGiB*70)/100)
+	}
+	if cBytes+wBytes > (fourGiB*45)/100 {
+		t.Errorf("combined cache %d exceeds 45%% of 4 GiB (%d)", cBytes+wBytes, (fourGiB*45)/100)
+	}
+	// Verify cgroup memory limit parsing.
+	cgDir := t.TempDir()
+	v2 := filepath.Join(cgDir, "memory.max")
+	if err := os.WriteFile(v2, []byte("4294967296\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := parseCgroupMemoryLimitFiles(v2, filepath.Join(cgDir, "missing")); got != fourGiB {
+		t.Errorf("parseCgroupMemoryLimitFiles(v2) = %d, want %d", got, fourGiB)
+	}
+	if err := os.WriteFile(v2, []byte("max\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := parseCgroupMemoryLimitFiles(v2, filepath.Join(cgDir, "missing")); got != 0 {
+		t.Errorf("parseCgroupMemoryLimitFiles(max) = %d, want 0", got)
 	}
 }

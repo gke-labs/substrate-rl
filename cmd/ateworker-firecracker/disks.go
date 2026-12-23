@@ -1035,6 +1035,7 @@ func ensureProviderExtraDirs(ctx context.Context, ac guestContainerRunner, cid s
 		extraMounts: []*agentpb.Mount{
 			{Destination: "/mnt/rootfs", Type: "bind", Source: kata.GuestSharedRootfs(cid), Options: []string{"rbind", "rw"}},
 		},
-		timeout: sysInfoHelperTimeout,
+		capabilities: []string{"CAP_DAC_OVERRIDE"},
+		timeout:      sysInfoHelperTimeout,
 	})
 }

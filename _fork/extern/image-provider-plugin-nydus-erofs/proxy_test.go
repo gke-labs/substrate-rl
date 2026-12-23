@@ -16,6 +16,8 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -197,5 +199,73 @@ func TestRangeCacheProxySecurityAndIntegrity(t *testing.T) {
 	tokenProxy.ServeHTTP(recWithTok, reqWithTok)
 	if recWithTok.Code != http.StatusPartialContent {
 		t.Fatalf("valid X-Proxy-Auth status = %d, want 206", recWithTok.Code)
+	}
+
+	// 6. Blocking #1: Even when proxyAuthToken is set and callerAuth is empty,
+	// cache hits MUST still verify caller access against upstream. Tenant A
+	// caches a private blob with explicit Authorization; Tenant B sending
+	// X-Proxy-Auth without Authorization must receive 401.
+	reqTenantA := httptest.NewRequest(http.MethodGet, "/v2/private/repo/blobs/"+digest, nil)
+	reqTenantA.Header.Set("Range", "bytes=0-2047")
+	reqTenantA.Header.Set("X-Upstream-Host", upHost)
+	reqTenantA.Header.Set("X-Proxy-Auth", "cluster-secret")
+	reqTenantA.Header.Set("Authorization", "Bearer good-token")
+	recTenantA := httptest.NewRecorder()
+	tokenProxy.ServeHTTP(recTenantA, reqTenantA)
+	if recTenantA.Code != http.StatusPartialContent || !bytes.Equal(recTenantA.Body.Bytes(), payloadA) {
+		t.Fatalf("tenant A private fetch via tokenProxy: status=%d len=%d", recTenantA.Code, recTenantA.Body.Len())
+	}
+
+	reqTenantB := httptest.NewRequest(http.MethodGet, "/v2/private/repo/blobs/"+digest, nil)
+	reqTenantB.Header.Set("Range", "bytes=0-2047")
+	reqTenantB.Header.Set("X-Upstream-Host", upHost)
+	reqTenantB.Header.Set("X-Proxy-Auth", "cluster-secret")
+	recTenantB := httptest.NewRecorder()
+	tokenProxy.ServeHTTP(recTenantB, reqTenantB)
+	if recTenantB.Code != http.StatusUnauthorized {
+		t.Fatalf("tenant B with X-Proxy-Auth and empty Authorization read cached private blob: status=%d, want 401", recTenantB.Code)
+	}
+}
+
+func TestParseByteRangeMaxUint64NoWraparound(t *testing.T) {
+	rng := fmt.Sprintf("bytes=0-%d", uint64(math.MaxUint64))
+	if _, _, _, err := parseByteRange(rng, 16<<20); err == nil {
+		t.Fatalf("parseByteRange(%q) succeeded, want max length error", rng)
+	}
+	if _, _, _, err := parseByteRange("bytes=0-15", 16); err != nil {
+		t.Fatalf("parseByteRange exact maxLen failed: %v", err)
+	}
+	if _, _, _, err := parseByteRange("bytes=0-16", 16); err == nil {
+		t.Fatal("parseByteRange maxLen+1 succeeded, want error")
+	}
+}
+
+func TestProxyAuthCacheActiveCap(t *testing.T) {
+	store := newBlobStore(1<<20, 1<<20)
+	proxy := newRangeCacheProxy(store, rangeProxyOptions{CacheBytes: 64 << 20})
+	for i := 0; i < proxyAuthCacheMaxEntries+500; i++ {
+		proxy.recordAuthOK(fmt.Sprintf("host|repo|digest|user-%d", i))
+	}
+	proxy.authMu.RLock()
+	gotMap := len(proxy.authCache)
+	gotList := proxy.authOrder.Len()
+	proxy.authMu.RUnlock()
+	if gotMap != proxyAuthCacheMaxEntries || gotList != proxyAuthCacheMaxEntries {
+		t.Fatalf("authCache size = (%d, %d), want (%d, %d)", gotMap, gotList, proxyAuthCacheMaxEntries, proxyAuthCacheMaxEntries)
+	}
+}
+
+func TestValidateRangeProxyTLS(t *testing.T) {
+	if err := validateRangeProxyTLS("", ""); err != nil {
+		t.Errorf("both empty should be valid: %v", err)
+	}
+	if err := validateRangeProxyTLS("/cert.pem", "/key.pem"); err != nil {
+		t.Errorf("both set should be valid: %v", err)
+	}
+	if err := validateRangeProxyTLS("/cert.pem", ""); err == nil {
+		t.Error("cert without key should fail")
+	}
+	if err := validateRangeProxyTLS("", "/key.pem"); err == nil {
+		t.Error("key without cert should fail")
 	}
 }

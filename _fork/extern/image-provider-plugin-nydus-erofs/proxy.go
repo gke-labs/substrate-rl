@@ -15,6 +15,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/subtle"
 	"errors"
@@ -31,7 +32,15 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const proxyAuthCacheTTL = 60 * time.Second
+const (
+	proxyAuthCacheTTL        = 60 * time.Second
+	proxyAuthCacheMaxEntries = 8192
+)
+
+type proxyAuthEntry struct {
+	key string
+	exp time.Time
+}
 
 // rangeProxyOptions configures rangeCacheProxy security and cache behavior.
 type rangeProxyOptions struct {
@@ -56,7 +65,8 @@ type rangeCacheProxy struct {
 	allowHTTPUpstream bool
 
 	authMu    sync.RWMutex
-	authCache map[string]time.Time // host|repo|digest|authHash -> expiry
+	authCache map[string]*list.Element // host|repo|digest|authHash -> *proxyAuthEntry
+	authOrder *list.List               // front=newest, back=oldest (fixed TTL => expiry-ordered)
 
 	hits        atomic.Int64
 	misses      atomic.Int64
@@ -83,7 +93,8 @@ func newRangeCacheProxy(store *BlobStore, opts rangeProxyOptions) *rangeCachePro
 		allowedHosts:      allowed,
 		proxyAuthToken:    strings.TrimSpace(opts.ProxyAuthToken),
 		allowHTTPUpstream: opts.AllowHTTPUpstream,
-		authCache:         make(map[string]time.Time),
+		authCache:         make(map[string]*list.Element),
+		authOrder:         list.New(),
 	}
 }
 
@@ -149,8 +160,8 @@ func parseByteRange(rng string, maxLen uint64) (uint64, uint64, string, error) {
 	if end < start {
 		return 0, 0, "", errors.New("range end < start")
 	}
-	if end-start+1 > maxLen {
-		return 0, 0, "", fmt.Errorf("range size %d exceeds max %d", end-start+1, maxLen)
+	if maxLen == 0 || end-start >= maxLen {
+		return 0, 0, "", fmt.Errorf("range span %d exceeds max %d", end-start, maxLen)
 	}
 	return start, end, fmt.Sprintf("bytes=%d-%d", start, end), nil
 }
@@ -199,22 +210,48 @@ func (p *rangeCacheProxy) parseUpstream(r *http.Request) (scheme, host string, s
 func (p *rangeCacheProxy) isAuthCached(key string) bool {
 	now := time.Now()
 	p.authMu.RLock()
-	exp, ok := p.authCache[key]
+	el, ok := p.authCache[key]
+	var exp time.Time
+	if ok {
+		exp = el.Value.(*proxyAuthEntry).exp
+	}
 	p.authMu.RUnlock()
 	return ok && now.Before(exp)
 }
 
 func (p *rangeCacheProxy) recordAuthOK(key string) {
 	now := time.Now()
+	exp := now.Add(proxyAuthCacheTTL)
 	p.authMu.Lock()
-	if len(p.authCache) > 8192 {
-		for k, exp := range p.authCache {
-			if !now.Before(exp) {
-				delete(p.authCache, k)
-			}
-		}
+	if el, ok := p.authCache[key]; ok {
+		el.Value.(*proxyAuthEntry).exp = exp
+		p.authOrder.MoveToFront(el)
+		p.authMu.Unlock()
+		return
 	}
-	p.authCache[key] = now.Add(proxyAuthCacheTTL)
+	// Evict expired entries from the oldest tail in O(1) amortized.
+	for back := p.authOrder.Back(); back != nil; {
+		prev := back.Prev()
+		ent := back.Value.(*proxyAuthEntry)
+		if now.Before(ent.exp) {
+			break
+		}
+		delete(p.authCache, ent.key)
+		p.authOrder.Remove(back)
+		back = prev
+	}
+	// Hard-cap active entries at proxyAuthCacheMaxEntries via LRU eviction.
+	for len(p.authCache) >= proxyAuthCacheMaxEntries {
+		back := p.authOrder.Back()
+		if back == nil {
+			break
+		}
+		ent := back.Value.(*proxyAuthEntry)
+		delete(p.authCache, ent.key)
+		p.authOrder.Remove(back)
+	}
+	el := p.authOrder.PushFront(&proxyAuthEntry{key: key, exp: exp})
+	p.authCache[key] = el
 	p.authMu.Unlock()
 }
 
@@ -293,16 +330,14 @@ func (p *rangeCacheProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	authKey := upstreamHost + "|" + repo + "|" + digest + "|" + authHash
 	cacheKey := upstreamHost + "|" + repo + "|" + digest + "|" + canonicalRng
 
-	// On a cache hit, verify caller authorization before serving cached bytes
-	// unless the caller already authenticated with a trusted cluster proxy token
-	// and sent no per-tenant Authorization override.
+	// Always verify caller authorization on cache hits before serving cached bytes,
+	// even when proxyAuthToken is set and callerAuth is empty, so tenants sharing
+	// the cluster proxy token cannot read another tenant's private cached blobs.
 	if data, hit := p.cache.Get(cacheKey); hit {
-		if p.proxyAuthToken == "" || callerAuth != "" {
-			code, verr := p.verifyCallerAccess(r.Context(), authKey, upURL, callerAuth)
-			if verr != nil {
-				http.Error(w, verr.Error(), code)
-				return
-			}
+		code, verr := p.verifyCallerAccess(r.Context(), authKey, upURL, callerAuth)
+		if verr != nil {
+			http.Error(w, verr.Error(), code)
+			return
 		}
 		p.hits.Add(1)
 		p.servedBytes.Add(int64(len(data)))
@@ -319,13 +354,11 @@ func (p *rangeCacheProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sfKey := cacheKey + "|" + authHash
 	ch := p.sf.DoChan(sfKey, func() (any, error) {
 		if data, hit := p.cache.Get(cacheKey); hit {
-			if p.proxyAuthToken == "" || callerAuth != "" {
-				fctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				code, verr := p.verifyCallerAccess(fctx, authKey, upURL, callerAuth)
-				cancel()
-				if verr != nil {
-					return nil, &proxyUpstreamError{statusCode: code, err: verr}
-				}
+			fctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			code, verr := p.verifyCallerAccess(fctx, authKey, upURL, callerAuth)
+			cancel()
+			if verr != nil {
+				return nil, &proxyUpstreamError{statusCode: code, err: verr}
 			}
 			return data, nil
 		}
@@ -385,17 +418,10 @@ func (p *rangeCacheProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if wantMax > p.maxObjLen {
 			wantMax = p.maxObjLen
 		}
-		data, rerr := io.ReadAll(io.LimitReader(resp.Body, wantMax+1))
+		data, rerr := readBoundedExact(resp.Body, wantMax)
 		if rerr != nil {
 			p.upstreamErr.Add(1)
 			return nil, &proxyUpstreamError{statusCode: http.StatusBadGateway, err: rerr}
-		}
-		if int64(len(data)) > wantMax {
-			p.upstreamErr.Add(1)
-			return nil, &proxyUpstreamError{
-				statusCode: http.StatusBadGateway,
-				err:        fmt.Errorf("upstream range response exceeded %d bytes", wantMax),
-			}
 		}
 		p.store.httpBytes.Add(int64(len(data)))
 		p.recordAuthOK(authKey)

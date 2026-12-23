@@ -32,6 +32,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -48,6 +49,7 @@ import (
 const (
 	defaultRangeWindowSize = 512 * 1024 // 512 KiB HTTP Range window
 	lruShards              = 64
+	lruEntryOverheadBytes  = 128 // approximate map bucket + list.Element + struct overhead
 )
 
 // shardedLRU is a 64-way sharded byte-budgeted LRU cache.
@@ -64,14 +66,22 @@ type lruShard struct {
 }
 
 type lruEntry struct {
-	key string
-	val []byte
+	key  string
+	val  []byte
+	size int64
+}
+
+func lruEntrySize(key string, val []byte) int64 {
+	return int64(cap(val)) + int64(len(key)) + lruEntryOverheadBytes
 }
 
 func newShardedLRU(totalBytes int64) *shardedLRU {
-	perShard := totalBytes / lruShards
-	if perShard < 1<<20 {
-		perShard = 1 << 20
+	var perShard int64
+	if totalBytes > 0 {
+		perShard = totalBytes / lruShards
+		if perShard < 1 {
+			perShard = 1
+		}
 	}
 	c := &shardedLRU{}
 	for i := range c.shards {
@@ -90,6 +100,26 @@ func (c *shardedLRU) shardFor(key string) *lruShard {
 	return c.shards[h.Sum32()%lruShards]
 }
 
+func (c *shardedLRU) Bytes() int64 {
+	var total int64
+	for _, s := range c.shards {
+		s.mu.Lock()
+		total += s.curSize
+		s.mu.Unlock()
+	}
+	return total
+}
+
+func (c *shardedLRU) Len() int {
+	var total int
+	for _, s := range c.shards {
+		s.mu.Lock()
+		total += len(s.items)
+		s.mu.Unlock()
+	}
+	return total
+}
+
 func (c *shardedLRU) Get(key string) ([]byte, bool) {
 	s := c.shardFor(key)
 	s.mu.Lock()
@@ -102,23 +132,40 @@ func (c *shardedLRU) Get(key string) ([]byte, bool) {
 }
 
 func (c *shardedLRU) Put(key string, val []byte) {
-	if int64(len(val)) == 0 {
+	if len(val) == 0 {
 		return
 	}
+	// Strip excess slice capacity so cached entries never pin 1.35x-2x backing arrays.
+	if cap(val) > len(val) {
+		exact := make([]byte, len(val))
+		copy(exact, val)
+		val = exact
+	}
+	entrySize := lruEntrySize(key, val)
 	s := c.shardFor(key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.maxSize <= 0 || entrySize > s.maxSize {
+		if el, ok := s.items[key]; ok {
+			ent := el.Value.(*lruEntry)
+			delete(s.items, key)
+			s.ll.Remove(el)
+			s.curSize -= ent.size
+		}
+		return
+	}
 	if el, ok := s.items[key]; ok {
 		ent := el.Value.(*lruEntry)
-		s.curSize += int64(len(val) - len(ent.val))
+		s.curSize += entrySize - ent.size
 		ent.val = val
+		ent.size = entrySize
 		s.ll.MoveToFront(el)
 	} else {
-		el := s.ll.PushFront(&lruEntry{key: key, val: val})
+		el := s.ll.PushFront(&lruEntry{key: key, val: val, size: entrySize})
 		s.items[key] = el
-		s.curSize += int64(len(val))
+		s.curSize += entrySize
 	}
-	for s.curSize > s.maxSize && s.ll.Len() > 1 {
+	for s.curSize > s.maxSize && s.ll.Len() > 0 {
 		back := s.ll.Back()
 		if back == nil {
 			break
@@ -126,8 +173,35 @@ func (c *shardedLRU) Put(key string, val []byte) {
 		ent := back.Value.(*lruEntry)
 		delete(s.items, ent.key)
 		s.ll.Remove(back)
-		s.curSize -= int64(len(ent.val))
+		s.curSize -= ent.size
 	}
+}
+
+// readBoundedExact reads up to maxLen bytes from r, returning an error if r
+// yields more than maxLen bytes. The returned slice has exact capacity
+// (cap(out) == len(out)) to avoid io.ReadAll's slice-growth capacity slack.
+func readBoundedExact(r io.Reader, maxLen int64) ([]byte, error) {
+	if maxLen < 0 {
+		return nil, fmt.Errorf("invalid max length %d", maxLen)
+	}
+	var buf bytes.Buffer
+	if maxLen > 0 && maxLen <= 1<<20 {
+		buf.Grow(int(maxLen))
+	}
+	n, err := io.Copy(&buf, io.LimitReader(r, maxLen+1))
+	if err != nil {
+		return nil, err
+	}
+	if n > maxLen {
+		return nil, fmt.Errorf("response exceeded %d bytes", maxLen)
+	}
+	b := buf.Bytes()
+	if cap(b) == len(b) {
+		return b, nil
+	}
+	exact := make([]byte, len(b))
+	copy(exact, b)
+	return exact, nil
 }
 
 // parseStrictUpstreamHost validates a bare "host" or "host:port" registry
@@ -432,6 +506,7 @@ func (a *authManager) AuthHeaderForDigest(ctx context.Context, digestHex, host s
 type BlobStoreOptions struct {
 	ChunkCacheBytes     int64
 	WindowCacheBytes    int64
+	MaxCacheBytes       int64 // optional combined cap across chunkCache + windowCache
 	WindowSizeBytes     uint64
 	BlobMirrorURLs      []string // static mirror base URLs (e.g. https://127.0.0.1:4001)
 	BlobMirrorHeadless  string   // optional headless Service host:port resolved via DNS for rendezvous hashing
@@ -458,6 +533,8 @@ type BlobStore struct {
 	chunkCache          *shardedLRU
 	windowCache         *shardedLRU
 	windowSF            singleflight.Group
+	chunkSF             singleflight.Group
+	decompSem           chan struct{}
 	zstdDecPool         sync.Pool
 
 	// Metrics (atomic counters)
@@ -533,6 +610,22 @@ func newBlobStoreWithOptions(opts BlobStoreOptions) *BlobStore {
 		}
 	}
 	slices.Sort(urls)
+	chunkCap := opts.ChunkCacheBytes
+	winCap := opts.WindowCacheBytes
+	if opts.MaxCacheBytes > 0 && chunkCap+winCap > opts.MaxCacheBytes {
+		total := chunkCap + winCap
+		if total > 0 {
+			chunkCap = (chunkCap * opts.MaxCacheBytes) / total
+			winCap = opts.MaxCacheBytes - chunkCap
+		}
+	}
+	decompConcurrency := runtime.GOMAXPROCS(0) * 2
+	if decompConcurrency < 4 {
+		decompConcurrency = 4
+	}
+	if decompConcurrency > 16 {
+		decompConcurrency = 16
+	}
 	bs := &BlobStore{
 		httpClient:          hc,
 		mirrorClient:        mc,
@@ -544,8 +637,9 @@ func newBlobStoreWithOptions(opts BlobStoreOptions) *BlobStore {
 		blobMirrorAuthToken: strings.TrimSpace(opts.BlobMirrorAuthToken),
 		blobMirrorURLs:      urls,
 		blobMirrorHosts:     hostSet,
-		chunkCache:          newShardedLRU(opts.ChunkCacheBytes),
-		windowCache:         newShardedLRU(opts.WindowCacheBytes),
+		chunkCache:          newShardedLRU(chunkCap),
+		windowCache:         newShardedLRU(winCap),
+		decompSem:           make(chan struct{}, decompConcurrency),
 	}
 	if bs.blobMirrorHeadless != "" && len(bs.blobMirrorHosts) > 0 {
 		bs.refreshHeadlessMirrors()
@@ -654,18 +748,24 @@ func (s *BlobStore) Warmup(ctx context.Context, host string) {
 }
 
 func (s *BlobStore) doAuthRequestWithAuth(ctx context.Context, host, targetURL, explicitAuth string, extraHeaders map[string]string) (*http.Response, error) {
-	return s.doRequestWithResolver(ctx, targetURL, extraHeaders, explicitAuth != "", func(forceRefresh bool) string {
+	return s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, explicitAuth != "", func(forceRefresh bool) string {
+		return s.auth.ResolveAuth(ctx, host, explicitAuth, forceRefresh)
+	})
+}
+
+func (s *BlobStore) doAuthHeadRequestWithAuth(ctx context.Context, host, targetURL, explicitAuth string, extraHeaders map[string]string) (*http.Response, error) {
+	return s.doRequestWithResolver(ctx, http.MethodHead, targetURL, extraHeaders, explicitAuth != "", func(forceRefresh bool) string {
 		return s.auth.ResolveAuth(ctx, host, explicitAuth, forceRefresh)
 	})
 }
 
 func (s *BlobStore) doAuthRequestForDigest(ctx context.Context, digestHex, host, targetURL string, extraHeaders map[string]string) (*http.Response, error) {
-	return s.doRequestWithResolver(ctx, targetURL, extraHeaders, false, func(forceRefresh bool) string {
+	return s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, false, func(forceRefresh bool) string {
 		return s.auth.AuthHeaderForDigest(ctx, digestHex, host, forceRefresh)
 	})
 }
 
-func (s *BlobStore) doRequestWithResolver(ctx context.Context, targetURL string, extraHeaders map[string]string, hasExplicitAuth bool, resolveAuth func(forceRefresh bool) string) (*http.Response, error) {
+func (s *BlobStore) doRequestWithResolver(ctx context.Context, method, targetURL string, extraHeaders map[string]string, hasExplicitAuth bool, resolveAuth func(forceRefresh bool) string) (*http.Response, error) {
 	var lastErr error
 	var nextDelay time.Duration
 	forceRefresh := false
@@ -692,7 +792,7 @@ func (s *BlobStore) doRequestWithResolver(ctx context.Context, targetURL string,
 			case <-time.After(wait):
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -772,12 +872,9 @@ func (s *BlobStore) fetchWindowFromMirror(ctx context.Context, mirrorBase, diges
 	if resp.ContentLength > wantLen {
 		return nil, fmt.Errorf("mirror response too large: %d > %d", resp.ContentLength, wantLen)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, wantLen+1))
+	data, err := readBoundedExact(resp.Body, wantLen)
 	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > wantLen {
-		return nil, fmt.Errorf("mirror response exceeded window size %d", wantLen)
+		return nil, fmt.Errorf("reading mirror response: %w", err)
 	}
 	return data, nil
 }
@@ -790,9 +887,17 @@ func (s *BlobStore) fetchWindow(ctx context.Context, digestHex, host, repoPath, 
 	if compSize > 0 && start >= compSize {
 		return nil, fmt.Errorf("blob %s window %d start %d >= compSize %d", shortDigest(blobID), winIdx, start, compSize)
 	}
-	end := start + s.windowSize - 1
+	var end uint64
+	if s.windowSize-1 > math.MaxUint64-start {
+		end = math.MaxUint64
+	} else {
+		end = start + s.windowSize - 1
+	}
 	if compSize > 0 && end >= compSize {
 		end = compSize - 1
+	}
+	if end-start >= math.MaxInt64 {
+		return nil, fmt.Errorf("blob %s window %d range [%d-%d] exceeds max length", shortDigest(blobID), winIdx, start, end)
 	}
 
 	cacheKey := fmt.Sprintf("%s|%s|%s/%d", host, repoPath, blobID, winIdx)
@@ -836,12 +941,9 @@ func (s *BlobStore) fetchWindow(ctx context.Context, digestHex, host, repoPath, 
 			return nil, fmt.Errorf("blob range GET %s [%d-%d]: upstream returned 200 OK for non-zero range", shortDigest(blobID), start, end)
 		}
 		wantLen := int64(end - start + 1)
-		data, err := io.ReadAll(io.LimitReader(resp.Body, wantLen+1))
+		data, err := readBoundedExact(resp.Body, wantLen)
 		if err != nil {
-			return nil, err
-		}
-		if int64(len(data)) > wantLen {
-			return nil, fmt.Errorf("blob range GET %s [%d-%d]: response exceeded %d bytes", shortDigest(blobID), start, end, wantLen)
+			return nil, fmt.Errorf("blob range GET %s [%d-%d]: %w", shortDigest(blobID), start, end, err)
 		}
 		s.httpBytes.Add(int64(len(data)))
 		s.windowCache.Put(cacheKey, data)
@@ -929,56 +1031,91 @@ func (s *BlobStore) getChunk(ctx context.Context, img *RAFSImage, dev *RAFSDevic
 	}
 	s.chunkMisses.Add(1)
 
-	raw, err := s.readCompressedBytes(ctx, img.DigestHex, img.RepoHost, img.RepoPath, dev, ch.CompOff, ch.CompSize)
-	if err != nil {
-		return nil, err
-	}
-
-	var plain []byte
-	if ch.Flags&chunkFlagCompressed == 0 || dev.CompAlgo == compAlgoNone {
-		plain = make([]byte, len(raw))
-		copy(plain, raw)
-	} else {
-		switch dev.CompAlgo {
-		case compAlgoZstd:
-			dec := s.zstdDecPool.Get().(*zstd.Decoder)
-			plain, err = dec.DecodeAll(raw, make([]byte, 0, ch.UncompSize))
-			s.zstdDecPool.Put(dec)
-			if err != nil {
-				return nil, fmt.Errorf("zstd decode chunk in %s: %w", shortDigest(dev.BlobID), err)
-			}
-		case compAlgoLZ4Block:
-			plain = make([]byte, ch.UncompSize)
-			n, err := lz4.UncompressBlock(raw, plain)
-			if err != nil {
-				return nil, fmt.Errorf("lz4 decode chunk in %s: %w", shortDigest(dev.BlobID), err)
-			}
-			plain = plain[:n]
-		case compAlgoGzip:
-			gr, err := gzip.NewReader(bytes.NewReader(raw))
-			if err != nil {
-				return nil, err
-			}
-			plain, err = io.ReadAll(io.LimitReader(gr, int64(ch.UncompSize)+1))
-			_ = gr.Close()
-			if err != nil {
-				return nil, err
-			}
-			if uint64(len(plain)) > uint64(ch.UncompSize) {
-				return nil, fmt.Errorf("gzip chunk in %s exceeded declared uncomp size %d", shortDigest(dev.BlobID), ch.UncompSize)
-			}
-		default:
-			return nil, fmt.Errorf("unsupported RAFS compression algo %d", dev.CompAlgo)
+	sfKey := fmt.Sprintf("%s|%s|%s|%d|%d", img.DigestHex, dev.BlobID, ckey, ch.CompOff, ch.CompSize)
+	resCh := s.chunkSF.DoChan(sfKey, func() (any, error) {
+		if data, ok := s.chunkCache.Get(ckey); ok && uint32(len(data)) == ch.UncompSize {
+			return data, nil
 		}
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		defer cancel()
+
+		raw, err := s.readCompressedBytes(fetchCtx, img.DigestHex, img.RepoHost, img.RepoPath, dev, ch.CompOff, ch.CompSize)
+		if err != nil {
+			return nil, err
+		}
+
+		// Bound concurrent chunk decompressions to prevent zstd decoder memory spikes.
+		select {
+		case s.decompSem <- struct{}{}:
+		case <-fetchCtx.Done():
+			return nil, fetchCtx.Err()
+		}
+		plain, err := s.decompressChunk(dev, ch, raw)
+		<-s.decompSem
+		if err != nil {
+			return nil, err
+		}
+		if uint32(len(plain)) != ch.UncompSize {
+			return nil, fmt.Errorf("chunk size mismatch in %s: got %d want %d", shortDigest(dev.BlobID), len(plain), ch.UncompSize)
+		}
+		if err := verifyChunkDigest(dev.DigestAlgo, ch.ChunkID, plain); err != nil {
+			return nil, fmt.Errorf("verifying chunk in %s: %w", shortDigest(dev.BlobID), err)
+		}
+		s.chunkCache.Put(ckey, plain)
+		return plain, nil
+	})
+	select {
+	case res := <-resCh:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]byte), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	if uint32(len(plain)) != ch.UncompSize {
-		return nil, fmt.Errorf("chunk size mismatch in %s: got %d want %d", shortDigest(dev.BlobID), len(plain), ch.UncompSize)
+}
+
+func (s *BlobStore) decompressChunk(dev *RAFSDevice, ch RAFSChunk, raw []byte) ([]byte, error) {
+	if ch.Flags&chunkFlagCompressed == 0 || dev.CompAlgo == compAlgoNone {
+		plain := make([]byte, len(raw))
+		copy(plain, raw)
+		return plain, nil
 	}
-	if err := verifyChunkDigest(dev.DigestAlgo, ch.ChunkID, plain); err != nil {
-		return nil, fmt.Errorf("verifying chunk in %s: %w", shortDigest(dev.BlobID), err)
+	switch dev.CompAlgo {
+	case compAlgoZstd:
+		dec := s.zstdDecPool.Get().(*zstd.Decoder)
+		plain, err := dec.DecodeAll(raw, make([]byte, 0, ch.UncompSize))
+		s.zstdDecPool.Put(dec)
+		if err != nil {
+			return nil, fmt.Errorf("zstd decode chunk in %s: %w", shortDigest(dev.BlobID), err)
+		}
+		if cap(plain) > len(plain) {
+			exact := make([]byte, len(plain))
+			copy(exact, plain)
+			plain = exact
+		}
+		return plain, nil
+	case compAlgoLZ4Block:
+		plain := make([]byte, ch.UncompSize)
+		n, err := lz4.UncompressBlock(raw, plain)
+		if err != nil {
+			return nil, fmt.Errorf("lz4 decode chunk in %s: %w", shortDigest(dev.BlobID), err)
+		}
+		return plain[:n], nil
+	case compAlgoGzip:
+		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		plain, err := readBoundedExact(gr, int64(ch.UncompSize))
+		_ = gr.Close()
+		if err != nil {
+			return nil, fmt.Errorf("gzip chunk in %s: %w", shortDigest(dev.BlobID), err)
+		}
+		return plain, nil
+	default:
+		return nil, fmt.Errorf("unsupported RAFS compression algo %d", dev.CompAlgo)
 	}
-	s.chunkCache.Put(ckey, plain)
-	return plain, nil
 }
 
 // ReadAt fills dest with bytes starting at virtual EROFS offset off.
@@ -1002,7 +1139,7 @@ func (s *BlobStore) ReadAt(ctx context.Context, img *RAFSImage, dest []byte, off
 			mEnd = img.BootSize
 		}
 		n := mEnd - reqStart
-		if _, err := img.BootFile.ReadAt(out[:n], int64(reqStart)); err != nil && !errors.Is(err, io.EOF) {
+		if _, err := img.ReadBootAt(out[:n], int64(reqStart)); err != nil && !errors.Is(err, io.EOF) {
 			return 0, fmt.Errorf("reading boot metadata [%d..%d): %w", reqStart, mEnd, err)
 		}
 	}
