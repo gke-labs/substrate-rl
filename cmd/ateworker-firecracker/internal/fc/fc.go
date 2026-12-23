@@ -129,6 +129,7 @@ type SerialConfig struct {
 type BootConfig struct {
 	VCPUs     int
 	MemMiB    int
+	CPUConfig json.RawMessage
 	Kernel    string
 	BootArgs  string
 	Pmems     []Pmem
@@ -162,11 +163,14 @@ func bootCalls(cfg BootConfig) []apiCall {
 			"smt":               false,
 			"track_dirty_pages": true,
 		}},
-		{"/boot-source", map[string]any{
-			"kernel_image_path": cfg.Kernel,
-			"boot_args":         cfg.BootArgs,
-		}},
 	}
+	if len(cfg.CPUConfig) > 0 {
+		calls = append(calls, apiCall{"/cpu-config", cfg.CPUConfig})
+	}
+	calls = append(calls, apiCall{"/boot-source", map[string]any{
+		"kernel_image_path": cfg.Kernel,
+		"boot_args":         cfg.BootArgs,
+	}})
 	if cfg.Serial != nil {
 		calls = append(calls, apiCall{"/serial", cfg.Serial})
 	}

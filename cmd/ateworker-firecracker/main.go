@@ -47,6 +47,7 @@ import (
 	"go.ate.dev/substrate/internal/ateworker/register"
 	"go.ate.dev/substrate/internal/atunnel"
 	"go.ate.dev/substrate/internal/bootid"
+	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/otlprelay"
 	"go.ate.dev/substrate/internal/preview"
@@ -269,6 +270,7 @@ func do(ctx context.Context) error {
 		PodIPs:               register.ParsePodIPs(*podIPs),
 		MemoryReservedBytes:  memoryReservedBytes,
 		ActorOverhead:        actorOverhead,
+		RuntimeAttributes:    probeKVMTSCRuntimeAttrs(ctx, hardware.ProbeKVMTSC),
 		SandboxClass:         string(atev1.SandboxClassMicroVM),
 		RuntimesFile:         nodepath.WorkerSandboxRuntimesPath(*podUID),
 	}
@@ -321,6 +323,11 @@ type AteWorkerService struct {
 	actors     map[string]*hostedActor
 	draining   int
 	maxActors  int
+
+	hostCPUMu        sync.Mutex
+	hostCPUVendor    string
+	hostCPUModel     string
+	probeCPUIdentity func() (vendor, model string, err error)
 }
 
 var _ ateworkerpb.WorkerServer = (*AteWorkerService)(nil)

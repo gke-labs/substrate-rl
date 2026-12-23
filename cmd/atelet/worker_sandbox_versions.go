@@ -320,6 +320,11 @@ func (s *workerSandboxSyncer) versionAttrs(ctx context.Context, uid string, clas
 		if err := s.ensureMicroVMAssets(ctx, uid, v); err != nil {
 			return nil, err
 		}
+		// FORK-ONLY(substrate-rl): normalize microVM cpu_model via cpu-template-map when configured.
+		model, err = s.microVMCPUModel(ctx, v, vendor, model)
+		if err != nil {
+			return nil, err
+		}
 		attrs[hardware.AttrCPUVendor], attrs[hardware.AttrCPUModel] = vendor, model
 	case atev1.SandboxClassGvisor:
 		mask, err := s.gvisorCPUFeatures(ctx, uid, v)

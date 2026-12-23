@@ -151,6 +151,8 @@ type workerSandboxSyncer struct {
 	hostCPU         *cpuIdentity
 	cpuFeatures     map[string]string
 	verifiedBundles map[string]bool
+	// FORK-ONLY(substrate-rl): memoized microVM cpu_model by cpu-template-map SHA256 digest.
+	cpuTemplateModels map[string]string
 }
 
 func newWorkerSandboxSyncer(resolver *workerSandboxResolver, pods cache.Indexer, assets sandboxAssetFetcher, workersDir string, index *runtimeIndex, recorder events.EventRecorder) *workerSandboxSyncer {

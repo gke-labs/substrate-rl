@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -297,6 +298,10 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 	vcpus, memMiB int,
 	disks *actorDisks,
 ) (_ *child.Process, _ string, _ *kata.AgentClient, retErr error) {
+	cpuConfig, err := s.resolveCPUConfig(ctx, p.assetPaths)
+	if err != nil {
+		return nil, "", nil, err
+	}
 	leaf, err := cgroup.OpenActorLeaf(p.actorUID, p.size.MilliCPU, p.size.CPUWeight(), s.leafMemoryHigh(p.size.MemoryBytes))
 	if err != nil {
 		return nil, "", nil, err
@@ -315,7 +320,7 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("while launching firecracker: %w", err)
 	}
-	ac, err := s.configureAndDialColdVM(ctx, p.actorUID, fcProc, client, kernel, image, vcpus, memMiB, disks)
+	ac, err := s.configureAndDialColdVM(ctx, p.actorUID, fcProc, client, kernel, image, vcpus, memMiB, cpuConfig, disks)
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -329,6 +334,7 @@ func (s *AteWorkerService) configureAndDialColdVM(
 	client *fc.Client,
 	kernel, image string,
 	vcpus, memMiB int,
+	cpuConfig json.RawMessage,
 	disks *actorDisks,
 ) (_ *kata.AgentClient, retErr error) {
 	defer func() {
@@ -344,6 +350,7 @@ func (s *AteWorkerService) configureAndDialColdVM(
 		BootArgs:  bootArgs(s.kernelParams(), s.guestDebug),
 		VCPUs:     vcpus,
 		MemMiB:    memMiB,
+		CPUConfig: cpuConfig,
 		Pmems:     pmems,
 		Drives:    disks.fcDrives(),
 		TapName:   actorTapName,
