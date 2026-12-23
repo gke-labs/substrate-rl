@@ -488,12 +488,13 @@ func startFakeRestoreAgentServer(t *testing.T, methods map[string]ttrpc.Method) 
 
 func TestReconnectAndSyncRestoredGuestOrdering(t *testing.T) {
 	var (
-		reseedDone atomic.Bool
-		clockDone  atomic.Bool
-		egressDone atomic.Bool
-		probeRan   atomic.Bool
-		mu         sync.Mutex
-		order      []string
+		reseedCalls atomic.Int32
+		reseedDone  atomic.Bool
+		clockDone   atomic.Bool
+		egressDone  atomic.Bool
+		probeRan    atomic.Bool
+		mu          sync.Mutex
+		order       []string
 	)
 	record := func(ev string) {
 		mu.Lock()
@@ -507,13 +508,13 @@ func TestReconnectAndSyncRestoredGuestOrdering(t *testing.T) {
 			if err := unmarshal(&req); err != nil {
 				return nil, err
 			}
-			select {
-			case <-rctx.Done():
+			if reseedCalls.Add(1) <= 2 {
+				<-rctx.Done()
 				return nil, rctx.Err()
-			case <-time.After(80 * time.Millisecond):
 			}
-			reseedDone.Store(true)
-			record("reseed")
+			if reseedDone.CompareAndSwap(false, true) {
+				record("reseed")
+			}
 			return &emptypb.Empty{}, nil
 		},
 		"SetGuestDateTime": func(_ context.Context, unmarshal func(any) error) (any, error) {
