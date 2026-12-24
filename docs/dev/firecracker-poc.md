@@ -165,7 +165,7 @@ spec:
 
 ## Cross-generation CPU templates and KVM TSC gating
 
-To allow `MEMORY` snapshot restores across different CPU generations (for example, Intel Emerald Rapids and Intel Haswell or Sapphire Rapids and Cascade Lake), add an optional `cpu-template-map` asset to a Firecracker `SandboxConfig` version. The asset is a JSON object (up to 1 MiB) mapping each host CPU vendor string (`vendor_id` from `/proc/cpuinfo`) to a shared `profile` name and per-model (`<family>:<model>`) Firecracker `PUT /cpu-config` payloads:
+To allow `MEMORY` snapshot restores across different CPU generations (for example, Intel Emerald Rapids and Intel Haswell or Sapphire Rapids and Cascade Lake), add an optional `cpu-template-map` asset to a Firecracker `SandboxConfig` version. The asset is a JSON object (up to 1 MiB total, with each compacted per-model payload capped at 50 KiB to match Firecracker's default `HTTP_MAX_PAYLOAD_SIZE`) mapping each host CPU vendor string (`vendor_id` from `/proc/cpuinfo`) to a shared `profile` name and per-model (`<family>:<model>`) Firecracker `PUT /cpu-config` payloads:
 
 ```json
 {
@@ -181,7 +181,7 @@ To allow `MEMORY` snapshot restores across different CPU generations (for exampl
 
 - When the host matches an entry, `atelet` stamps `cpu_model=template:<profile>` instead of the raw `family:model`, and `ateworker-firecracker` sends `PUT /cpu-config` on cold boots (never on `PUT /snapshot/load`). Unmapped hosts fail closed to their raw `family:model`.
 - `ateworker-firecracker` declares the `firecracker-cpu-template` capability; `atelet` rejects `template:<profile>` runtimes from older workers that do not declare it.
-- On `linux/amd64`, `ateworker-firecracker` probes `/dev/kvm` at startup and stamps `kvm_tsc=scalable` when `KVM_CAP_TSC_CONTROL` is supported, or `<N>khz` (`KVM_GET_TSC_KHZ`) otherwise. A `scalable` worker restores any valid `kvm_tsc` snapshot; two non-scalable hosts match within `±200 ppm` and fall back to `ROOTFS` otherwise.
+- On `linux/amd64`, `ateworker-firecracker` probes `/dev/kvm` at startup and stamps `kvm_tsc=scalable` when `KVM_CAP_TSC_CONTROL` is supported, or `<N>khz` (`KVM_GET_TSC_KHZ`) otherwise. A `scalable` worker restores any valid `kvm_tsc` snapshot; two non-scalable hosts match when `snap >= worker` (handled by Linux KVM software `tsc_catchup`) or within `200 ppm` below `worker`, and fall back to `ROOTFS` otherwise.
 
 ## Limitations
 

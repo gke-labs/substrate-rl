@@ -16,7 +16,6 @@ package hardware
 
 import (
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 )
@@ -32,9 +31,11 @@ const (
 	// scaling (KVM_CAP_TSC_CONTROL) is supported on the host.
 	KVMTSCScalable = "scalable"
 
-	// kvmTSCTolerancePPM is the maximum relative TSC frequency difference
-	// allowed between two non-scalable hosts, kept conservatively below Linux
-	// KVM's default ±250 ppm tsc_tolerance_ppm.
+	// kvmTSCTolerancePPM is the maximum relative amount by which a snapshot's
+	// TSC frequency may sit below a non-scalable destination worker's host TSC
+	// frequency, kept conservatively below Linux KVM's default 250 ppm
+	// tsc_tolerance_ppm. Higher snapshot frequencies (snapKHz >= workerKHz)
+	// are accepted unconditionally because KVM handles them via tsc_catchup.
 	kvmTSCTolerancePPM = 200
 
 	kvmTSCKHzSuffix = "khz"
@@ -73,8 +74,9 @@ func parseKVMTSCKHz(val string) (uint64, bool) {
 
 // kvmTSCSatisfied reports whether a worker's AttrKVMTSC value can memory-restore
 // a snapshot stamped with snapVal. A scalable worker restores any valid
-// snapshot; two non-scalable hosts match when their TSC frequencies agree
-// within kvmTSCTolerancePPM.
+// snapshot; two non-scalable hosts match when snapKHz >= workerKHz (handled by
+// Linux KVM software tsc_catchup) or when snapKHz sits within
+// kvmTSCTolerancePPM below workerKHz.
 func kvmTSCSatisfied(workerVal, snapVal string) bool {
 	var snapKHz uint64
 	if snapVal != KVMTSCScalable {
@@ -94,17 +96,11 @@ func kvmTSCSatisfied(workerVal, snapVal string) bool {
 	if !ok {
 		return false
 	}
-	var diff uint64
-	if workerKHz >= snapKHz {
-		diff = workerKHz - snapKHz
-	} else {
-		diff = snapKHz - workerKHz
+	if snapKHz >= workerKHz {
+		return true
 	}
-	// Both values are bounded by math.MaxUint32, so multiplying by 1_000_000
-	// cannot overflow uint64.
+	// Both values are parsed as uint32, so multiplying by 1_000_000 cannot
+	// overflow uint64.
 	const ppmScale = 1_000_000
-	if diff > math.MaxUint32 {
-		return false
-	}
-	return diff*ppmScale <= kvmTSCTolerancePPM*snapKHz
+	return (workerKHz-snapKHz)*ppmScale <= kvmTSCTolerancePPM*workerKHz
 }
