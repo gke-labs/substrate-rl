@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -95,10 +96,22 @@ func TestMicroVMCPUTemplateModel(t *testing.T) {
 	t.Run("matched Intel hosts advertise identical template profile", func(t *testing.T) {
 		for _, model := range []string{"6:85", "6:143"} {
 			fetchCalls.Store(0)
+			fetchedAssetsMu.Lock()
+			fetchedAssetSets = nil
+			fetchedAssetsMu.Unlock()
 			s := makeSyncer("GenuineIntel", model)
 			attrs, err := s.versionAttrs(context.Background(), "uid-1", atev1.SandboxClassMicroVM, fcWithMap)
 			if err != nil {
 				t.Fatalf("model %s: versionAttrs: %v", model, err)
+			}
+			fetchedAssetsMu.Lock()
+			var firstFetch []string
+			if len(fetchedAssetSets) > 0 {
+				firstFetch = slices.Clone(fetchedAssetSets[0])
+			}
+			fetchedAssetsMu.Unlock()
+			if !slices.Equal(firstFetch, []string{hardware.AssetCPUTemplateMap}) {
+				t.Fatalf("model %s: first fetch staged %v, want [%s]", model, firstFetch, hardware.AssetCPUTemplateMap)
 			}
 			if got := attrs[hardware.AttrCPUModel]; got != "template:intel-t2" {
 				t.Fatalf("model %s: cpu_model = %q, want template:intel-t2", model, got)
