@@ -1609,11 +1609,13 @@ message ActorTemplate {
   // sandbox and size a microVM guest. Placement books `requests` against worker
   // capacity, defaulting each `0` dimension to `limits`.
   //
+  // (-- FORK-ONLY(substrate-rl): per-actor local storage limit has no scheduler
+  // requests yet (substrate#3602). --)
+  //
   // +k8s:required
   // +k8s:subfield(limits)=+k8s:required
   // +k8s:subfield(limits)=+k8s:subfield(cpu_millicores)=+k8s:required
   // +k8s:subfield(limits)=+k8s:subfield(memory_bytes)=+k8s:required
-  // FORK-ONLY(substrate-rl): per-actor local storage limit has no scheduler requests yet (substrate#3602).
   // +k8s:subfield(requests)=+k8s:subfield(ephemeral_storage_bytes)=+k8s:forbidden
   // +k8s:customValidation # requests must not exceed limits
   ResourceRequirements resources = 6;
@@ -1667,7 +1669,7 @@ message Resources {
   // ephemeral_storage_bytes caps total local node writes in bytes across the
   // actor's rootfs upper and durable-dir volumes. 0 means unset.
   //
-  // FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+  // (-- FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602). --)
   //
   // +k8s:ifDisabled(EphemeralStorageLimit)=+k8s:forbidden
   // +k8s:optional
@@ -1830,9 +1832,11 @@ message Container {
   // sandbox. A limit of `0` leaves that resource unlimited. Per-container
   // `requests` are forbidden because placement books actor-level resources.
   //
+  // (-- FORK-ONLY(substrate-rl): ephemeral_storage_bytes is actor-level only
+  // (substrate#3602). --)
+  //
   // +k8s:optional
   // +k8s:subfield(requests)=+k8s:forbidden
-  // FORK-ONLY(substrate-rl): ephemeral_storage_bytes is actor-level only (substrate#3602).
   // +k8s:subfield(limits)=+k8s:subfield(ephemeral_storage_bytes)=+k8s:forbidden
   ResourceRequirements resources = 9;
 }
@@ -2068,7 +2072,7 @@ message ImageVolumeSource {
 message DurableDirVolumeSource {
   // size_limit_bytes caps this durable-dir volume in bytes. 0 means unset.
   //
-  // FORK-ONLY(substrate-rl): per-volume durableDir limit (substrate#3602).
+  // (-- FORK-ONLY(substrate-rl): per-volume durableDir limit (substrate#3602). --)
   //
   // +k8s:ifDisabled(EphemeralStorageLimit)=+k8s:forbidden
   // +k8s:optional

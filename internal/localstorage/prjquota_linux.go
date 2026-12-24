@@ -43,9 +43,11 @@ const (
 	fsXFlagProjInherit uint32  = 0x00000200
 
 	prjQuotaType  uint32 = 2
+	qCmdXGetQuota uint32 = (('X'<<8 + 3) << 8) | prjQuotaType // 0x580302
 	qCmdXSetQLim  uint32 = (('X'<<8 + 4) << 8) | prjQuotaType // 0x580402
 	qCmdXGetQStat uint32 = (('X'<<8 + 5) << 8) | prjQuotaType // 0x580502
 	qCmdGetFmt    uint32 = (0x800004 << 8) | prjQuotaType     // 0x80000402
+	qCmdGetQuota  uint32 = (0x800007 << 8) | prjQuotaType     // 0x80000702
 	qCmdSetQuota  uint32 = (0x800008 << 8) | prjQuotaType     // 0x80000802
 
 	fsDQuotVersion int8   = 1
@@ -124,7 +126,9 @@ type ifDqblk struct {
 }
 
 type quotaOps interface {
+	deviceID(dir string) (uint64, error)
 	probe(dir string) error
+	projectHasUsage(dir string, projID uint32) (bool, error)
 	setDirTreeProjectID(dir string, projID uint32) error
 	setProjectLimit(dir string, projID uint32, limitBytes int64) error
 }
@@ -165,18 +169,34 @@ func (m *QuotaManager) ApplyDirectoryQuota(actorUID, slot string, dirs []string,
 			return fmt.Errorf("creating quota directory %q: %w", d, err)
 		}
 	}
+	if len(dirs) > 1 {
+		baseDev, err := m.ops.deviceID(dirs[0])
+		if err != nil {
+			return err
+		}
+		for _, d := range dirs[1:] {
+			dev, err := m.ops.deviceID(d)
+			if err != nil {
+				return err
+			}
+			if dev != baseDev {
+				return fmt.Errorf("%w: pooled quota directory %q (device %d:%d) is on a different filesystem than %q (device %d:%d)",
+					ErrProjectQuotaUnsupported, d, unix.Major(dev), unix.Minor(dev), dirs[0], unix.Major(baseDev), unix.Minor(baseDev))
+			}
+		}
+	}
 	if err := m.ops.probe(dirs[0]); err != nil {
 		return err
 	}
 	key := actorUID + "+" + slot
-	projID, freshClaim, err := m.claimProjectID(key, dirs[0])
+	projID, freshClaim, err := m.claimProjectID(key, dirs)
 	if err != nil {
 		return err
 	}
 	cleanupFreshClaim := func() {
 		if freshClaim {
-			_ = os.Remove(filepath.Join(m.stateDir, "ids", strconv.FormatUint(uint64(projID), 10)))
 			_ = os.Remove(filepath.Join(m.stateDir, "keys", key))
+			_ = os.Remove(filepath.Join(m.stateDir, "ids", strconv.FormatUint(uint64(projID), 10)))
 		}
 	}
 	for _, d := range dirs {
@@ -192,8 +212,10 @@ func (m *QuotaManager) ApplyDirectoryQuota(actorUID, slot string, dirs []string,
 	return nil
 }
 
-// ReleaseActor clears all project quota limits claimed by actorUID and frees
-// its project IDs for reuse. Missing directories are ignored.
+// ReleaseActor clears all project quota limits claimed by actorUID and removes
+// its claim files. Missing directories are ignored. Released IDs that still
+// have tagged blocks or inodes on disk are skipped by claimProjectID until the
+// filesystem reports zero usage.
 func (m *QuotaManager) ReleaseActor(actorUID string) error {
 	if err := validateQuotaToken(actorUID); err != nil {
 		return nil
@@ -214,12 +236,12 @@ func (m *QuotaManager) ReleaseActor(actorUID string) error {
 			continue
 		}
 		keyPath := filepath.Join(keysDir, name)
-		projID, dir, err := readKeyClaim(keyPath)
+		projID, dirs, err := readKeyClaim(keyPath)
 		if err != nil {
 			_ = os.Remove(keyPath)
 			continue
 		}
-		if clearDir := existingQuotaDir(dir); clearDir != "" {
+		if clearDir := firstExistingQuotaDir(dirs); clearDir != "" {
 			if clearErr := m.ops.setProjectLimit(clearDir, projID, 0); clearErr != nil &&
 				!errors.Is(clearErr, ErrProjectQuotaUnsupported) &&
 				!errors.Is(clearErr, unix.ESRCH) &&
@@ -227,8 +249,13 @@ func (m *QuotaManager) ReleaseActor(actorUID string) error {
 				errs = append(errs, fmt.Errorf("clearing project quota %d on %q: %w", projID, clearDir, clearErr))
 			}
 		}
-		_ = os.Remove(filepath.Join(m.stateDir, "ids", strconv.FormatUint(uint64(projID), 10)))
-		_ = os.Remove(keyPath)
+		// Remove the key before freeing the ID so a concurrent or retried release
+		// cannot unlink an ID already claimed by another actor.
+		if err := os.Remove(keyPath); err == nil {
+			_ = os.Remove(filepath.Join(m.stateDir, "ids", strconv.FormatUint(uint64(projID), 10)))
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("removing project quota claim %q: %w", keyPath, err))
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -240,30 +267,40 @@ func validateQuotaToken(s string) error {
 	return nil
 }
 
-// existingQuotaDir returns dir if it exists, or its parent directory if dir was
-// already removed during teardown, so quotactl_fd still reaches the backing fs.
-func existingQuotaDir(dir string) string {
-	if dir == "" {
-		return ""
+// firstExistingQuotaDir returns the first directory in dirs that still exists,
+// or else the first existing parent directory, so quotactl_fd still reaches the
+// backing filesystem after teardown removes a target directory.
+func firstExistingQuotaDir(dirs []string) string {
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		if _, err := os.Stat(dir); err == nil {
+			return dir
+		}
 	}
-	if _, err := os.Stat(dir); err == nil {
-		return dir
-	}
-	parent := filepath.Dir(dir)
-	if parent != dir {
-		if _, err := os.Stat(parent); err == nil {
-			return parent
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		parent := filepath.Dir(dir)
+		if parent != dir {
+			if _, err := os.Stat(parent); err == nil {
+				return parent
+			}
 		}
 	}
 	return ""
 }
 
-func (m *QuotaManager) claimProjectID(key, dir string) (uint32, bool, error) {
+func (m *QuotaManager) claimProjectID(key string, dirs []string) (uint32, bool, error) {
 	idsDir := filepath.Join(m.stateDir, "ids")
 	keysDir := filepath.Join(m.stateDir, "keys")
 	keyPath := filepath.Join(keysDir, key)
 	if projID, _, err := readKeyClaim(keyPath); err == nil {
-		_ = writeKeyClaim(keyPath, projID, dir)
+		if err := writeKeyClaim(keyPath, projID, dirs); err != nil {
+			return 0, false, fmt.Errorf("updating project id claim: %w", err)
+		}
 		return projID, false, nil
 	}
 	for _, d := range []string{idsDir, keysDir} {
@@ -289,7 +326,19 @@ func (m *QuotaManager) claimProjectID(key, dir string) (uint32, bool, error) {
 			_ = os.Remove(idPath)
 			return 0, false, fmt.Errorf("claiming project id: %w", err)
 		}
-		if err := writeKeyClaim(keyPath, id, dir); err != nil {
+		// Skip IDs that still have blocks or inodes charged from files awaiting
+		// cleanup, unlinked open files, or symlinks. Checked after O_EXCL so no
+		// other worker can start tagging this ID concurrently.
+		inUse, err := m.ops.projectHasUsage(dirs[0], id)
+		if err != nil {
+			_ = os.Remove(idPath)
+			return 0, false, fmt.Errorf("checking project quota usage for %d: %w", id, err)
+		}
+		if inUse {
+			_ = os.Remove(idPath)
+			continue
+		}
+		if err := writeKeyClaim(keyPath, id, dirs); err != nil {
 			_ = os.Remove(idPath)
 			return 0, false, fmt.Errorf("recording project id claim: %w", err)
 		}
@@ -298,32 +347,66 @@ func (m *QuotaManager) claimProjectID(key, dir string) (uint32, bool, error) {
 	return 0, false, errors.New("no free project quota id available on this node")
 }
 
-func writeKeyClaim(path string, projID uint32, dir string) error {
-	content := strconv.FormatUint(uint64(projID), 10) + "\n" + dir + "\n"
-	return os.WriteFile(path, []byte(content), 0o600)
+func writeKeyClaim(path string, projID uint32, dirs []string) error {
+	var b strings.Builder
+	b.WriteString(strconv.FormatUint(uint64(projID), 10))
+	b.WriteByte('\n')
+	for _, d := range dirs {
+		b.WriteString(d)
+		b.WriteByte('\n')
+	}
+	// Temp name has no '+' so ReleaseActor's prefix scan ignores it.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".claim-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.WriteString(b.String()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
-func readKeyClaim(path string) (uint32, string, error) {
+func readKeyClaim(path string) (uint32, []string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return 0, "", err
+		return 0, nil, err
 	}
-	lines := strings.SplitN(strings.TrimSpace(string(b)), "\n", 2)
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
 	if len(lines) == 0 || lines[0] == "" {
-		return 0, "", errors.New("empty project id claim")
+		return 0, nil, errors.New("empty project id claim")
 	}
 	n, err := strconv.ParseUint(strings.TrimSpace(lines[0]), 10, 32)
 	if err != nil || n == 0 {
-		return 0, "", fmt.Errorf("invalid project id claim %q", lines[0])
+		return 0, nil, fmt.Errorf("invalid project id claim %q", lines[0])
 	}
-	var dir string
-	if len(lines) == 2 {
-		dir = strings.TrimSpace(lines[1])
+	var dirs []string
+	for _, line := range lines[1:] {
+		if d := strings.TrimSpace(line); d != "" {
+			dirs = append(dirs, d)
+		}
 	}
-	return uint32(n), dir, nil
+	return uint32(n), dirs, nil
 }
 
 type linuxQuotaOps struct{}
+
+func (linuxQuotaOps) deviceID(dir string) (uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(dir, &st); err != nil {
+		return 0, fmt.Errorf("stat %q: %w", dir, err)
+	}
+	return st.Dev, nil
+}
 
 func (linuxQuotaOps) probe(dir string) error {
 	fsType, err := dirFSType(dir)
@@ -401,6 +484,35 @@ func setInodeProjectID(path string, projID uint32, inherit bool) error {
 		return errno
 	}
 	return nil
+}
+
+func (linuxQuotaOps) projectHasUsage(dir string, projID uint32) (bool, error) {
+	fsType, err := dirFSType(dir)
+	if err != nil {
+		return false, err
+	}
+	switch fsType {
+	case fsMagicXFS:
+		var q fsDiskQuota
+		if err := doQuotactl(dir, qCmdXGetQuota, projID, unsafe.Pointer(&q)); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return false, nil
+			}
+			return false, err
+		}
+		return q.Bcount > 0 || q.Icount > 0 || q.RTBcount > 0, nil
+	case fsMagicExt4:
+		var q ifDqblk
+		if err := doQuotactl(dir, qCmdGetQuota, projID, unsafe.Pointer(&q)); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return false, nil
+			}
+			return false, err
+		}
+		return q.Curspace > 0 || q.Curinodes > 0, nil
+	default:
+		return false, fmt.Errorf("%w: filesystem type 0x%x on %q", ErrProjectQuotaUnsupported, fsType, dir)
+	}
 }
 
 func (linuxQuotaOps) setProjectLimit(dir string, projID uint32, limitBytes int64) error {

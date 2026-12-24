@@ -560,15 +560,15 @@ func (s *AteWorkerService) teardownActor(ctx context.Context, id string, actorDi
 	// corrupt the mount rather than delete the files).
 	s.cleanupSandboxState(ctx, id)
 
-	// FORK-ONLY(substrate-rl): clear and release per-actor project quota before removing rootfs-upper (substrate#3602).
-	s.releaseStorageLimit(ctx, id)
-
 	// Remove the rootfs upper dir: ateworker owns it — atelet's actor-dir reset
 	// doesn't know it — and its absence is what marks a worker as holding no
 	// disk-backed upper. Runs after the checkpoint tar, which is already on disk.
 	if err := os.RemoveAll(rootfsUpperDir(actorDirs)); err != nil {
 		slog.WarnContext(ctx, "Failed to remove rootfs upper dir", slog.String("actorUID", id), slog.Any("err", err))
 	}
+
+	// FORK-ONLY(substrate-rl): clear and release per-actor project quota after removing rootfs-upper (substrate#3602).
+	s.releaseStorageLimit(ctx, id)
 
 	// Detach the bundle rootfs overlays composed in buildActorContainers, so
 	// atelet's bundle wipe doesn't strand live mounts in this namespace.

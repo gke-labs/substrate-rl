@@ -18,9 +18,12 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -145,6 +148,21 @@ func TestPrepareActorDisksWithEphemeralStorageLimit(t *testing.T) {
 		if got := apierror.Code(err); got != codes.FailedPrecondition {
 			t.Fatalf("code = %v (err %v), want FailedPrecondition", got, err)
 		}
+		if _, statErr := os.Stat(filepath.Join(rootfsUpperDir(dirs), "durable-data.ext4")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected oversized durable disk not to be copied, stat err=%v", statErr)
+		}
+
+		// Lowering upper size from 8 MiB to 6 MiB must fail before copying upper.ext4.
+		_, err = st.prepareActorDisksWithLimit(context.Background(), dirs, ctrs, 18*mib, &restoreSource{
+			dir:      snapDir,
+			fidelity: ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+		})
+		if got := apierror.Code(err); got != codes.FailedPrecondition {
+			t.Fatalf("upper code = %v (err %v), want FailedPrecondition", got, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(rootfsUpperDir(dirs), upperImageFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected oversized upper disk not to be copied, stat err=%v", statErr)
+		}
 
 		// Raising durable size to 16 MiB keeps the snapshot disk cleanly.
 		higherCtrs := []*ateworkerpb.Container{{
@@ -191,7 +209,7 @@ func TestEvictExcessUpperTemplates(t *testing.T) {
 	var count int
 	var hasDefault, hasActive bool
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "upper-template-v2-") {
+		if strings.HasPrefix(e.Name(), upperTemplatePrefix) {
 			count++
 		}
 		if e.Name() == upperTemplateName(st.upperBytes) {
@@ -206,5 +224,107 @@ func TestEvictExcessUpperTemplates(t *testing.T) {
 	}
 	if !hasDefault || !hasActive {
 		t.Fatalf("hasDefault=%v hasActive=%v, want both true", hasDefault, hasActive)
+	}
+}
+
+func TestCheckRestoredDiskSizeMissingFile(t *testing.T) {
+	st := newDiskStore(t.TempDir(), nil, 8<<20)
+	missing := filepath.Join(t.TempDir(), "missing.ext4")
+	if err := st.checkRestoredDiskSize(missing, 8<<20, true, "rootfs upper"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("limited stat error = %v, want ErrNotExist", err)
+	}
+	if err := st.checkRestoredDiskSize(missing, 8<<20, false, "rootfs upper"); err != nil {
+		t.Fatalf("unlimited stat error = %v, want nil", err)
+	}
+}
+
+func TestNewSparseExt4SizedLRUEviction(t *testing.T) {
+	const mib = int64(1 << 20)
+	cacheDir := t.TempDir()
+	dstDir := t.TempDir()
+	st := newDiskStore(cacheDir, nil, 8*mib)
+
+	hotSize := 9 * mib
+	coldSize := 10 * mib
+	if err := st.newSparseExt4Sized(context.Background(), filepath.Join(dstDir, "seed.ext4"), hotSize); err != nil {
+		t.Fatalf("seed hot template: %v", err)
+	}
+	base := time.Now().Add(-time.Hour)
+	for i := range maxCachedUpperTemplates {
+		sz := int64(8+i) * mib
+		p := filepath.Join(cacheDir, upperTemplateName(sz))
+		if sz != hotSize {
+			if err := os.WriteFile(p, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ts := base.Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Cache hit on the oldest non-default template refreshes its mtime.
+	if err := st.newSparseExt4Sized(context.Background(), filepath.Join(dstDir, "hit.ext4"), hotSize); err != nil {
+		t.Fatalf("hit hot template: %v", err)
+	}
+	// Adding one more size evicts coldSize instead of hotSize.
+	newSize := int64(8+maxCachedUpperTemplates) * mib
+	if err := st.newSparseExt4Sized(context.Background(), filepath.Join(dstDir, "new.ext4"), newSize); err != nil {
+		t.Fatalf("build new template: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(cacheDir, upperTemplateName(hotSize))); err != nil {
+		t.Fatalf("expected hot template to survive eviction, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, upperTemplateName(coldSize))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected cold template to be evicted, stat err=%v", err)
+	}
+}
+
+func TestNewSparseExt4SizedConcurrentEviction(t *testing.T) {
+	const (
+		mib           = int64(1 << 20)
+		distinctSizes = maxCachedUpperTemplates + 12
+		workers       = 48
+	)
+	cacheDir := t.TempDir()
+	dstDir := t.TempDir()
+	st := newDiskStore(cacheDir, nil, 4*mib)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			sz := int64(5+(i%distinctSizes)) * mib
+			dst := filepath.Join(dstDir, fmt.Sprintf("disk-%d.ext4", i))
+			if err := st.newSparseExt4Sized(context.Background(), dst, sz); err != nil {
+				errs <- fmt.Errorf("worker %d (%d bytes): %w", i, sz, err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), upperTemplatePrefix) && !strings.Contains(e.Name(), ".tmp-") {
+			count++
+		}
+	}
+	if count > maxCachedUpperTemplates {
+		t.Fatalf("cached templates = %d, want <= %d", count, maxCachedUpperTemplates)
 	}
 }

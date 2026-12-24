@@ -107,6 +107,8 @@ type diskStore struct {
 	upperBytes int64
 	podResolv  string
 	locks      sync.Map
+	// FORK-ONLY(substrate-rl): guards upper template build/copy against eviction (substrate#3602).
+	upperCacheMu sync.RWMutex
 }
 
 // newDefaultDiskStore sizes each writable disk (rootfs upper and durable-dir
@@ -186,9 +188,11 @@ func clampBlockDiskBytes(n int64) int64 {
 	return max(n, minNodeDiskBytes)
 }
 
+// FORK-ONLY(substrate-rl): v4, the root directory is mode 1777.
+const upperTemplatePrefix = "upper-template-v4-"
+
 func upperTemplateName(size int64) string {
-	// FORK-ONLY(substrate-rl): v4, the root directory is mode 1777.
-	return fmt.Sprintf("upper-template-v4-%d.ext4", size)
+	return fmt.Sprintf("%s%d.ext4", upperTemplatePrefix, size)
 }
 
 // removeStaleUpperTemplates deletes cached upper templates of other sizes,
@@ -514,11 +518,14 @@ func (st *diskStore) stageDurableDisk(ctx context.Context, dst, vol string, size
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(filepath.Join(from.dir, ext4Snap)); err == nil {
-		if err := stageSnapshotDisk(ctx, filepath.Join(from.dir, ext4Snap), dst); err != nil {
+	ext4Path := filepath.Join(from.dir, ext4Snap)
+	if _, err := os.Stat(ext4Path); err == nil {
+		if err := st.checkRestoredDiskSize(ext4Path, sizeBytes, limited, "durable-dir "+vol); err != nil {
 			return err
 		}
-		return st.checkRestoredDiskSize(dst, sizeBytes, limited, "durable-dir "+vol)
+		return stageSnapshotDisk(ctx, ext4Path, dst)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	// Fallback for legacy CHV ROOTFS/VOLUMES snapshots carrying per-volume tar archives.
 	tarSnap, err := durableTarSnapshotFile(vol)
@@ -553,10 +560,12 @@ func (st *diskStore) prepareUpperDisk(
 	}
 	snapPath := filepath.Join(from.dir, upperSnapshotFile)
 	if _, err := os.Stat(snapPath); err == nil {
-		if err := stageSnapshotDisk(ctx, snapPath, dst); err != nil {
+		if err := st.checkRestoredDiskSize(snapPath, sizeBytes, limited, "rootfs upper"); err != nil {
 			return err
 		}
-		return st.checkRestoredDiskSize(dst, sizeBytes, limited, "rootfs upper")
+		return stageSnapshotDisk(ctx, snapPath, dst)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	// Fallback for legacy CHV ROOTFS snapshots carrying rootfs-upper-<container>.tar files.
 	return st.stageLegacyTarUppers(ctx, dst, containers, from.dir, sizeBytes)

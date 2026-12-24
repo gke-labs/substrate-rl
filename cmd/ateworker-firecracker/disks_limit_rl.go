@@ -18,6 +18,9 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -30,9 +33,14 @@ import (
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 )
 
-// maxCachedUpperTemplates bounds distinct per-size sparse ext4 templates in
-// fc-disk-cache when templates declare varying ephemeral_storage_bytes values.
-const maxCachedUpperTemplates = 32
+const (
+	// maxCachedUpperTemplates bounds distinct per-size sparse ext4 templates in
+	// fc-disk-cache when templates declare varying ephemeral_storage_bytes values.
+	maxCachedUpperTemplates = 32
+	// maxUpperTemplateCopyAttempts bounds retries when another worker pod sharing
+	// fc-disk-cache unlinks a template between build and open.
+	maxUpperTemplateCopyAttempts = 3
+)
 
 func planActorDisks(limitBytes int64, containers []*ateworkerpb.Container) (localstorage.DiskPlan, error) {
 	durables, err := localstorage.DurableVolumesFromContainers(containers)
@@ -58,20 +66,57 @@ func (st *diskStore) newSparseExt4Sized(ctx context.Context, dst string, sizeByt
 		sizeBytes = st.upperBytes
 	}
 	tmpl := filepath.Join(st.cacheDir, upperTemplateName(sizeBytes))
-	if err := st.buildCachedFile(tmpl, func(tmp string) error {
-		return formatSparseExt4(tmp, sizeBytes)
-	}); err != nil {
+	var (
+		built bool
+		err   error
+	)
+	for range maxUpperTemplateCopyAttempts {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		built, err = st.copyUpperTemplate(ctx, tmpl, dst, sizeBytes)
+		if err == nil || !isMissingPath(err, tmpl) {
+			break
+		}
+	}
+	if err != nil {
 		return err
 	}
-	if sizeBytes != st.upperBytes {
+	if built && sizeBytes != st.upperBytes {
 		st.evictExcessUpperTemplates(sizeBytes)
 	}
-	return copyReflinkOrSparse(ctx, tmpl, dst)
+	return nil
+}
+
+func (st *diskStore) copyUpperTemplate(ctx context.Context, tmpl, dst string, sizeBytes int64) (bool, error) {
+	st.upperCacheMu.RLock()
+	defer st.upperCacheMu.RUnlock()
+
+	built := false
+	if err := st.buildCachedFile(tmpl, func(tmp string) error {
+		built = true
+		return formatSparseExt4(tmp, sizeBytes)
+	}); err != nil {
+		return false, err
+	}
+	if !built {
+		now := time.Now()
+		_ = os.Chtimes(tmpl, now, now)
+	}
+	return built, copyReflinkOrSparse(ctx, tmpl, dst)
+}
+
+func isMissingPath(err error, path string) bool {
+	var pe *fs.PathError
+	return errors.Is(err, fs.ErrNotExist) && errors.As(err, &pe) && pe.Path == path
 }
 
 func (st *diskStore) checkRestoredDiskSize(path string, targetBytes int64, limited bool, label string) error {
 	info, err := os.Stat(path)
 	if err != nil {
+		if limited {
+			return fmt.Errorf("stat restored %s disk %q: %w", label, path, err)
+		}
 		return nil
 	}
 	if limited && info.Size() > targetBytes {
@@ -84,10 +129,13 @@ func (st *diskStore) checkRestoredDiskSize(path string, targetBytes int64, limit
 	return nil
 }
 
-// evictExcessUpperTemplates removes the oldest cached v2 templates once
-// fc-disk-cache holds more than maxCachedUpperTemplates sizes, keeping both
-// the worker's default template and activeSize.
+// evictExcessUpperTemplates removes the least recently used current-version
+// templates once fc-disk-cache holds more than maxCachedUpperTemplates sizes,
+// keeping both the worker's default template and activeSize.
 func (st *diskStore) evictExcessUpperTemplates(activeSize int64) {
+	st.upperCacheMu.Lock()
+	defer st.upperCacheMu.Unlock()
+
 	entries, err := os.ReadDir(st.cacheDir)
 	if err != nil {
 		return
@@ -102,7 +150,7 @@ func (st *diskStore) evictExcessUpperTemplates(activeSize int64) {
 	kept := 0
 	for _, e := range entries {
 		name := e.Name()
-		if !strings.HasPrefix(name, "upper-template-v2-") || strings.Contains(name, ".tmp-") {
+		if !strings.HasPrefix(name, upperTemplatePrefix) || strings.Contains(name, ".tmp-") {
 			continue
 		}
 		if name == keepDefault || name == keepActive {

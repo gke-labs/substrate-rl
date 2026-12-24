@@ -20,6 +20,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"unsafe"
 )
@@ -34,8 +35,17 @@ func TestQuotaABIStructSizes(t *testing.T) {
 	if got := unsafe.Offsetof(fsDiskQuota{}.BlkHardlimit); got != 8 {
 		t.Fatalf("offsetof(fsDiskQuota.BlkHardlimit) = %d, want 8", got)
 	}
+	if got := unsafe.Offsetof(fsDiskQuota{}.Bcount); got != 40 {
+		t.Fatalf("offsetof(fsDiskQuota.Bcount) = %d, want 40", got)
+	}
+	if got := unsafe.Offsetof(fsDiskQuota{}.Icount); got != 48 {
+		t.Fatalf("offsetof(fsDiskQuota.Icount) = %d, want 48", got)
+	}
 	if got := unsafe.Offsetof(fsDiskQuota{}.RTBHardlimit); got != 72 {
 		t.Fatalf("offsetof(fsDiskQuota.RTBHardlimit) = %d, want 72", got)
+	}
+	if got := unsafe.Offsetof(fsDiskQuota{}.RTBcount); got != 88 {
+		t.Fatalf("offsetof(fsDiskQuota.RTBcount) = %d, want 88", got)
 	}
 	if got := unsafe.Sizeof(fsQuotaStat{}); got != 80 {
 		t.Fatalf("sizeof(fsQuotaStat) = %d, want 80", got)
@@ -46,6 +56,12 @@ func TestQuotaABIStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(ifDqblk{}); got != 72 {
 		t.Fatalf("sizeof(ifDqblk) = %d, want 72", got)
 	}
+	if got := unsafe.Offsetof(ifDqblk{}.Curspace); got != 16 {
+		t.Fatalf("offsetof(ifDqblk.Curspace) = %d, want 16", got)
+	}
+	if got := unsafe.Offsetof(ifDqblk{}.Curinodes); got != 40 {
+		t.Fatalf("offsetof(ifDqblk.Curinodes) = %d, want 40", got)
+	}
 	if got := unsafe.Offsetof(ifDqblk{}.Valid); got != 64 {
 		t.Fatalf("offsetof(ifDqblk.Valid) = %d, want 64", got)
 	}
@@ -53,20 +69,41 @@ func TestQuotaABIStructSizes(t *testing.T) {
 
 type fakeQuotaOps struct {
 	probeErr error
+	usageErr error
 	tagErr   error
 	limitErr error
+	devs     map[string]uint64
+	inUse    map[uint32]bool
 	tagged   map[string]uint32
 	limits   map[uint32]int64
+	limitDir map[uint32]string
 }
 
 func newFakeQuotaOps() *fakeQuotaOps {
 	return &fakeQuotaOps{
-		tagged: map[string]uint32{},
-		limits: map[uint32]int64{},
+		devs:     map[string]uint64{},
+		inUse:    map[uint32]bool{},
+		tagged:   map[string]uint32{},
+		limits:   map[uint32]int64{},
+		limitDir: map[uint32]string{},
 	}
 }
 
+func (f *fakeQuotaOps) deviceID(dir string) (uint64, error) {
+	if dev, ok := f.devs[dir]; ok {
+		return dev, nil
+	}
+	return 1, nil
+}
+
 func (f *fakeQuotaOps) probe(string) error { return f.probeErr }
+
+func (f *fakeQuotaOps) projectHasUsage(_ string, projID uint32) (bool, error) {
+	if f.usageErr != nil {
+		return false, f.usageErr
+	}
+	return f.inUse[projID], nil
+}
 
 func (f *fakeQuotaOps) setDirTreeProjectID(dir string, projID uint32) error {
 	if f.tagErr != nil {
@@ -76,11 +113,12 @@ func (f *fakeQuotaOps) setDirTreeProjectID(dir string, projID uint32) error {
 	return nil
 }
 
-func (f *fakeQuotaOps) setProjectLimit(_ string, projID uint32, limitBytes int64) error {
+func (f *fakeQuotaOps) setProjectLimit(dir string, projID uint32, limitBytes int64) error {
 	if f.limitErr != nil {
 		return f.limitErr
 	}
 	f.limits[projID] = limitBytes
+	f.limitDir[projID] = dir
 	return nil
 }
 
@@ -137,15 +175,117 @@ func TestQuotaManagerApplyAndRelease(t *testing.T) {
 		t.Fatalf("actor-2 limit after release = %d, want 0", got)
 	}
 
-	// Release actor-1 zeroes its quota and frees its claim files.
+	// Release actor-1 after removing upper prefers the surviving durable dir,
+	// zeroes its quota, and leaves no claim or temp files behind.
+	if err := os.RemoveAll(upper); err != nil {
+		t.Fatal(err)
+	}
 	if err := mgr.ReleaseActor("actor-1"); err != nil {
 		t.Fatalf("ReleaseActor: %v", err)
 	}
 	if got := ops.limits[pidUpper]; got != 0 {
 		t.Fatalf("limit after release = %d, want 0", got)
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, "keys", "actor-1+all")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected key claim removed, stat err=%v", err)
+	if got := ops.limitDir[pidUpper]; got != durable {
+		t.Fatalf("clear dir = %q, want surviving sibling %q", got, durable)
+	}
+	for _, sub := range []string{"keys", "ids"} {
+		entries, err := os.ReadDir(filepath.Join(stateDir, sub))
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", sub, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected empty %s dir after release, got %d entries", sub, len(entries))
+		}
+	}
+}
+
+func TestQuotaManagerRejectsCrossDevicePool(t *testing.T) {
+	stateDir := t.TempDir()
+	actorDir := t.TempDir()
+	upper := filepath.Join(actorDir, "rootfs-upper")
+	durable := filepath.Join(actorDir, "durable-dir")
+
+	ops := newFakeQuotaOps()
+	ops.devs[upper] = 1
+	ops.devs[durable] = 2
+	mgr := newQuotaManager(stateDir, ops)
+
+	err := mgr.ApplyDirectoryQuota("actor-1", "all", []string{upper, durable}, 64<<20)
+	if !errors.Is(err, ErrProjectQuotaUnsupported) {
+		t.Fatalf("got err %v, want ErrProjectQuotaUnsupported", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, "keys")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no claim files created, stat err=%v", statErr)
+	}
+}
+
+func TestQuotaManagerSkipsProjectIDWithRemainingUsage(t *testing.T) {
+	stateDir := t.TempDir()
+	ops := newFakeQuotaOps()
+	mgr := newQuotaManager(stateDir, ops)
+
+	dir1 := filepath.Join(t.TempDir(), "upper-1")
+	if err := mgr.ApplyDirectoryQuota("actor-1", "all", []string{dir1}, 16<<20); err != nil {
+		t.Fatalf("first apply: %v", err)
+	}
+	pid1 := ops.tagged[dir1]
+	ops.inUse[pid1] = true
+
+	// Re-applying while still claimed keeps the actor's own project ID.
+	if err := mgr.ApplyDirectoryQuota("actor-1", "all", []string{dir1}, 32<<20); err != nil {
+		t.Fatalf("re-apply while claimed: %v", err)
+	}
+	if ops.tagged[dir1] != pid1 {
+		t.Fatalf("re-apply changed projID from %d to %d", pid1, ops.tagged[dir1])
+	}
+
+	// Release while tagged files remain charged; a fresh claim with the same
+	// hash must skip pid1 without leaving an ids/<pid1> file behind.
+	if err := mgr.ReleaseActor("actor-1"); err != nil {
+		t.Fatalf("release actor-1: %v", err)
+	}
+	dir2 := filepath.Join(t.TempDir(), "upper-2")
+	if err := mgr.ApplyDirectoryQuota("actor-1", "all", []string{dir2}, 16<<20); err != nil {
+		t.Fatalf("apply while pid1 busy: %v", err)
+	}
+	pid2 := ops.tagged[dir2]
+	if pid2 == pid1 {
+		t.Fatalf("reused project ID %d while usage remained non-zero", pid1)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "ids", strconv.FormatUint(uint64(pid1), 10))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected skipped id %d not to stay claimed, stat err=%v", pid1, err)
+	}
+
+	// Once usage drains to zero, pid1 is eligible for reuse again.
+	if err := mgr.ReleaseActor("actor-1"); err != nil {
+		t.Fatalf("release pid2: %v", err)
+	}
+	ops.inUse[pid1] = false
+	dir3 := filepath.Join(t.TempDir(), "upper-3")
+	if err := mgr.ApplyDirectoryQuota("actor-1", "all", []string{dir3}, 16<<20); err != nil {
+		t.Fatalf("apply after drain: %v", err)
+	}
+	if ops.tagged[dir3] != pid1 {
+		t.Fatalf("got projID %d after drain, want %d", ops.tagged[dir3], pid1)
+	}
+
+	// A usage probe error fails closed and leaves no claim behind.
+	if err := mgr.ReleaseActor("actor-1"); err != nil {
+		t.Fatalf("release pid1: %v", err)
+	}
+	ops.usageErr = errors.New("quotactl failed")
+	if err := mgr.ApplyDirectoryQuota("actor-1", "all", []string{dir3}, 16<<20); !errors.Is(err, ops.usageErr) {
+		t.Fatalf("got err %v, want %v", err, ops.usageErr)
+	}
+	for _, sub := range []string{"keys", "ids"} {
+		entries, err := os.ReadDir(filepath.Join(stateDir, sub))
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", sub, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected 0 leaked claim files in %s, got %d", sub, len(entries))
+		}
 	}
 }
 

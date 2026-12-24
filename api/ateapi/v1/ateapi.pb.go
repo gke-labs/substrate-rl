@@ -3712,11 +3712,13 @@ type ActorTemplate struct {
 	// sandbox and size a microVM guest. Placement books `requests` against worker
 	// capacity, defaulting each `0` dimension to `limits`.
 	//
+	// (-- FORK-ONLY(substrate-rl): per-actor local storage limit has no scheduler
+	// requests yet (substrate#3602). --)
+	//
 	// +k8s:required
 	// +k8s:subfield(limits)=+k8s:required
 	// +k8s:subfield(limits)=+k8s:subfield(cpu_millicores)=+k8s:required
 	// +k8s:subfield(limits)=+k8s:subfield(memory_bytes)=+k8s:required
-	// FORK-ONLY(substrate-rl): per-actor local storage limit has no scheduler requests yet (substrate#3602).
 	// +k8s:subfield(requests)=+k8s:subfield(ephemeral_storage_bytes)=+k8s:forbidden
 	// +k8s:customValidation # requests must not exceed limits
 	Resources *ResourceRequirements `protobuf:"bytes,6,opt,name=resources,proto3" json:"resources,omitempty"`
@@ -3900,7 +3902,7 @@ type Resources struct {
 	// ephemeral_storage_bytes caps total local node writes in bytes across the
 	// actor's rootfs upper and durable-dir volumes. 0 means unset.
 	//
-	// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+	// (-- FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602). --)
 	//
 	// +k8s:ifDisabled(EphemeralStorageLimit)=+k8s:forbidden
 	// +k8s:optional
@@ -4284,9 +4286,11 @@ type Container struct {
 	// sandbox. A limit of `0` leaves that resource unlimited. Per-container
 	// `requests` are forbidden because placement books actor-level resources.
 	//
+	// (-- FORK-ONLY(substrate-rl): ephemeral_storage_bytes is actor-level only
+	// (substrate#3602). --)
+	//
 	// +k8s:optional
 	// +k8s:subfield(requests)=+k8s:forbidden
-	// FORK-ONLY(substrate-rl): ephemeral_storage_bytes is actor-level only (substrate#3602).
 	// +k8s:subfield(limits)=+k8s:subfield(ephemeral_storage_bytes)=+k8s:forbidden
 	Resources     *ResourceRequirements `protobuf:"bytes,9,opt,name=resources,proto3" json:"resources,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -5002,7 +5006,7 @@ type DurableDirVolumeSource struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// size_limit_bytes caps this durable-dir volume in bytes. 0 means unset.
 	//
-	// FORK-ONLY(substrate-rl): per-volume durableDir limit (substrate#3602).
+	// (-- FORK-ONLY(substrate-rl): per-volume durableDir limit (substrate#3602). --)
 	//
 	// +k8s:ifDisabled(EphemeralStorageLimit)=+k8s:forbidden
 	// +k8s:optional

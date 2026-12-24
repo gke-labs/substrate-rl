@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -37,9 +38,10 @@ type quotaCall struct {
 }
 
 type fakeStorageQuota struct {
-	applyErr error
-	calls    []quotaCall
-	released []string
+	applyErr  error
+	onRelease func(actorUID string)
+	calls     []quotaCall
+	released  []string
 }
 
 func (f *fakeStorageQuota) ApplyDirectoryQuota(actorUID, slot string, dirs []string, limitBytes int64) error {
@@ -53,6 +55,9 @@ func (f *fakeStorageQuota) ApplyDirectoryQuota(actorUID, slot string, dirs []str
 }
 
 func (f *fakeStorageQuota) ReleaseActor(actorUID string) error {
+	if f.onRelease != nil {
+		f.onRelease(actorUID)
+	}
 	f.released = append(f.released, actorUID)
 	return nil
 }
@@ -183,5 +188,34 @@ func TestResetDirKeepingQuotaPreservesParentInode(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected empty dir after reset, got %d entries", len(entries))
+	}
+}
+
+func TestTeardownActorReleasesQuotaAfterRemovingRootfsUpper(t *testing.T) {
+	dirs := testActorDirs(t)
+	upper := rootfsUpperDir(dirs)
+	if err := os.MkdirAll(upper, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper, "blob"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var upperStatErr error
+	fq := &fakeStorageQuota{
+		onRelease: func(string) {
+			_, upperStatErr = os.Stat(upper)
+		},
+	}
+	svc := &AteWorkerService{storageQuota: fq}
+	const uid = "test-teardown-quota-order-nonexistent"
+	if err := svc.teardownActor(context.Background(), uid, dirs, nil); err != nil {
+		t.Fatalf("teardownActor: %v", err)
+	}
+	if len(fq.released) != 1 || fq.released[0] != uid {
+		t.Fatalf("released = %v, want [%s]", fq.released, uid)
+	}
+	if !errors.Is(upperStatErr, os.ErrNotExist) {
+		t.Fatalf("rootfs-upper stat during ReleaseActor = %v, want ErrNotExist", upperStatErr)
 	}
 }
