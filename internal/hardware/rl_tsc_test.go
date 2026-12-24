@@ -68,13 +68,14 @@ func TestMatchesCompatKVMTSC(t *testing.T) {
 		{"n4 to c4 rejected", "2300000khz", "2100000khz", false},
 		{"n2 to c3 allowed via tsc_catchup", "2699998khz", "2800256khz", true},
 		{"c3 to n2 rejected", "2800256khz", "2699998khz", false},
+		{"wider faster-to-slower gap allowed via tsc_catchup", "2100000khz", "2800256khz", true},
 		{"scalable worker restores non-scalable snapshot", "scalable", "2699998khz", true},
 		{"scalable worker restores scalable snapshot", "scalable", "scalable", true},
 		{"non-scalable worker rejects scalable snapshot", "2699998khz", "scalable", false},
 		{"scalable worker rejects malformed snapshot", "scalable", "bogus", false},
 		{"zero khz rejected", "0khz", "0khz", false},
 		{"leading zero rejected", "02300000khz", "2300000khz", false},
-		{"legacy mhz format rejected", "2700mhz", "2700mhz", false},
+		{"mhz unit rejected", "2700mhz", "2700mhz", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
