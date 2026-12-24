@@ -221,6 +221,10 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	if err != nil {
 		return err
 	}
+	cpuConfig, err := s.resolveCPUConfig(ctx, p.assetPaths)
+	if err != nil {
+		return err
+	}
 	vcpus, memMiB, err := sizeGuestVM(p.size)
 	if err != nil {
 		return err
@@ -255,7 +259,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 		return err
 	}
 
-	fcProc, apiSocket, ac, err := s.bootColdFirecrackerVM(ctx, p, fcBin, kernel, image, vcpus, memMiB, disks)
+	fcProc, apiSocket, ac, err := s.bootColdFirecrackerVM(ctx, p, fcBin, kernel, image, vcpus, memMiB, cpuConfig, disks)
 	if err != nil {
 		return err
 	}
@@ -296,12 +300,9 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 	p actorBootParams,
 	fcBin, kernel, image string,
 	vcpus, memMiB int,
+	cpuConfig json.RawMessage,
 	disks *actorDisks,
 ) (_ *child.Process, _ string, _ *kata.AgentClient, retErr error) {
-	cpuConfig, err := s.resolveCPUConfig(ctx, p.assetPaths)
-	if err != nil {
-		return nil, "", nil, err
-	}
 	leaf, err := cgroup.OpenActorLeaf(p.actorUID, p.size.MilliCPU, p.size.CPUWeight(), s.leafMemoryHigh(p.size.MemoryBytes))
 	if err != nil {
 		return nil, "", nil, err

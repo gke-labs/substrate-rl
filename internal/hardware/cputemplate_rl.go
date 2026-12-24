@@ -42,6 +42,10 @@ const (
 
 	maxCPUTemplateMapBytes   = 1 << 20 // 1 MiB
 	maxCPUTemplateProfileLen = 64
+
+	// maxFirecrackerCPUConfigBytes matches Firecracker's default
+	// HTTP_MAX_PAYLOAD_SIZE (50 KiB) for PUT /cpu-config requests.
+	maxFirecrackerCPUConfigBytes = 51200
 )
 
 // ErrInvalidCPUTemplateMap indicates that a cpu-template-map asset is not
@@ -107,6 +111,14 @@ func ParseCPUTemplateMap(data []byte) (CPUTemplateMap, error) {
 			if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 				return nil, fmt.Errorf("%w: vendor %q model %q must be a JSON object", ErrInvalidCPUTemplateMap, vendor, model)
 			}
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, raw); err != nil {
+				return nil, fmt.Errorf("%w: vendor %q model %q: %w", ErrInvalidCPUTemplateMap, vendor, model, err)
+			}
+			if compact.Len() > maxFirecrackerCPUConfigBytes {
+				return nil, fmt.Errorf("%w: vendor %q model %q compacted payload size %d exceeds %d bytes", ErrInvalidCPUTemplateMap, vendor, model, compact.Len(), maxFirecrackerCPUConfigBytes)
+			}
+			entry.Models[model] = json.RawMessage(compact.Bytes())
 		}
 	}
 	return m, nil
@@ -155,9 +167,5 @@ func LookupCPUTemplate(path, vendor, model string) (profile string, cpuConfig js
 	if !ok {
 		return "", nil, false, nil
 	}
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, cfg); err != nil {
-		return "", nil, false, fmt.Errorf("%w: vendor %q model %q: %w", ErrInvalidCPUTemplateMap, vendor, model, err)
-	}
-	return entry.Profile, json.RawMessage(compact.Bytes()), true, nil
+	return entry.Profile, cfg, true, nil
 }

@@ -37,11 +37,16 @@ const (
 )
 
 func kvmIoctl(fd int, req, arg uintptr) (int, error) {
-	r1, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), req, arg)
-	if errno != 0 {
-		return 0, errno
+	for {
+		r1, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), req, arg)
+		if errno == unix.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return 0, errno
+		}
+		return int(r1), nil
 	}
-	return int(r1), nil
 }
 
 // ProbeKVMTSC queries /dev/kvm for KVM_CAP_TSC_CONTROL and, when hardware TSC

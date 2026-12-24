@@ -38,7 +38,7 @@ func (s *workerSandboxSyncer) microVMCPUModel(ctx context.Context, v hashedVersi
 	if !ok {
 		return model, nil
 	}
-	if _, hasFC := v.rec.Assets[firecrackerAssetName]; !hasFC {
+	if !isFirecrackerRuntime(v.rec) {
 		return "", fmt.Errorf("%w: %q asset is only supported for Firecracker microVM bundles", errPermanent, hardware.AssetCPUTemplateMap)
 	}
 	digest := entry.SHA256

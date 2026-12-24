@@ -17,8 +17,10 @@ package hardware
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -108,5 +110,47 @@ func TestParseCPUTemplateMapErrors(t *testing.T) {
 				t.Fatalf("ParseCPUTemplateMap(%s) err = %v, want ErrInvalidCPUTemplateMap", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestParseCPUTemplateMapModelPayloadBounds(t *testing.T) {
+	// Empty object (baseline host) and arbitrary top-level keys remain valid;
+	// Firecracker owns /cpu-config schema key enforcement.
+	valid, err := ParseCPUTemplateMap([]byte(`{
+		"GenuineIntel": {
+			"profile": "intel-t2",
+			"models": {
+				"6:63": {},
+				"6:207": {"future_firecracker_field": []}
+			}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("ParseCPUTemplateMap(empty/arbitrary keys): %v", err)
+	}
+	if string(valid["GenuineIntel"].Models["6:63"]) != "{}" {
+		t.Fatalf("baseline model payload = %q, want {}", string(valid["GenuineIntel"].Models["6:63"]))
+	}
+
+	// Compacted payload at exactly maxFirecrackerCPUConfigBytes (with extra
+	// pretty-printing whitespace in the input) is accepted.
+	const prefix = `{"k":"`
+	const suffix = `"}`
+	exactValueLen := maxFirecrackerCPUConfigBytes - len(prefix) - len(suffix)
+	exactPayload := fmt.Sprintf("  %s%s%s  ", prefix, strings.Repeat("a", exactValueLen), suffix)
+	exactDoc := fmt.Sprintf(`{"GenuineIntel":{"profile":"intel-t2","models":{"6:207":%s}}}`, exactPayload)
+	m, err := ParseCPUTemplateMap([]byte(exactDoc))
+	if err != nil {
+		t.Fatalf("ParseCPUTemplateMap(exact 50 KiB compacted): %v", err)
+	}
+	if got := len(m["GenuineIntel"].Models["6:207"]); got != maxFirecrackerCPUConfigBytes {
+		t.Fatalf("compacted payload len = %d, want %d", got, maxFirecrackerCPUConfigBytes)
+	}
+
+	// One byte over maxFirecrackerCPUConfigBytes fails with ErrInvalidCPUTemplateMap.
+	overPayload := fmt.Sprintf(`%s%s%s`, prefix, strings.Repeat("a", exactValueLen+1), suffix)
+	overDoc := fmt.Sprintf(`{"GenuineIntel":{"profile":"intel-t2","models":{"6:207":%s}}}`, overPayload)
+	if _, err := ParseCPUTemplateMap([]byte(overDoc)); !errors.Is(err, ErrInvalidCPUTemplateMap) {
+		t.Fatalf("ParseCPUTemplateMap(50 KiB + 1) err = %v, want ErrInvalidCPUTemplateMap", err)
 	}
 }
