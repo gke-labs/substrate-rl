@@ -397,11 +397,12 @@ func (img *erofsImage) walkChildren(rel string, dirents []erofsDirentItem, out *
 }
 
 // FORK-ONLY(substrate-rl): readFile resolves rel inside an EROFS image (following
-// symlinks confined to the image root, up to 40 hops) and returns the regular
-// file's contents bounded by maxBytes.
+// symlinks confined to the image root, up to 40 hops and 256 total path lookup
+// steps) and returns the regular file's contents bounded by maxBytes.
 func (img *erofsImage) readFile(rel string, maxBytes uint64) ([]byte, error) {
 	const (
 		maxSymlinkHops = 40
+		maxPathSteps   = 256
 		maxSymlinkSize = 4096
 		maxDirSize     = 4 << 20
 	)
@@ -412,8 +413,13 @@ func (img *erofsImage) readFile(rel string, maxBytes uint64) ([]byte, error) {
 	parts := strings.Split(rel, "/")
 	stack := []erofsReadInode{rootInode}
 	hops := 0
+	steps := 0
 
 	for len(parts) > 0 {
+		steps++
+		if steps > maxPathSteps {
+			return nil, fmt.Errorf("too many path lookup steps resolving %q", rel)
+		}
 		comp := parts[0]
 		parts = parts[1:]
 		if comp == "" || comp == "." {
@@ -463,6 +469,9 @@ func (img *erofsImage) readFile(rel string, maxBytes uint64) ([]byte, error) {
 				return nil, err
 			}
 			target := string(targetBytes)
+			if target == "" {
+				return nil, fs.ErrNotExist
+			}
 			if strings.HasPrefix(target, "/") {
 				stack = stack[:1]
 				target = strings.TrimLeft(target, "/")

@@ -139,27 +139,15 @@ func parseCgroupMemoryLimitFiles(v2Path, v1Path string) int64 {
 // Combined L1+L2 cache bytes are clamped to maxCacheBytes (when > 0) and to
 // 40% of containerLimitBytes (when > 0) so Go GC never OOMKills at container limit.
 func computeMemoryBudget(containerLimitBytes, chunkCacheBytes, windowCacheBytes, maxCacheBytes int64) (chunkBytes, windowBytes, goMemLimit int64) {
-	if chunkCacheBytes < 0 {
-		chunkCacheBytes = 0
-	}
-	if windowCacheBytes < 0 {
-		windowCacheBytes = 0
-	}
 	effectiveCacheCap := maxCacheBytes
 	if containerLimitBytes > 0 {
-		goMemLimit = (containerLimitBytes * 65) / 100
-		safeCacheCap := (containerLimitBytes * 40) / 100
+		goMemLimit = mulDivInt64(containerLimitBytes, 65, 100)
+		safeCacheCap := mulDivInt64(containerLimitBytes, 40, 100)
 		if effectiveCacheCap <= 0 || safeCacheCap < effectiveCacheCap {
 			effectiveCacheCap = safeCacheCap
 		}
 	}
-	chunkBytes = chunkCacheBytes
-	windowBytes = windowCacheBytes
-	if effectiveCacheCap > 0 && chunkBytes+windowBytes > effectiveCacheCap {
-		total := chunkBytes + windowBytes
-		chunkBytes = (chunkBytes * effectiveCacheCap) / total
-		windowBytes = effectiveCacheCap - chunkBytes
-	}
+	chunkBytes, windowBytes = scaleCacheBudgets(chunkCacheBytes, windowCacheBytes, effectiveCacheCap)
 	return chunkBytes, windowBytes, goMemLimit
 }
 
@@ -261,7 +249,7 @@ func main() {
 			slog.Error("failed to read --proxy-auth-token-file", slog.Any("err", err))
 			os.Exit(1)
 		}
-		runRangeProxy(*proxyListen, *proxyCacheMiB, strings.TrimSpace(*warmupRegistry), allowed, tok, *allowAmbientGCEAuth, *proxyTLSCertFile, *proxyTLSKeyFile)
+		runRangeProxy(*proxyListen, *proxyCacheMiB, *maxMemoryMiB, strings.TrimSpace(*warmupRegistry), allowed, tok, *allowAmbientGCEAuth, *proxyTLSCertFile, *proxyTLSKeyFile)
 		return
 	}
 
@@ -426,7 +414,15 @@ func main() {
 	}
 }
 
-func runRangeProxy(listenAddr string, cacheMiB int64, warmupHost string, allowedHosts []string, proxyAuthToken string, allowAmbientGCE bool, tlsCert, tlsKey string) {
+func runRangeProxy(listenAddr string, cacheMiB, maxMemoryMiB int64, warmupHost string, allowedHosts []string, proxyAuthToken string, allowAmbientGCE bool, tlsCert, tlsKey string) {
+	containerMemLimit := maxMemoryMiB << 20
+	if containerMemLimit <= 0 {
+		containerMemLimit = detectCgroupMemoryLimit()
+	}
+	effProxyCacheBytes, _, softMemLimit := computeMemoryBudget(containerMemLimit, cacheMiB<<20, 0, 0)
+	if softMemLimit > 0 && os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(softMemLimit)
+	}
 	store := newBlobStoreWithOptions(BlobStoreOptions{
 		ChunkCacheBytes:     16 << 20,
 		WindowCacheBytes:    16 << 20,
@@ -440,7 +436,7 @@ func runRangeProxy(listenAddr string, cacheMiB int64, warmupHost string, allowed
 		}()
 	}
 	proxy := newRangeCacheProxy(store, rangeProxyOptions{
-		CacheBytes:     cacheMiB << 20,
+		CacheBytes:     effProxyCacheBytes,
 		AllowedHosts:   allowedHosts,
 		ProxyAuthToken: proxyAuthToken,
 	})

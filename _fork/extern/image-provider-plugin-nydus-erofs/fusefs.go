@@ -53,7 +53,7 @@ func newEROFSRoot(store *BlobStore) *erofsRoot {
 }
 
 func (r *erofsRoot) Register(img *RAFSImage) string {
-	name := img.DigestHex + ".erofs"
+	name := img.fName()
 	r.mu.Lock()
 	r.images[name] = img
 	r.mu.Unlock()

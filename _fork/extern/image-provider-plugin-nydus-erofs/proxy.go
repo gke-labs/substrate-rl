@@ -256,19 +256,29 @@ func (p *rangeCacheProxy) recordAuthOK(key string) {
 }
 
 // verifyCallerAccess checks caller authorization against upstream using HEAD
-// with only the caller's own Authorization header (never ambient credentials).
-func (p *rangeCacheProxy) verifyCallerAccess(ctx context.Context, authKey, upURL, callerAuth string) (int, error) {
+// with the same credential mode as the miss path (the caller's own Authorization
+// header, or ambient GCE auth only for trusted cluster callers with empty
+// callerAuth when --allow-ambient-gce-auth is explicitly enabled).
+func (p *rangeCacheProxy) verifyCallerAccess(ctx context.Context, authKey, upstreamHost, upURL, callerAuth string) (int, error) {
 	if p.isAuthCached(authKey) {
 		return http.StatusOK, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, upURL, nil)
-	if err != nil {
-		return http.StatusBadGateway, err
+	var (
+		resp *http.Response
+		err  error
+	)
+	if callerAuth != "" || p.proxyAuthToken == "" {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodHead, upURL, nil)
+		if rerr != nil {
+			return http.StatusBadGateway, rerr
+		}
+		if callerAuth != "" {
+			req.Header.Set("Authorization", callerAuth)
+		}
+		resp, err = p.store.httpClient.Do(req)
+	} else {
+		resp, err = p.store.doAuthHeadRequestWithAuth(ctx, upstreamHost, upURL, "", nil)
 	}
-	if callerAuth != "" {
-		req.Header.Set("Authorization", callerAuth)
-	}
-	resp, err := p.store.httpClient.Do(req)
 	if err != nil {
 		return http.StatusBadGateway, err
 	}
@@ -334,7 +344,7 @@ func (p *rangeCacheProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// even when proxyAuthToken is set and callerAuth is empty, so tenants sharing
 	// the cluster proxy token cannot read another tenant's private cached blobs.
 	if data, hit := p.cache.Get(cacheKey); hit {
-		code, verr := p.verifyCallerAccess(r.Context(), authKey, upURL, callerAuth)
+		code, verr := p.verifyCallerAccess(r.Context(), authKey, upstreamHost, upURL, callerAuth)
 		if verr != nil {
 			http.Error(w, verr.Error(), code)
 			return
@@ -355,7 +365,7 @@ func (p *rangeCacheProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ch := p.sf.DoChan(sfKey, func() (any, error) {
 		if data, hit := p.cache.Get(cacheKey); hit {
 			fctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			code, verr := p.verifyCallerAccess(fctx, authKey, upURL, callerAuth)
+			code, verr := p.verifyCallerAccess(fctx, authKey, upstreamHost, upURL, callerAuth)
 			cancel()
 			if verr != nil {
 				return nil, &proxyUpstreamError{statusCode: code, err: verr}

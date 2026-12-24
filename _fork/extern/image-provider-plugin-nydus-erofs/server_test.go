@@ -183,14 +183,15 @@ func TestServerPrepareReleaseReconcileRefreshAndCorruptCacheRecovery(t *testing.
 	srv := newNydusEROFSServer(store, root, mountDir, cacheDir)
 
 	ref := imgData.host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+	scopeKey := imageScopeKey(imgData.host, imgData.repo, imgData.manifestHex)
 
 	// 1. Corrupt cached bootPath must be deleted and re-downloaded cleanly.
 	bootsDir := filepath.Join(cacheDir, "boots")
 	if err := os.MkdirAll(bootsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	bootPath := filepath.Join(bootsDir, imgData.manifestHex+".boot")
-	cfgPath := filepath.Join(bootsDir, imgData.manifestHex+".config.json")
+	bootPath := filepath.Join(bootsDir, scopeKey+".boot")
+	cfgPath := filepath.Join(bootsDir, scopeKey+".config.json")
 	if err := os.WriteFile(bootPath, []byte("corrupt-boot"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +236,7 @@ func TestServerPrepareReleaseReconcileRefreshAndCorruptCacheRecovery(t *testing.
 	}); err != nil {
 		t.Fatalf("PrepareImage(tagRef): %v", err)
 	}
-	registered, ok := root.Get(imgData.manifestHex + ".erofs")
+	registered, ok := root.Get(scopeKey + ".erofs")
 	if !ok {
 		t.Fatal("image missing from FUSE root")
 	}
@@ -280,7 +281,7 @@ func TestServerPrepareReleaseReconcileRefreshAndCorruptCacheRecovery(t *testing.
 	if err != nil || refResp.GetAuthRefresh() != imageprovider.AuthRefresh_AUTH_REFRESH_REQUIRED {
 		t.Fatalf("RefreshAuth(lease-1) = %v, %v", refResp, err)
 	}
-	if got := store.auth.AuthHeaderForDigest(context.Background(), imgData.manifestHex, imgData.host, false); got != "Bearer tok-refreshed" {
+	if got := store.auth.AuthHeaderForDigest(context.Background(), scopeKey, imgData.host, false); got != "Bearer tok-refreshed" {
 		t.Fatalf("refreshed auth = %q, want Bearer tok-refreshed", got)
 	}
 
@@ -288,13 +289,13 @@ func TestServerPrepareReleaseReconcileRefreshAndCorruptCacheRecovery(t *testing.
 	if _, err := srv.ReleaseImage(context.Background(), &imageprovider.ReleaseImageRequest{LeaseId: "lease-1"}); err != nil {
 		t.Fatalf("ReleaseImage(lease-1): %v", err)
 	}
-	if _, ok := root.Get(imgData.manifestHex + ".erofs"); !ok {
+	if _, ok := root.Get(scopeKey + ".erofs"); !ok {
 		t.Fatal("image evicted while lease-2 is still active")
 	}
 	if _, err := srv.ReleaseImage(context.Background(), &imageprovider.ReleaseImageRequest{LeaseId: "lease-2"}); err != nil {
 		t.Fatalf("ReleaseImage(lease-2): %v", err)
 	}
-	if _, ok := root.Get(imgData.manifestHex + ".erofs"); ok {
+	if _, ok := root.Get(scopeKey + ".erofs"); ok {
 		t.Fatal("image still registered in FUSE root after last lease released")
 	}
 	if _, err := registered.BootFile.ReadAt(sbBuf, 1024); err == nil {
@@ -315,7 +316,7 @@ func TestServerPrepareReleaseReconcileRefreshAndCorruptCacheRecovery(t *testing.
 	if _, err := srv.ReconcileImages(context.Background(), &imageprovider.ReconcileImagesRequest{}); err != nil {
 		t.Fatalf("ReconcileImages(empty): %v", err)
 	}
-	if _, ok := root.Get(imgData.manifestHex + ".erofs"); ok {
+	if _, ok := root.Get(scopeKey + ".erofs"); ok {
 		t.Fatal("image still registered after ReconcileImages(empty)")
 	}
 	if _, err := os.Stat(bootPath); !os.IsNotExist(err) {
@@ -623,7 +624,7 @@ func TestInFlightPreparePinnedAgainstReconcile(t *testing.T) {
 		t.Fatalf("ReconcileImages: %v", err)
 	}
 	srv.mu.RLock()
-	stillPresent := srv.byKey[prep.digestHex] == prep
+	stillPresent := srv.byKey[prep.cacheKey] == prep
 	srv.mu.RUnlock()
 	if !stillPresent {
 		t.Fatal("ReconcileImages evicted an in-flight pinned prepare before lease registration")
@@ -635,7 +636,7 @@ func TestInFlightPreparePinnedAgainstReconcile(t *testing.T) {
 	// Once unpinned with 0 leases, the entry is cleaned up immediately so failed prepares do not leak.
 	unpin()
 	srv.mu.RLock()
-	_, exists := srv.byKey[prep.digestHex]
+	_, exists := srv.byKey[prep.cacheKey]
 	srv.mu.RUnlock()
 	if exists {
 		t.Fatal("unpinned prepare with 0 leases was not cleaned up")
@@ -644,11 +645,12 @@ func TestInFlightPreparePinnedAgainstReconcile(t *testing.T) {
 
 func TestMultiImageChurnBoundedMemory(t *testing.T) {
 	// Regression test for C9 4 GiB OOMKill under multi-image SWE-RL churn:
-	// Churn 30 unique images with distinct compressed blobs through a tightly
-	// bounded 2 MiB combined L1+L2 cache, verifying strict cache byte caps,
-	// zero cap>len slice slack, and bounded in-memory image metadata.
+	// Churn 64 unique images with distinct compressed blobs through a tightly
+	// bounded 1 MiB combined L1+L2 cache (8 KiB per shard so 4 KiB chunks are
+	// cached and evicted), verifying strict cache byte caps, zero cap>len slice
+	// slack, and bounded in-memory image metadata.
 	const (
-		maxCacheBytes   = 256 * 1024 // 256 KiB combined across chunk + window caches
+		maxCacheBytes   = 1 << 20 // 1 MiB combined across chunk + window caches
 		numImages       = 64
 		chunkPlainBytes = 4096
 	)
@@ -794,7 +796,7 @@ func TestMultiImageChurnBoundedMemory(t *testing.T) {
 		}
 		activeLeases = append(activeLeases, leaseID)
 
-		rafs, ok := root.Get(img.manifestHex + ".erofs")
+		rafs, ok := root.Get(imageScopeKey(host, "swe/repo", img.manifestHex) + ".erofs")
 		if !ok {
 			t.Fatalf("image %d missing from FUSE root", i)
 		}
@@ -815,6 +817,9 @@ func TestMultiImageChurnBoundedMemory(t *testing.T) {
 		if got := store.chunkCache.Bytes() + store.windowCache.Bytes(); got > maxCacheBytes {
 			t.Fatalf("iter %d: combined cache bytes %d exceeded MaxCacheBytes %d", i, got, maxCacheBytes)
 		}
+	}
+	if store.chunkCache.Len() == 0 {
+		t.Fatal("expected chunkCache to store and evict chunks (Len() == 0)")
 	}
 
 	// Verify active images stayed bounded to activeWindow and cache stays strictly capped.
@@ -896,4 +901,151 @@ func TestMultiImageChurnBoundedMemory(t *testing.T) {
 	if got := detectCgroupMemoryLimitFrom(procCG, hostCG); got != 2<<30 {
 		t.Errorf("detectCgroupMemoryLimitFrom(pod slice 2GiB) = %d, want %d", got, int64(2<<30))
 	}
+}
+
+func TestPrepareImageScopedByHostAndRepo(t *testing.T) {
+	imgA := newTestOCIImage(t)
+	regA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok-a" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/tenant-a/app/manifests/sha256:" + imgA.manifestHex:
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgA.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(imgA.manifestRaw)
+			}
+		case "/v2/tenant-a/app/blobs/sha256:" + imgA.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgA.configRaw)
+		case "/v2/tenant-a/app/blobs/sha256:" + imgA.bootTarHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgA.bootTarGz)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer regA.Close()
+
+	// Registry B returns 200 OK to HEAD for the same manifest digest, but fails GET (simulating a spoofed registry).
+	regB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer regB.Close()
+
+	hostA := strings.TrimPrefix(regA.URL, "http://")
+	hostB := strings.TrimPrefix(regB.URL, "http://")
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+
+	refA := hostA + "/tenant-a/app@sha256:" + imgA.manifestHex
+	respA, err := srv.PrepareImage(context.Background(), &imageprovider.PrepareImageRequest{
+		ImageRef: refA,
+		LeaseId:  "lease-a",
+		Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+		Auth:     &imageprovider.RegistryAuth{RegistryToken: "tok-a"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareImage(regA): %v", err)
+	}
+	wantKeyA := imageScopeKey(hostA, "tenant-a/app", imgA.manifestHex)
+	if !strings.HasSuffix(respA.GetErofsLayers().GetLayers()[0].GetPath(), "/"+wantKeyA+".erofs") {
+		t.Fatalf("unexpected EROFS path %q, want suffix /%s.erofs", respA.GetErofsLayers().GetLayers()[0].GetPath(), wantKeyA)
+	}
+
+	// Same digest on regB must NOT hit regA's s.byKey or disk cache entry.
+	refB := hostB + "/tenant-b/app@sha256:" + imgA.manifestHex
+	if _, err := srv.PrepareImage(context.Background(), &imageprovider.PrepareImageRequest{
+		ImageRef: refB,
+		LeaseId:  "lease-b",
+		Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+		Auth:     &imageprovider.RegistryAuth{RegistryToken: "tok-b"},
+	}); err == nil {
+		t.Fatal("PrepareImage(regB) unexpectedly reused regA's cached image for the same digest")
+	}
+
+	// Lease credentials for regA must not be returned for regB's scope key.
+	keyB := imageScopeKey(hostB, "tenant-b/app", imgA.manifestHex)
+	if got := store.auth.AuthHeaderForDigest(context.Background(), keyB, hostA, false); got != "" {
+		t.Fatalf("regB scopeKey received regA credentials %q", got)
+	}
+}
+
+func TestReconcileImagesConcurrentPrepareNoRace(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(imgData.manifestRaw)
+			}
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg.Close()
+	imgData.host = strings.TrimPrefix(reg.URL, "http://")
+	ref := imgData.host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			lid := fmt.Sprintf("lease-%d", i%4)
+			_, _ = srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+				ImageRef: ref,
+				LeaseId:  lid,
+				Form:     imageprovider.LayerForm_LAYER_FORM_EROFS,
+			})
+			_, _ = srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: lid})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			_, _ = srv.ReconcileImages(ctx, &imageprovider.ReconcileImagesRequest{
+				ActiveLeases: []*imageprovider.ActiveLease{
+					{
+						LeaseId:     "lease-0",
+						ImageRef:    ref,
+						ImageDigest: "sha256:" + imgData.manifestHex,
+						Form:        imageprovider.LayerForm_LAYER_FORM_EROFS,
+					},
+				},
+			})
+		}
+	}()
+	wg.Wait()
 }

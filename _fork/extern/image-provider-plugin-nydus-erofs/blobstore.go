@@ -28,6 +28,7 @@ import (
 	"hash/fnv"
 	"io"
 	"math"
+	"math/bits"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -177,11 +178,47 @@ func (c *shardedLRU) Put(key string, val []byte) {
 	}
 }
 
+// mulDivInt64 computes floor((val * num) / den) for non-negative val and
+// 0 <= num < den without int64 multiplication overflow.
+func mulDivInt64(val, num, den int64) int64 {
+	if val <= 0 || num <= 0 || den <= 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(uint64(val), uint64(num))
+	q, _ := bits.Div64(hi, lo, uint64(den))
+	return int64(q)
+}
+
+// scaleCacheBudgets clamps negative cache budgets to 0 and, when maxCap > 0 and
+// chunkCap+winCap exceeds maxCap, scales them proportionally without int64 overflow.
+func scaleCacheBudgets(chunkCap, winCap, maxCap int64) (int64, int64) {
+	if chunkCap < 0 {
+		chunkCap = 0
+	}
+	if winCap < 0 {
+		winCap = 0
+	}
+	if maxCap <= 0 {
+		return chunkCap, winCap
+	}
+	uChunk := uint64(chunkCap)
+	uWin := uint64(winCap)
+	uMax := uint64(maxCap)
+	total := uChunk + uWin
+	if total <= uMax || total == 0 {
+		return chunkCap, winCap
+	}
+	hi, lo := bits.Mul64(uChunk, uMax)
+	scaledChunk, _ := bits.Div64(hi, lo, total)
+	scaledWin := uMax - scaledChunk
+	return int64(scaledChunk), int64(scaledWin)
+}
+
 // readBoundedExact reads up to maxLen bytes from r, returning an error if r
 // yields more than maxLen bytes. The returned slice has exact capacity
 // (cap(out) == len(out)) to avoid io.ReadAll's slice-growth capacity slack.
 func readBoundedExact(r io.Reader, maxLen int64) ([]byte, error) {
-	if maxLen < 0 {
+	if maxLen < 0 || maxLen == math.MaxInt64 {
 		return nil, fmt.Errorf("invalid max length %d", maxLen)
 	}
 	var buf bytes.Buffer
@@ -610,15 +647,7 @@ func newBlobStoreWithOptions(opts BlobStoreOptions) *BlobStore {
 		}
 	}
 	slices.Sort(urls)
-	chunkCap := opts.ChunkCacheBytes
-	winCap := opts.WindowCacheBytes
-	if opts.MaxCacheBytes > 0 && chunkCap+winCap > opts.MaxCacheBytes {
-		total := chunkCap + winCap
-		if total > 0 {
-			chunkCap = (chunkCap * opts.MaxCacheBytes) / total
-			winCap = opts.MaxCacheBytes - chunkCap
-		}
-	}
+	chunkCap, winCap := scaleCacheBudgets(opts.ChunkCacheBytes, opts.WindowCacheBytes, opts.MaxCacheBytes)
 	decompConcurrency := runtime.GOMAXPROCS(0) * 2
 	if decompConcurrency < 4 {
 		decompConcurrency = 4
@@ -1031,7 +1060,8 @@ func (s *BlobStore) getChunk(ctx context.Context, img *RAFSImage, dev *RAFSDevic
 	}
 	s.chunkMisses.Add(1)
 
-	sfKey := fmt.Sprintf("%s|%s|%s|%d|%d", img.DigestHex, dev.BlobID, ckey, ch.CompOff, ch.CompSize)
+	imgKey := img.scopeKey()
+	sfKey := fmt.Sprintf("%s|%s|%s|%d|%d", imgKey, dev.BlobID, ckey, ch.CompOff, ch.CompSize)
 	resCh := s.chunkSF.DoChan(sfKey, func() (any, error) {
 		if data, ok := s.chunkCache.Get(ckey); ok && uint32(len(data)) == ch.UncompSize {
 			return data, nil
@@ -1039,7 +1069,7 @@ func (s *BlobStore) getChunk(ctx context.Context, img *RAFSImage, dev *RAFSDevic
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 		defer cancel()
 
-		raw, err := s.readCompressedBytes(fetchCtx, img.DigestHex, img.RepoHost, img.RepoPath, dev, ch.CompOff, ch.CompSize)
+		raw, err := s.readCompressedBytes(fetchCtx, imgKey, img.RepoHost, img.RepoPath, dev, ch.CompOff, ch.CompSize)
 		if err != nil {
 			return nil, err
 		}

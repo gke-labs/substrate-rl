@@ -49,6 +49,7 @@ const (
 )
 
 type preparedImage struct {
+	cacheKey   string // imageScopeKey(host, repoPath, digestHex)
 	digest     string // "sha256:<hex>"
 	digestHex  string
 	configJSON []byte
@@ -58,6 +59,7 @@ type preparedImage struct {
 
 type leaseRecord struct {
 	imageRef  string
+	cacheKey  string
 	digestHex string
 	form      imageprovider.LayerForm
 	explicit  bool
@@ -76,11 +78,11 @@ type nydusEROFSServer struct {
 	prepSF        singleflight.Group
 
 	mu             sync.RWMutex
-	byKey          map[string]*preparedImage // digestHex -> *preparedImage
-	notNydus       map[string]struct{}       // digestHex -> known non-Nydus OCI image
+	byKey          map[string]*preparedImage // cacheKey -> *preparedImage
+	notNydus       map[string]struct{}       // cacheKey -> known non-Nydus OCI image
 	leases         map[string]leaseRecord    // leaseID -> leaseRecord
-	digestRefCount map[string]int            // digestHex -> active lease count
-	inFlightPrep   map[string]int            // digestHex -> active PrepareImage pins before lease registration
+	digestRefCount map[string]int            // cacheKey -> active lease count
+	inFlightPrep   map[string]int            // cacheKey -> active PrepareImage pins before lease registration
 	leaseChangeCh  chan struct{}             // closed & recreated whenever leases change
 }
 
@@ -111,26 +113,26 @@ func (s *nydusEROFSServer) TotalMetaBytes() int64 {
 	return total
 }
 
-func (s *nydusEROFSServer) pinDigest(digestHex string) func() {
-	if digestHex == "" {
+func (s *nydusEROFSServer) pinDigest(cacheKey string) func() {
+	if cacheKey == "" {
 		return func() {}
 	}
 	s.mu.Lock()
-	s.inFlightPrep[digestHex]++
+	s.inFlightPrep[cacheKey]++
 	s.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			var evictedRAFS *RAFSImage
-			var evictedDigest string
+			var evictedKey string
 			s.mu.Lock()
-			s.inFlightPrep[digestHex]--
-			if s.inFlightPrep[digestHex] <= 0 {
-				delete(s.inFlightPrep, digestHex)
-				if s.digestRefCount[digestHex] <= 0 {
-					if _, has := s.byKey[digestHex]; has {
-						evictedDigest = digestHex
-						evictedRAFS = s.evictDigestLocked(digestHex)
+			s.inFlightPrep[cacheKey]--
+			if s.inFlightPrep[cacheKey] <= 0 {
+				delete(s.inFlightPrep, cacheKey)
+				if s.digestRefCount[cacheKey] <= 0 {
+					if _, has := s.byKey[cacheKey]; has {
+						evictedKey = cacheKey
+						evictedRAFS = s.evictDigestLocked(cacheKey)
 					}
 				}
 			}
@@ -138,10 +140,32 @@ func (s *nydusEROFSServer) pinDigest(digestHex string) func() {
 			if evictedRAFS != nil {
 				_ = evictedRAFS.Close()
 			}
-			if evictedDigest != "" {
-				s.removeBootCacheFiles(evictedDigest)
+			if evictedKey != "" {
+				s.removeBootCacheFiles(evictedKey)
 			}
 		})
+	}
+}
+
+func (s *nydusEROFSServer) evictIfUnused(cacheKey string) {
+	if cacheKey == "" {
+		return
+	}
+	var evictedRAFS *RAFSImage
+	var evictedKey string
+	s.mu.Lock()
+	if s.digestRefCount[cacheKey] <= 0 && s.inFlightPrep[cacheKey] <= 0 {
+		if _, has := s.byKey[cacheKey]; has {
+			evictedKey = cacheKey
+			evictedRAFS = s.evictDigestLocked(cacheKey)
+		}
+	}
+	s.mu.Unlock()
+	if evictedRAFS != nil {
+		_ = evictedRAFS.Close()
+	}
+	if evictedKey != "" {
+		s.removeBootCacheFiles(evictedKey)
 	}
 }
 
@@ -281,12 +305,16 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 	if err != nil {
 		return nil, "", nil, status.Errorf(codes.InvalidArgument, "%v", err)
 	}
+	cacheKey := ""
+	if digestHex != "" {
+		cacheKey = imageScopeKey(host, repoPath, digestHex)
+	}
 
-	// Pin digest refs up front so concurrent ReleaseImage/ReconcileImages
+	// Pin scoped keys up front so concurrent ReleaseImage/ReconcileImages
 	// cannot evict a cached or newly prepared entry before lease registration.
 	unpin := func() {}
-	if digestHex != "" {
-		unpin = s.pinDigest(digestHex)
+	if cacheKey != "" {
+		unpin = s.pinDigest(cacheKey)
 	}
 	keepPin := false
 	defer func() {
@@ -295,10 +323,10 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 		}
 	}()
 
-	if digestHex != "" {
+	if cacheKey != "" {
 		s.mu.RLock()
-		p, ok := s.byKey[digestHex]
-		_, nope := s.notNydus[digestHex]
+		p, ok := s.byKey[cacheKey]
+		_, nope := s.notNydus[cacheKey]
 		s.mu.RUnlock()
 		if ok {
 			if verr := s.verifyManifestAccess(ctx, imageRef, host, repoPath, reference, explicitAuth); verr != nil {
@@ -316,16 +344,16 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 	}
 
 	sfKey := imageRef
-	if digestHex != "" {
-		sfKey = digestHex
+	if cacheKey != "" {
+		sfKey = cacheKey
 	}
 	sfKey += "|" + hashAuthHeader(explicitAuth)
 
 	ch := s.prepSF.DoChan(sfKey, func() (any, error) {
-		if digestHex != "" {
+		if cacheKey != "" {
 			s.mu.RLock()
-			p, ok := s.byKey[digestHex]
-			_, nope := s.notNydus[digestHex]
+			p, ok := s.byKey[cacheKey]
+			_, nope := s.notNydus[cacheKey]
 			s.mu.RUnlock()
 			if ok {
 				fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
@@ -351,9 +379,9 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 		defer cancel()
 		p, lerr := s.loadOrFetch(fetchCtx, imageRef, host, repoPath, reference, digestHex, explicitAuth)
-		if errors.Is(lerr, errNotNydusImage) && digestHex != "" {
+		if errors.Is(lerr, errNotNydusImage) && cacheKey != "" {
 			s.mu.Lock()
-			s.recordNotNydusLocked(digestHex)
+			s.recordNotNydusLocked(cacheKey)
 			s.mu.Unlock()
 		}
 		return p, lerr
@@ -362,6 +390,15 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 	select {
 	case res = <-ch:
 	case <-ctx.Done():
+		// If our detached loadOrFetch finishes after we unpin with no remaining
+		// active leases or in-flight callers, evict it so it does not linger.
+		go func() {
+			if r := <-ch; r.Err == nil {
+				if p, ok := r.Val.(*preparedImage); ok && p != nil {
+					s.evictIfUnused(p.cacheKey)
+				}
+			}
+		}()
 		return nil, "", nil, status.FromContextError(ctx.Err()).Err()
 	}
 	if res.Err != nil {
@@ -371,8 +408,8 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 		return nil, "", nil, res.Err
 	}
 	p := res.Val.(*preparedImage)
-	if digestHex == "" {
-		unpin = s.pinDigest(p.digestHex)
+	if cacheKey == "" {
+		unpin = s.pinDigest(p.cacheKey)
 	}
 	keepPin = true
 	return p, host, unpin, nil
@@ -384,11 +421,12 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 		return nil, err
 	}
 
-	// Fast path: already cached on disk from a previous run.
+	// Fast path: already cached on disk from a previous run for this (host, repoPath, digest).
 	// Always verify caller access via upstream manifest HEAD before serving cached files.
 	if digestHex != "" {
-		bootPath := filepath.Join(bootsDir, digestHex+".boot")
-		cfgPath := filepath.Join(bootsDir, digestHex+".config.json")
+		cacheKey := imageScopeKey(host, repoPath, digestHex)
+		bootPath := filepath.Join(bootsDir, cacheKey+".boot")
+		cfgPath := filepath.Join(bootsDir, cacheKey+".config.json")
 		if cfgBytes, err := os.ReadFile(cfgPath); err == nil {
 			if _, err := os.Stat(bootPath); err == nil {
 				if verr := s.verifyManifestAccess(ctx, imageRef, host, repoPath, reference, explicitAuth); verr != nil {
@@ -397,7 +435,7 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 				rafs, perr := ParseRAFSv6Boot(bootPath, digestHex, imageRef, host, repoPath)
 				if perr == nil {
 					s.bootCacheHits.Add(1)
-					return s.registerPrepared(digestHex, cfgBytes, rafs), nil
+					return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), nil
 				}
 				// Remove corrupt cached files so the fallback download re-fetches cleanly.
 				_ = os.Remove(bootPath)
@@ -455,9 +493,11 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 		digestHex = computedHex
 	}
 
+	cacheKey := imageScopeKey(host, repoPath, digestHex)
+
 	// Re-check s.byKey after resolving a tag to its manifest digest.
 	s.mu.RLock()
-	if existing, ok := s.byKey[digestHex]; ok {
+	if existing, ok := s.byKey[cacheKey]; ok {
 		s.mu.RUnlock()
 		return existing, nil
 	}
@@ -491,8 +531,8 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 	// 2. Fetch config JSON and nydus-bootstrap tar.gz concurrently.
 	var (
 		cfgBytes []byte
-		bootPath = filepath.Join(bootsDir, digestHex+".boot")
-		cfgPath  = filepath.Join(bootsDir, digestHex+".config.json")
+		bootPath = filepath.Join(bootsDir, cacheKey+".boot")
+		cfgPath  = filepath.Join(bootsDir, cacheKey+".config.json")
 		wg       sync.WaitGroup
 		cfgErr   error
 		bootErr  error
@@ -567,25 +607,26 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 		_ = os.Remove(bootPath)
 		return nil, err
 	}
-	return s.registerPrepared(digestHex, cfgBytes, rafs), nil
+	return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), nil
 }
 
-func (s *nydusEROFSServer) registerPrepared(digestHex string, cfgBytes []byte, rafs *RAFSImage) *preparedImage {
+func (s *nydusEROFSServer) registerPrepared(cacheKey, digestHex string, cfgBytes []byte, rafs *RAFSImage) *preparedImage {
 	s.mu.Lock()
-	if existing, ok := s.byKey[digestHex]; ok {
+	if existing, ok := s.byKey[cacheKey]; ok {
 		s.mu.Unlock()
 		_ = rafs.Close()
 		return existing
 	}
 	fname := s.root.Register(rafs)
 	p := &preparedImage{
+		cacheKey:   cacheKey,
 		digest:     "sha256:" + digestHex,
 		digestHex:  digestHex,
 		configJSON: cfgBytes,
 		erofsPath:  filepath.Join(s.mountDir, fname),
 		rafs:       rafs,
 	}
-	s.byKey[digestHex] = p
+	s.byKey[cacheKey] = p
 	s.mu.Unlock()
 	return p
 }
@@ -744,7 +785,7 @@ func (s *nydusEROFSServer) PrepareImage(ctx context.Context, req *imageprovider.
 			s.mu.RUnlock()
 			return nil, status.Errorf(codes.AlreadyExists, "lease %q is already held for %q (form %v)", leaseID, existing.imageRef, existing.form)
 		}
-		if prep, ok := s.byKey[existing.digestHex]; ok {
+		if prep, ok := s.byKey[existing.cacheKey]; ok {
 			s.mu.RUnlock()
 			if err := checkRequiredEROFSDigests(req.GetRequiredErofsDigests(), prep.digest); err != nil {
 				return nil, err
@@ -789,7 +830,7 @@ func (s *nydusEROFSServer) PrepareImage(ctx context.Context, req *imageprovider.
 		}
 
 		s.mu.Lock()
-		if s.byKey[prep.digestHex] != prep {
+		if s.byKey[prep.cacheKey] != prep {
 			s.mu.Unlock()
 			unpin()
 			if attempt+1 == maxPrepareAttempts {
@@ -798,19 +839,20 @@ func (s *nydusEROFSServer) PrepareImage(ctx context.Context, req *imageprovider.
 			continue
 		}
 		if existing, ok := s.leases[leaseID]; ok {
-			if existing.imageRef != req.GetImageRef() || existing.form != req.GetForm() {
+			if existing.imageRef != req.GetImageRef() || existing.form != req.GetForm() || existing.cacheKey != prep.cacheKey {
 				s.mu.Unlock()
 				unpin()
-				return nil, status.Errorf(codes.AlreadyExists, "lease %q is already held for %q (form %v)", leaseID, existing.imageRef, existing.form)
+				return nil, status.Errorf(codes.AlreadyExists, "lease %q is already held for %q (digest sha256:%s, form %v)", leaseID, existing.imageRef, existing.digestHex, existing.form)
 			}
 		} else {
 			s.leases[leaseID] = leaseRecord{
 				imageRef:  req.GetImageRef(),
+				cacheKey:  prep.cacheKey,
 				digestHex: prep.digestHex,
 				form:      req.GetForm(),
 				explicit:  hasExplicit,
 			}
-			s.digestRefCount[prep.digestHex]++
+			s.digestRefCount[prep.cacheKey]++
 			s.notifyLeaseChangeLocked()
 		}
 		s.mu.Unlock()
@@ -818,7 +860,7 @@ func (s *nydusEROFSServer) PrepareImage(ctx context.Context, req *imageprovider.
 		break
 	}
 
-	s.store.auth.SetLeaseAuth(leaseID, prep.digestHex, host, req.GetAuth())
+	s.store.auth.SetLeaseAuth(leaseID, prep.cacheKey, host, req.GetAuth())
 
 	return &imageprovider.PrepareImageResponse{
 		ImageDigest:  prep.digest,
@@ -838,18 +880,18 @@ func (s *nydusEROFSServer) PrepareImage(ctx context.Context, req *imageprovider.
 	}, nil
 }
 
-func (s *nydusEROFSServer) removeBootCacheFiles(digestHex string) {
+func (s *nydusEROFSServer) removeBootCacheFiles(cacheKey string) {
 	bootsDir := filepath.Join(s.cacheDir, "boots")
-	_ = os.Remove(filepath.Join(bootsDir, digestHex+".boot"))
-	_ = os.Remove(filepath.Join(bootsDir, digestHex+".config.json"))
+	_ = os.Remove(filepath.Join(bootsDir, cacheKey+".boot"))
+	_ = os.Remove(filepath.Join(bootsDir, cacheKey+".config.json"))
 }
 
-func (s *nydusEROFSServer) evictDigestLocked(digestHex string) *RAFSImage {
-	delete(s.digestRefCount, digestHex)
-	delete(s.notNydus, digestHex)
-	s.root.Unregister(digestHex + ".erofs")
-	if p, ok := s.byKey[digestHex]; ok {
-		delete(s.byKey, digestHex)
+func (s *nydusEROFSServer) evictDigestLocked(cacheKey string) *RAFSImage {
+	delete(s.digestRefCount, cacheKey)
+	delete(s.notNydus, cacheKey)
+	s.root.Unregister(cacheKey + ".erofs")
+	if p, ok := s.byKey[cacheKey]; ok {
+		delete(s.byKey, cacheKey)
 		return p.rafs
 	}
 	return nil
@@ -862,7 +904,7 @@ func (s *nydusEROFSServer) ReleaseImage(_ context.Context, req *imageprovider.Re
 	}
 
 	var evictedRAFS *RAFSImage
-	var evictedDigest string
+	var evictedKey string
 
 	s.mu.Lock()
 	rec, ok := s.leases[leaseID]
@@ -876,10 +918,10 @@ func (s *nydusEROFSServer) ReleaseImage(_ context.Context, req *imageprovider.Re
 			return nil, status.Errorf(codes.InvalidArgument, "lease %q form mismatch: got %v want %v", leaseID, req.GetForm(), rec.form)
 		}
 		delete(s.leases, leaseID)
-		s.digestRefCount[rec.digestHex]--
-		if s.digestRefCount[rec.digestHex] <= 0 && s.inFlightPrep[rec.digestHex] <= 0 {
-			evictedDigest = rec.digestHex
-			evictedRAFS = s.evictDigestLocked(rec.digestHex)
+		s.digestRefCount[rec.cacheKey]--
+		if s.digestRefCount[rec.cacheKey] <= 0 && s.inFlightPrep[rec.cacheKey] <= 0 {
+			evictedKey = rec.cacheKey
+			evictedRAFS = s.evictDigestLocked(rec.cacheKey)
 		}
 		s.notifyLeaseChangeLocked()
 	}
@@ -889,8 +931,8 @@ func (s *nydusEROFSServer) ReleaseImage(_ context.Context, req *imageprovider.Re
 	if evictedRAFS != nil {
 		_ = evictedRAFS.Close()
 	}
-	if evictedDigest != "" {
-		s.removeBootCacheFiles(evictedDigest)
+	if evictedKey != "" {
+		s.removeBootCacheFiles(evictedKey)
 	}
 	return &imageprovider.ReleaseImageResponse{}, nil
 }
@@ -901,7 +943,7 @@ func (s *nydusEROFSServer) ReconcileImages(_ context.Context, req *imageprovider
 	activeLeaseIDs := make(map[string]struct{}, len(req.GetActiveLeases()))
 
 	var evictedRAFS []*RAFSImage
-	var evictedDigests []string
+	var evictedKeys []string
 
 	s.mu.Lock()
 	for _, l := range req.GetActiveLeases() {
@@ -913,39 +955,54 @@ func (s *nydusEROFSServer) ReconcileImages(_ context.Context, req *imageprovider
 			continue
 		}
 		explicit := false
+		cacheKey := hexDigest
+		if host, repoPath, _, _, perr := parseImageRef(l.GetImageRef()); perr == nil {
+			cacheKey = imageScopeKey(host, repoPath, hexDigest)
+		}
 		if prev, had := s.leases[l.GetLeaseId()]; had {
 			explicit = prev.explicit
+			if l.GetImageRef() == "" && prev.digestHex == hexDigest && prev.cacheKey != "" {
+				cacheKey = prev.cacheKey
+			}
 		}
 		newLeases[l.GetLeaseId()] = leaseRecord{
 			imageRef:  l.GetImageRef(),
+			cacheKey:  cacheKey,
 			digestHex: hexDigest,
 			form:      l.GetForm(),
 			explicit:  explicit,
 		}
-		newCounts[hexDigest]++
+		newCounts[cacheKey]++
 		activeLeaseIDs[l.GetLeaseId()] = struct{}{}
 	}
 
 	s.leases = newLeases
 	s.digestRefCount = newCounts
-	pinnedDigests := make(map[string]struct{}, len(s.inFlightPrep))
-	for digestHex, n := range s.inFlightPrep {
+	// Copy active and in-flight keys into an independent snapshot before
+	// unlocking s.mu so the orphan disk sweep never reads s.digestRefCount unlocked.
+	activeKeys := make(map[string]struct{}, len(newCounts)+len(s.inFlightPrep))
+	for k, n := range newCounts {
 		if n > 0 {
-			pinnedDigests[digestHex] = struct{}{}
+			activeKeys[k] = struct{}{}
 		}
 	}
-	for digestHex := range s.byKey {
-		if newCounts[digestHex] > 0 || s.inFlightPrep[digestHex] > 0 {
+	for k, n := range s.inFlightPrep {
+		if n > 0 {
+			activeKeys[k] = struct{}{}
+		}
+	}
+	for k := range s.byKey {
+		if _, keep := activeKeys[k]; keep {
 			continue
 		}
-		if rafs := s.evictDigestLocked(digestHex); rafs != nil {
+		if rafs := s.evictDigestLocked(k); rafs != nil {
 			evictedRAFS = append(evictedRAFS, rafs)
 		}
-		evictedDigests = append(evictedDigests, digestHex)
+		evictedKeys = append(evictedKeys, k)
 	}
-	for digestHex := range s.notNydus {
-		if newCounts[digestHex] == 0 && s.inFlightPrep[digestHex] == 0 {
-			delete(s.notNydus, digestHex)
+	for k := range s.notNydus {
+		if _, keep := activeKeys[k]; !keep {
+			delete(s.notNydus, k)
 		}
 	}
 	s.notifyLeaseChangeLocked()
@@ -955,24 +1012,24 @@ func (s *nydusEROFSServer) ReconcileImages(_ context.Context, req *imageprovider
 	for _, rafs := range evictedRAFS {
 		_ = rafs.Close()
 	}
-	for _, d := range evictedDigests {
-		s.removeBootCacheFiles(d)
+	for _, k := range evictedKeys {
+		s.removeBootCacheFiles(k)
 	}
 	// Also sweep any orphaned boot/config files on disk with no active lease or in-flight prepare.
 	bootsDir := filepath.Join(s.cacheDir, "boots")
 	if entries, err := os.ReadDir(bootsDir); err == nil {
 		for _, e := range entries {
 			name := e.Name()
-			var hexDigest string
+			var hexKey string
 			switch {
 			case strings.HasSuffix(name, ".boot"):
-				hexDigest = strings.TrimSuffix(name, ".boot")
+				hexKey = strings.TrimSuffix(name, ".boot")
 			case strings.HasSuffix(name, ".config.json"):
-				hexDigest = strings.TrimSuffix(name, ".config.json")
+				hexKey = strings.TrimSuffix(name, ".config.json")
 			default:
 				continue
 			}
-			if _, pinned := pinnedDigests[hexDigest]; isHex64(hexDigest) && newCounts[hexDigest] == 0 && !pinned {
+			if _, active := activeKeys[hexKey]; isHex64(hexKey) && !active {
 				_ = os.Remove(filepath.Join(bootsDir, name))
 			}
 		}
@@ -997,7 +1054,7 @@ func (s *nydusEROFSServer) RefreshAuth(_ context.Context, req *imageprovider.Ref
 	s.mu.Unlock()
 
 	if !s.store.auth.RefreshLeaseAuth(leaseID, req.GetAuth()) {
-		s.store.auth.SetLeaseAuth(leaseID, rec.digestHex, req.GetAuth().GetServerAddress(), req.GetAuth())
+		s.store.auth.SetLeaseAuth(leaseID, rec.cacheKey, req.GetAuth().GetServerAddress(), req.GetAuth())
 	}
 	return &imageprovider.RefreshAuthResponse{
 		AuthRefresh: authRefreshForExplicit(hasExplicit),

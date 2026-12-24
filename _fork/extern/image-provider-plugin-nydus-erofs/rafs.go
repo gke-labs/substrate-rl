@@ -17,6 +17,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math"
@@ -133,8 +134,19 @@ type RAFSChunk struct {
 	UncompOff  uint64
 }
 
+// imageScopeKey returns a deterministic 64-hex key scoping cached image state,
+// FUSE filenames, disk boot files, and lease credentials to (host, repoPath, digestHex).
+func imageScopeKey(host, repoPath, digestHex string) string {
+	if host == "" && repoPath == "" {
+		return digestHex
+	}
+	sum := sha256.Sum256([]byte(host + "\x00" + repoPath + "\x00" + digestHex))
+	return hex.EncodeToString(sum[:])
+}
+
 // RAFSImage holds the parsed metadata of one Nydus RAFS v6 image.boot file.
 type RAFSImage struct {
+	CacheKey  string
 	DigestHex string
 	ImageRef  string
 	RepoHost  string
@@ -148,6 +160,20 @@ type RAFSImage struct {
 
 	bootMu sync.RWMutex
 	closed bool
+}
+
+func (img *RAFSImage) scopeKey() string {
+	if img != nil && img.CacheKey != "" {
+		return img.CacheKey
+	}
+	if img != nil {
+		return img.DigestHex
+	}
+	return ""
+}
+
+func (img *RAFSImage) fName() string {
+	return img.scopeKey() + ".erofs"
 }
 
 // ReadBootAt reads metadata bytes from image.boot while synchronized against Close.
@@ -390,10 +416,13 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 		}
 	}
 
-	// Sort and compact chunks per device to eliminate append over-allocation slack.
+	// Sort and copy chunks per device when cap exceeds len so append over-allocation
+	// backing arrays can be reclaimed by GC.
 	var metaBytes int64
 	for i := range devices {
-		devices[i].Chunks = slices.Clip(devices[i].Chunks)
+		if cap(devices[i].Chunks) > len(devices[i].Chunks) {
+			devices[i].Chunks = slices.Clone(devices[i].Chunks)
+		}
 		sort.Slice(devices[i].Chunks, func(a, b int) bool {
 			return devices[i].Chunks[a].UncompOff < devices[i].Chunks[b].UncompOff
 		})
@@ -406,6 +435,7 @@ func ParseRAFSv6Boot(bootPath, digestHex, imageRef, repoHost, repoPath string) (
 
 	keepFile = true
 	return &RAFSImage{
+		CacheKey:  imageScopeKey(repoHost, repoPath, digestHex),
 		DigestHex: digestHex,
 		ImageRef:  imageRef,
 		RepoHost:  repoHost,

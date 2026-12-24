@@ -153,7 +153,9 @@ func layerHides(layerDir, rel string) (bool, error) {
 func readEROFSFile(erofsPath, rel string) ([]byte, error) {
 	f, err := os.Open(erofsPath)
 	if err != nil {
-		return nil, err
+		// Format with %v so a missing EROFS file is not mistaken for fs.ErrNotExist
+		// of the requested path inside the image by callers like readOptionalImageFile.
+		return nil, fmt.Errorf("opening EROFS image %q: %v", erofsPath, err)
 	}
 	defer f.Close()
 	eimg, err := openEROFS(f)

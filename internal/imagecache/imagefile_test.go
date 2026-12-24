@@ -129,13 +129,15 @@ func TestImageReadFile_BoundsSize(t *testing.T) {
 func TestImageReadFile_ProviderEROFS(t *testing.T) {
 	erofsPath := filepath.Join(t.TempDir(), "image.erofs")
 	if err := WriteSingleDirEROFS(erofsPath, map[string]EROFSFile{
-		"etc/passwd.real": {Data: []byte("root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\n"), Mode: 0o644},
-		"etc/passwd":      {Symlink: "/etc/passwd.real"},
-		"etc/group":       {Data: []byte("root:x:0:\napp:x:1000:\nextra:x:2000:app\n"), Mode: 0o644},
-		"etc/rel":         {Symlink: "group"},
-		"etc/loop1":       {Symlink: "loop2"},
-		"etc/loop2":       {Symlink: "loop1"},
-		"big":             {Data: []byte(strings.Repeat("z", maxImageFileSize+1)), Mode: 0o644},
+		"etc/passwd.real":   {Data: []byte("root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\n"), Mode: 0o644},
+		"etc/passwd":        {Symlink: "/etc/passwd.real"},
+		"etc/group":         {Data: []byte("root:x:0:\napp:x:1000:\nextra:x:2000:app\n"), Mode: 0o644},
+		"etc/rel":           {Symlink: "group"},
+		"etc/loop1":         {Symlink: "loop2"},
+		"etc/loop2":         {Symlink: "loop1"},
+		"etc/deep":          {Symlink: strings.Repeat("a/../", 150) + "group"},
+		"etc/a/placeholder": {Data: []byte("ok"), Mode: 0o644},
+		"big":               {Data: []byte(strings.Repeat("z", maxImageFileSize+1)), Mode: 0o644},
 	}); err != nil {
 		t.Fatalf("WriteSingleDirEROFS: %v", err)
 	}
@@ -158,7 +160,15 @@ func TestImageReadFile_ProviderEROFS(t *testing.T) {
 	if _, err := img.ReadFile("etc/loop1"); err == nil || errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("ReadFile(symlink loop) err = %v, want loop error", err)
 	}
+	if _, err := img.ReadFile("etc/deep"); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("ReadFile(deep symlink) err = %v, want lookup step limit error", err)
+	}
 	if _, err := img.ReadFile("big"); err == nil || errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("ReadFile(big) err = %v, want size limit error", err)
+	}
+
+	missingImg := &Image{ProviderEROFSPath: filepath.Join(t.TempDir(), "missing.erofs")}
+	if _, err := missingImg.ReadFile("etc/passwd"); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("ReadFile on missing EROFS file err = %v, want non-ErrNotExist error", err)
 	}
 }

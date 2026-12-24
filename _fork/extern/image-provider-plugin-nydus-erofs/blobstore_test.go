@@ -459,15 +459,15 @@ func TestFetchWindowEndOverflowClamped(t *testing.T) {
 	defer up.Close()
 	upHost := strings.TrimPrefix(up.URL, "http://")
 
-	const winSize = uint64(4096)
+	const winSize = uint64(4097)
 	bs := newBlobStoreWithOptions(BlobStoreOptions{
 		ChunkCacheBytes:  1 << 20,
 		WindowCacheBytes: 1 << 20,
 		WindowSizeBytes:  winSize,
 		UpstreamScheme:   "http",
 	})
-	// winIdx = math.MaxUint64 / winSize => start = math.MaxUint64 - 4095.
-	// Adding winSize-1 would overflow uint64 without clamping.
+	// With non-power-of-two winSize=4097, start=(MaxUint64/winSize)*winSize=MaxUint64-230,
+	// so winSize-1 (4096) > MaxUint64-start (230) and the overflow clamp branch is exercised.
 	winIdx := uint64(math.MaxUint64) / winSize
 	start := winIdx * winSize
 	if _, err := bs.fetchWindow(context.Background(), strings.Repeat("7", 64), upHost, "p/r", strings.Repeat("a", 64), 0, winIdx); err != nil {
@@ -505,5 +505,40 @@ func TestShardedLRUStrictCapAndExactCapacity(t *testing.T) {
 	}
 	if _, err := readBoundedExact(bytes.NewReader(bytes.Repeat([]byte("Z"), 512*1024+1)), 512*1024); err == nil {
 		t.Fatal("readBoundedExact accepted oversized stream")
+	}
+	if _, err := readBoundedExact(bytes.NewReader([]byte("x")), math.MaxInt64); err == nil {
+		t.Fatal("readBoundedExact accepted math.MaxInt64")
+	}
+}
+
+func TestScaleCacheBudgetsLargeInputsNoOverflow(t *testing.T) {
+	const (
+		fourGiB  = int64(4) << 30
+		eightGiB = int64(8) << 30
+	)
+	wantCap := mulDivInt64(eightGiB, 40, 100)
+	cBytes, wBytes, memLim := computeMemoryBudget(eightGiB, fourGiB, fourGiB, 0)
+	if cBytes <= 0 || wBytes <= 0 {
+		t.Fatalf("computeMemoryBudget(8GiB, 4GiB, 4GiB) returned non-positive outputs: chunk=%d win=%d", cBytes, wBytes)
+	}
+	if cBytes+wBytes != wantCap {
+		t.Fatalf("computeMemoryBudget(8GiB, 4GiB, 4GiB) sum=%d, want %d (chunk=%d win=%d)", cBytes+wBytes, wantCap, cBytes, wBytes)
+	}
+	if memLim != mulDivInt64(eightGiB, 65, 100) {
+		t.Fatalf("goMemLimit = %d, want %d", memLim, mulDivInt64(eightGiB, 65, 100))
+	}
+
+	// Verify newBlobStoreWithOptions shares overflow-safe scaling and clamps negative inputs.
+	bs := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  fourGiB,
+		WindowCacheBytes: fourGiB,
+		MaxCacheBytes:    wantCap,
+	})
+	if bs.chunkCache == nil || bs.windowCache == nil {
+		t.Fatal("expected initialized caches")
+	}
+	sc, sw := scaleCacheBudgets(-100, fourGiB, wantCap)
+	if sc != 0 || sw != wantCap {
+		t.Fatalf("scaleCacheBudgets(-100, 4GiB, %d) = (%d, %d), want (0, %d)", wantCap, sc, sw, wantCap)
 	}
 }
