@@ -34,6 +34,12 @@ const (
 	// disjoint from raw host family:model strings on mainline Substrate.
 	CPUModelTemplatePrefix = "template:"
 
+	// CapFirecrackerCPUTemplate is the WorkerCapabilities token declared by
+	// ateworker-firecracker builds that apply cpu-template-map via Firecracker
+	// PUT /cpu-config. atelet refuses template:<profile> runtimes from workers
+	// that do not declare this token.
+	CapFirecrackerCPUTemplate = "firecracker-cpu-template"
+
 	maxCPUTemplateMapBytes   = 1 << 20 // 1 MiB
 	maxCPUTemplateProfileLen = 64
 )
@@ -80,6 +86,9 @@ func ParseCPUTemplateMap(data []byte) (CPUTemplateMap, error) {
 	if m == nil {
 		return nil, fmt.Errorf("%w: expected JSON object", ErrInvalidCPUTemplateMap)
 	}
+	if len(m) == 0 {
+		return nil, fmt.Errorf("%w: empty map", ErrInvalidCPUTemplateMap)
+	}
 	for vendor, entry := range m {
 		if vendor == "" {
 			return nil, fmt.Errorf("%w: empty vendor key", ErrInvalidCPUTemplateMap)
@@ -122,16 +131,17 @@ func validateCPUTemplateProfile(profile string) error {
 // (vendor, model). When the host vendor or model is not listed, it returns
 // matched=false and err=nil so callers fail closed to raw host CPU identity.
 func LookupCPUTemplate(path, vendor, model string) (profile string, cpuConfig json.RawMessage, matched bool, err error) {
-	info, err := os.Stat(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", nil, false, err
 	}
-	if info.Size() > maxCPUTemplateMapBytes {
-		return "", nil, false, fmt.Errorf("%w: size %d exceeds %d bytes", ErrInvalidCPUTemplateMap, info.Size(), maxCPUTemplateMapBytes)
-	}
-	data, err := os.ReadFile(path)
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxCPUTemplateMapBytes+1))
 	if err != nil {
 		return "", nil, false, err
+	}
+	if len(data) > maxCPUTemplateMapBytes {
+		return "", nil, false, fmt.Errorf("%w: size exceeds %d bytes", ErrInvalidCPUTemplateMap, maxCPUTemplateMapBytes)
 	}
 	m, err := ParseCPUTemplateMap(data)
 	if err != nil {

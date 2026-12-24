@@ -15,16 +15,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/internal/hardware"
+	"go.ate.dev/substrate/internal/proto/ateletpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestMicroVMCPUTemplateModel(t *testing.T) {
@@ -43,17 +48,24 @@ func TestMicroVMCPUTemplateModel(t *testing.T) {
 	}
 
 	var fetchCalls atomic.Int32
+	var fetchedAssetsMu sync.Mutex
+	var fetchedAssetSets [][]string
 	fetcher := &fakeAssetFetcher{
 		fn: func(_ context.Context, rec *sandboxAssetsRecord) (map[string]string, error) {
 			fetchCalls.Add(1)
+			names := make([]string, 0, len(rec.Assets))
 			paths := make(map[string]string, len(rec.Assets))
 			for name := range rec.Assets {
+				names = append(names, name)
 				if name == hardware.AssetCPUTemplateMap {
 					paths[name] = mapFile
 				} else {
 					paths[name] = "/cache/" + name
 				}
 			}
+			fetchedAssetsMu.Lock()
+			fetchedAssetSets = append(fetchedAssetSets, names)
+			fetchedAssetsMu.Unlock()
 			return paths, nil
 		},
 	}
@@ -106,10 +118,31 @@ func TestMicroVMCPUTemplateModel(t *testing.T) {
 			if attrs2[hardware.AttrCPUModel] != "template:intel-t2" {
 				t.Fatalf("model %s second call cpu_model = %q", model, attrs2[hardware.AttrCPUModel])
 			}
-			// Default version still calls stageDefault once, but NOT stageScratch again.
 			if fetchCalls.Load() != callsAfterFirst+1 {
 				t.Fatalf("model %s: expected memoized lookup (calls %d -> %d)", model, callsAfterFirst, fetchCalls.Load())
 			}
+		}
+	})
+
+	t.Run("restorable version stages once and caches verification", func(t *testing.T) {
+		fetchCalls.Store(0)
+		s := makeSyncer("GenuineIntel", "6:143")
+		restorable := fcWithMap
+		restorable.isDefault = false
+		attrs, err := s.versionAttrs(context.Background(), "uid-restorable", atev1.SandboxClassMicroVM, restorable)
+		if err != nil {
+			t.Fatalf("restorable versionAttrs: %v", err)
+		}
+		if got := attrs[hardware.AttrCPUModel]; got != "template:intel-t2" {
+			t.Fatalf("cpu_model = %q, want template:intel-t2", got)
+		}
+		// Second sync of an already verified + memoized restorable version does zero fetches.
+		callsAfterFirst := fetchCalls.Load()
+		if _, err := s.versionAttrs(context.Background(), "uid-restorable", atev1.SandboxClassMicroVM, restorable); err != nil {
+			t.Fatalf("second restorable versionAttrs: %v", err)
+		}
+		if fetchCalls.Load() != callsAfterFirst {
+			t.Fatalf("expected 0 fetches on cached restorable version, got %d -> %d", callsAfterFirst, fetchCalls.Load())
 		}
 	})
 
@@ -146,7 +179,8 @@ func TestMicroVMCPUTemplateModel(t *testing.T) {
 		}
 	})
 
-	t.Run("non-firecracker bundle with map fails permanently", func(t *testing.T) {
+	t.Run("non-firecracker bundle with map fails permanently before downloading", func(t *testing.T) {
+		fetchCalls.Store(0)
 		s := makeSyncer("GenuineIntel", "6:143")
 		chvWithMap := hashedVersion{
 			versionPlan: versionPlan{
@@ -166,19 +200,52 @@ func TestMicroVMCPUTemplateModel(t *testing.T) {
 		if !errors.Is(err, errPermanent) {
 			t.Fatalf("err = %v, want errPermanent", err)
 		}
+		if fetchCalls.Load() != 0 {
+			t.Fatalf("expected 0 fetches on invalid non-firecracker config, got %d", fetchCalls.Load())
+		}
+		if s.verifiedBundles[chvWithMap.hash] {
+			t.Fatalf("invalid bundle should not be marked verified")
+		}
 	})
 
-	t.Run("invalid JSON fails permanently", func(t *testing.T) {
+	t.Run("missing sha256 fails permanently before downloading", func(t *testing.T) {
+		fetchCalls.Store(0)
+		s := makeSyncer("GenuineIntel", "6:143")
+		noSHA := hashedVersion{
+			versionPlan: versionPlan{
+				name:      "v1",
+				isDefault: true,
+				rec: &sandboxAssetsRecord{
+					SandboxClass: string(atev1.SandboxClassMicroVM),
+					Assets: map[string]assetEntry{
+						firecrackerAssetName:         {SHA256: "sha-fc"},
+						hardware.AssetCPUTemplateMap: {SHA256: ""},
+					},
+				},
+			},
+			hash: "sha256:bundle-nosha",
+		}
+		_, err := s.versionAttrs(context.Background(), "uid-nosha", atev1.SandboxClassMicroVM, noSHA)
+		if !errors.Is(err, errPermanent) {
+			t.Fatalf("err = %v, want errPermanent", err)
+		}
+		if fetchCalls.Load() != 0 {
+			t.Fatalf("expected 0 fetches on missing sha256, got %d", fetchCalls.Load())
+		}
+	})
+
+	t.Run("invalid JSON fails permanently without fetching full bundle", func(t *testing.T) {
 		badFile := filepath.Join(t.TempDir(), "bad.json")
 		if err := os.WriteFile(badFile, []byte(`{"GenuineIntel": {"profile": ""}}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		var fullBundleFetched bool
 		badFetcher := &fakeAssetFetcher{
 			fn: func(_ context.Context, rec *sandboxAssetsRecord) (map[string]string, error) {
-				return map[string]string{
-					firecrackerAssetName:         "/cache/firecracker",
-					hardware.AssetCPUTemplateMap: badFile,
-				}, nil
+				if _, ok := rec.Assets[firecrackerAssetName]; ok {
+					fullBundleFetched = true
+				}
+				return map[string]string{hardware.AssetCPUTemplateMap: badFile}, nil
 			},
 		}
 		s := newWorkerSandboxSyncer(nil, nil, badFetcher, t.TempDir(), nil, nil)
@@ -188,5 +255,117 @@ func TestMicroVMCPUTemplateModel(t *testing.T) {
 		if !errors.Is(err, errPermanent) {
 			t.Fatalf("err = %v, want errPermanent", err)
 		}
+		if fullBundleFetched {
+			t.Fatalf("invalid cpu-template-map should fail before fetching full bundle")
+		}
+		if s.verifiedBundles[fcWithMap.hash] {
+			t.Fatalf("invalid bundle should not be marked verified")
+		}
 	})
+
+	t.Run("oversized map fails permanently", func(t *testing.T) {
+		bigFile := filepath.Join(t.TempDir(), "big.json")
+		if err := os.WriteFile(bigFile, bytes.Repeat([]byte(" "), (1<<20)+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bigFetcher := &fakeAssetFetcher{
+			fn: func(_ context.Context, _ *sandboxAssetsRecord) (map[string]string, error) {
+				return map[string]string{hardware.AssetCPUTemplateMap: bigFile}, nil
+			},
+		}
+		s := newWorkerSandboxSyncer(nil, nil, bigFetcher, t.TempDir(), nil, nil)
+		s.scratchDir = t.TempDir()
+		s.probeCPUIdentity = func() (string, string, error) { return "GenuineIntel", "6:143", nil }
+		_, err := s.versionAttrs(context.Background(), "uid-big", atev1.SandboxClassMicroVM, fcWithMap)
+		if !errors.Is(err, errPermanent) {
+			t.Fatalf("err = %v, want errPermanent", err)
+		}
+	})
+
+	t.Run("transient read error is not permanent", func(t *testing.T) {
+		missingPath := filepath.Join(t.TempDir(), "does-not-exist.json")
+		transientFetcher := &fakeAssetFetcher{
+			fn: func(_ context.Context, _ *sandboxAssetsRecord) (map[string]string, error) {
+				return map[string]string{hardware.AssetCPUTemplateMap: missingPath}, nil
+			},
+		}
+		s := newWorkerSandboxSyncer(nil, nil, transientFetcher, t.TempDir(), nil, nil)
+		s.scratchDir = t.TempDir()
+		s.probeCPUIdentity = func() (string, string, error) { return "GenuineIntel", "6:143", nil }
+		_, err := s.versionAttrs(context.Background(), "uid-transient", atev1.SandboxClassMicroVM, fcWithMap)
+		if err == nil || errors.Is(err, errPermanent) {
+			t.Fatalf("err = %v, want non-permanent error", err)
+		}
+	})
+}
+
+func TestValidateCPUTemplateWorkerCapabilities(t *testing.T) {
+	rtWithModel := func(model string) *ateletpb.WorkerSandboxRuntime {
+		return &ateletpb.WorkerSandboxRuntime{
+			Version: &ateletpb.VersionedSandboxCompat{
+				SchemaVersion: hardware.SchemaVersionV1,
+				Attributes: []*ateletpb.AttributeEntry{
+					{Key: hardware.AttrCPUModel, Value: model},
+				},
+			},
+		}
+	}
+
+	cases := []struct {
+		name     string
+		req      *ateletpb.SetWorkerSandboxRuntimesRequest
+		wantCode codes.Code
+	}{
+		{
+			name: "raw cpu_model allowed without capability",
+			req: &ateletpb.SetWorkerSandboxRuntimesRequest{
+				SandboxClasses: []*ateletpb.WorkerSandboxClass{{
+					SandboxClass:   "microvm",
+					DefaultRuntime: rtWithModel("6:143"),
+				}},
+			},
+			wantCode: codes.OK,
+		},
+		{
+			name: "template default runtime rejected without capability",
+			req: &ateletpb.SetWorkerSandboxRuntimesRequest{
+				SandboxClasses: []*ateletpb.WorkerSandboxClass{{
+					SandboxClass:   "microvm",
+					DefaultRuntime: rtWithModel("template:intel-t2"),
+				}},
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name: "template restorable runtime rejected without capability",
+			req: &ateletpb.SetWorkerSandboxRuntimesRequest{
+				SandboxClasses: []*ateletpb.WorkerSandboxClass{{
+					SandboxClass:       "microvm",
+					DefaultRuntime:     rtWithModel("6:143"),
+					RestorableRuntimes: []*ateletpb.WorkerSandboxRuntime{rtWithModel("template:intel-t2")},
+				}},
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name: "template runtime accepted with capability",
+			req: &ateletpb.SetWorkerSandboxRuntimesRequest{
+				SandboxClasses: []*ateletpb.WorkerSandboxClass{{
+					SandboxClass:         "microvm",
+					DefaultRuntime:       rtWithModel("template:intel-t2"),
+					DeclaredCapabilities: &ateletpb.WorkerCapabilities{Supported: []string{hardware.CapFirecrackerCPUTemplate}},
+				}},
+			},
+			wantCode: codes.OK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateCPUTemplateWorkerCapabilities(tc.req)
+			if got := status.Code(err); got != tc.wantCode {
+				t.Fatalf("status.Code(%v) = %v, want %v", err, got, tc.wantCode)
+			}
+		})
+	}
 }

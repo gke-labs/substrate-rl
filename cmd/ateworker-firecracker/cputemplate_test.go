@@ -18,8 +18,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"go.ate.dev/substrate/internal/hardware"
@@ -40,12 +42,18 @@ func TestResolveCPUConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	svc := &AteWorkerService{
-		probeCPUIdentity: func() (string, string, error) { return "GenuineIntel", "6:143", nil },
-	}
+	var probeCalls atomic.Int32
+	svc := NewService("", "", false, 1, nil, nil, "", nil, WithCPUIdentityProbe(func() (string, string, error) {
+		probeCalls.Add(1)
+		return "GenuineIntel", "6:143", nil
+	}))
 	if cfg, err := svc.resolveCPUConfig(context.Background(), map[string]string{}); err != nil || cfg != nil {
 		t.Fatalf("empty assetPaths got (%s, %v), want (nil, nil)", string(cfg), err)
 	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("expected 0 CPU probes when asset absent, got %d", probeCalls.Load())
+	}
+
 	cfg, err := svc.resolveCPUConfig(context.Background(), map[string]string{hardware.AssetCPUTemplateMap: mapPath})
 	if err != nil {
 		t.Fatalf("resolveCPUConfig(6:143): %v", err)
@@ -53,34 +61,67 @@ func TestResolveCPUConfig(t *testing.T) {
 	if want := `{"cpuid_modifiers":[{"leaf":"0x7","subleaf":"0x0","flags":1,"modifiers":[]}]}`; string(cfg) != want {
 		t.Fatalf("cpuConfig = %s, want %s", string(cfg), want)
 	}
-
-	amdSvc := &AteWorkerService{
-		probeCPUIdentity: func() (string, string, error) { return "AuthenticAMD", "26:2", nil },
+	// Second lookup reuses memoized host CPU identity.
+	if _, err := svc.resolveCPUConfig(context.Background(), map[string]string{hardware.AssetCPUTemplateMap: mapPath}); err != nil {
+		t.Fatalf("second resolveCPUConfig(6:143): %v", err)
 	}
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected hostCPUIdentity to be memoized (1 probe), got %d", probeCalls.Load())
+	}
+
+	amdSvc := NewService("", "", false, 1, nil, nil, "", nil, WithCPUIdentityProbe(func() (string, string, error) {
+		return "AuthenticAMD", "26:2", nil
+	}))
 	if cfg, err := amdSvc.resolveCPUConfig(context.Background(), map[string]string{hardware.AssetCPUTemplateMap: mapPath}); err != nil || cfg != nil {
 		t.Fatalf("unmapped AMD got (%s, %v), want (nil, nil)", string(cfg), err)
+	}
+
+	// Propagates CPU identity probe errors.
+	probeErr := errors.New("cpuinfo unreadable")
+	errSvc := NewService("", "", false, 1, nil, nil, "", nil, WithCPUIdentityProbe(func() (string, string, error) {
+		return "", "", probeErr
+	}))
+	if _, err := errSvc.resolveCPUConfig(context.Background(), map[string]string{hardware.AssetCPUTemplateMap: mapPath}); !errors.Is(err, probeErr) {
+		t.Fatalf("probe error = %v, want %v", err, probeErr)
+	}
+
+	// Propagates invalid map / missing file errors.
+	if _, err := svc.resolveCPUConfig(context.Background(), map[string]string{hardware.AssetCPUTemplateMap: filepath.Join(t.TempDir(), "missing.json")}); err == nil {
+		t.Fatalf("expected error for missing cpu-template-map")
 	}
 }
 
 func TestProbeKVMTSCRuntimeAttrs(t *testing.T) {
-	attrs := probeKVMTSCRuntimeAttrs(context.Background(), func() (hardware.KVMTSCInfo, error) {
+	attrs, err := probeKVMTSCRuntimeAttrs(context.Background(), func() (hardware.KVMTSCInfo, error) {
 		return hardware.KVMTSCInfo{ScalingSupported: false, TSCKHz: 2699998}, nil
 	})
-	if got := attrs[hardware.AttrKVMTSC]; got != "2700mhz" {
-		t.Fatalf("kvm_tsc = %q, want 2700mhz", got)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := attrs[hardware.AttrKVMTSC]; got != "2699998khz" {
+		t.Fatalf("kvm_tsc = %q, want 2699998khz", got)
 	}
 
-	scalable := probeKVMTSCRuntimeAttrs(context.Background(), func() (hardware.KVMTSCInfo, error) {
+	scalable, err := probeKVMTSCRuntimeAttrs(context.Background(), func() (hardware.KVMTSCInfo, error) {
 		return hardware.KVMTSCInfo{ScalingSupported: true}, nil
 	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if got := scalable[hardware.AttrKVMTSC]; got != hardware.KVMTSCScalable {
 		t.Fatalf("kvm_tsc = %q, want %q", got, hardware.KVMTSCScalable)
 	}
 
-	onErr := probeKVMTSCRuntimeAttrs(context.Background(), func() (hardware.KVMTSCInfo, error) {
-		return hardware.KVMTSCInfo{}, os.ErrNotExist
+	omitted, err := probeKVMTSCRuntimeAttrs(context.Background(), func() (hardware.KVMTSCInfo, error) {
+		return hardware.KVMTSCInfo{}, nil
 	})
-	if onErr != nil {
-		t.Fatalf("expected nil on probe error, got %+v", onErr)
+	if err != nil || omitted != nil {
+		t.Fatalf("zero info got (%+v, %v), want (nil, nil)", omitted, err)
+	}
+
+	if _, err := probeKVMTSCRuntimeAttrs(context.Background(), func() (hardware.KVMTSCInfo, error) {
+		return hardware.KVMTSCInfo{}, os.ErrNotExist
+	}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probe error = %v, want %v", err, os.ErrNotExist)
 	}
 }

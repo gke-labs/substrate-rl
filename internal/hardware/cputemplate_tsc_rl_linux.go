@@ -68,7 +68,7 @@ func ProbeKVMTSC() (KVMTSCInfo, error) {
 		return KVMTSCInfo{}, fmt.Errorf("while querying KVM_CAP_GET_TSC_KHZ: %w", err)
 	}
 	if capGet <= 0 {
-		return KVMTSCInfo{ScalingSupported: false}, nil
+		return KVMTSCInfo{}, fmt.Errorf("KVM_CAP_TSC_CONTROL and KVM_CAP_GET_TSC_KHZ are both unavailable")
 	}
 
 	vmFD, err := kvmIoctl(kvmFD, kvmCreateVM, 0)
