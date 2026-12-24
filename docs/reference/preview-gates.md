@@ -108,4 +108,12 @@ Lets a micro-VM container set `security_context.privileged` to own its whole gue
 - Version: introduced in v1.1 (off by default).
 - Docs: [Privileged Containers](api-guide.md#privileged-containers-securitycontextprivileged)
 
+### `UnmaskedProcMount`
+
+Lets a container set `security_context.proc_mount` to `PROC_MOUNT_TYPE_UNMASKED`, so a rootless container engine such as `docker:dind-rootless` can mount its own procfs in a Firecracker actor without `privileged`. uid 0 in the container can become root in the guest.
+
+- Enable: `--preview=UnmaskedProcMount` on the server and client opt-in (`kubectl ate --preview` or `Ate-Preview-Allowed: true`).
+- Version: introduced in v1.1 (off by default).
+- Docs: [Unmasked /proc](api-guide.md#unmasked-proc-securitycontextprocmount)
+
 <!-- END GENERATED: preview-gates -->

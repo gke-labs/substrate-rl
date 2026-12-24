@@ -557,6 +557,48 @@ containers:
     privileged: true
 ```
 
+<!-- FORK-ONLY(substrate-rl): rootless container engines in micro-VM actors. -->
+### Unmasked /proc (`securityContext.procMount`)
+
+`procMount: PROC_MOUNT_TYPE_UNMASKED` drops the masked and read-only paths, as the Kubernetes field of the same name does. It is for rootless container engines such as `docker:dind-rootless`, which mount a fresh procfs and sysfs for their containers: the kernel refuses that while `/proc` has masked entries. The container keeps its user and its capabilities, and `/sys` stays read-only. It also gets a read-only cgroup2 mount, which a rootless runc needs to start containers. That mount shows the guest's whole cgroup tree.
+
+Every micro-VM container has `/dev/net/tun`, as on gVisor, for slirp4netns or pasta. Creating an interface needs `NET_ADMIN` over a network namespace the process owns, so it can't touch the actor's network.
+
+**Trust.** Kata gives the container no user namespace, so uid 0 in it, for example through a setuid binary, can write `/proc/sys`, including `kernel.core_pattern`, and so become root in the guest. A container with an unmasked `/proc` must therefore be the actor's only container, as a `privileged` one must. A rootless engine runs its own containers in a user namespace: root there is an unprivileged uid in the guest.
+
+A rootless engine also needs:
+
+- a non-root `runAsUser`, and `SETUID` and `SETGID` in `capabilities.add` for the image's `newuidmap` and `newgidmap`. Those binaries get the capabilities from their file capabilities; the container's own effective set stays empty;
+- its data root on a durable-dir volume, because overlayfs can't use the container's overlay root as its upper layer. On Firecracker, durable-dir volumes are mode 1777. Pass `--data-root` to a subdirectory, because dockerd sets the mode of its data root.
+
+Known limits:
+
+- Rootless `dockerd` runs without cgroups, so it discards per-container `--memory` and `--cpus`. The actor's own limits still apply.
+- Firecracker only. The Cloud Hypervisor worker doesn't pass file capabilities through `virtiofsd`, so `newuidmap` fails there. gVisor's procfs leaves out the masked files, so there the field changes nothing.
+- Nodes keep image layers they unpacked before this change, without file capabilities. Use new nodes, or clear the node image cache once.
+- Durable-dir volumes and golden snapshots created before this change keep a 0755 root directory.
+
+**Preview.** The field is behind the `UnmaskedProcMount` [preview gate](preview-gates.md): the operator enables it on ate-api-server, and clients opt in.
+
+```yaml
+containers:
+- name: dind
+  image: docker:dind-rootless@sha256:...
+  args: ["--data-root", "/home/rootless/.local/share/docker/data"]
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+    procMount: PROC_MOUNT_TYPE_UNMASKED
+    capabilities:
+      add: [SETUID, SETGID]
+  volumeMounts:
+  - name: docker-data
+    mountPath: /home/rootless/.local/share/docker
+volumes:
+- name: docker-data
+  durableDir: {}
+```
+
 ### Per-container limits
 
 A container may cap its own CPU and memory so it cannot starve or kill its siblings in the same actor (on a template whose `workerSelector` targets a microVM pool):

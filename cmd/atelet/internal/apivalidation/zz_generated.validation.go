@@ -3593,6 +3593,7 @@ func Validate_SecurityContext(
 	}
 
 	// field ateletpb.SecurityContext.Privileged has no validation
+	// field ateletpb.SecurityContext.UnmaskedProcMount has no validation
 	return errs
 }
 

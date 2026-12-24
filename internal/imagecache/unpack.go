@@ -259,6 +259,11 @@ func unpackLayer(ctx context.Context, tarData io.Reader, root *os.Root) (*whiteo
 				outFile.Close()
 				return nil, 0, err
 			}
+			// FORK-ONLY(substrate-rl): after the owner, as chown clears it.
+			if err := setFileCapability(outFile, name, hdr); err != nil {
+				outFile.Close()
+				return nil, 0, err
+			}
 			if err := outFile.Close(); err != nil {
 				return nil, 0, fmt.Errorf("while closing file %q: %w", name, err)
 			}

@@ -81,6 +81,7 @@ func ValidateCustom_CreateActorTemplateRequest_ActorTemplate(_ context.Context, 
 		}
 	}
 	errs = append(errs, validatePrivilegedContainers(fldPath, value)...)
+	errs = append(errs, validateUnmaskedProcMount(fldPath, value)...) // FORK-ONLY(substrate-rl)
 	return errs
 }
 

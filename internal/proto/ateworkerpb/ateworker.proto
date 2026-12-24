@@ -371,6 +371,12 @@ message ContainerSpec {
   // FORK-ONLY(substrate-rl): field 8 is free on upstream main; check it at
   // each checkpoint.
   bool privileged = 8;
+
+  // unmasked_proc_mount leaves out the masked and read-only paths under /proc
+  // while keeping /sys read-only. Only micro-VM workers apply it.
+  // FORK-ONLY(substrate-rl): field 9 is free on upstream main; check it at
+  // each checkpoint.
+  bool unmasked_proc_mount = 9;
 }
 // ProcessUser is a resolved process identity.
 message ProcessUser {

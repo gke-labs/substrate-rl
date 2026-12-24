@@ -371,3 +371,92 @@ func TestCheckAndRejectPrivileged(t *testing.T) {
 		})
 	}
 }
+
+// FORK-ONLY(substrate-rl): an unmasked /proc has no masked or read-only paths,
+// no tmpfs over the masked directories and a read-only cgroup2 mount, keeps
+// /sys read-only and adds no capability. Every micro-VM container gets
+// /dev/net/tun, once.
+func TestShapeMicroVM_UnmaskedProcMount(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		unmasked, privileged bool
+	}{
+		{name: "default"},
+		{name: "unmasked", unmasked: true},
+		{name: "privileged and unmasked", unmasked: true, privileged: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := Build(parityOptions)
+			before := slices.Clone(spec.Process.Capabilities.Bounding)
+			if err := ShapeMicroVM(spec, MicroVMOptions{ActorDirs: parityActorDirs, ContainerName: "app", UnmaskedProcMount: tc.unmasked, Privileged: tc.privileged}); err != nil {
+				t.Fatalf("ShapeMicroVM() = %v", err)
+			}
+			open := tc.unmasked || tc.privileged
+			if got := len(spec.Linux.MaskedPaths) == 0; got != open {
+				t.Errorf("MaskedPaths = %v, want empty %v", spec.Linux.MaskedPaths, open)
+			}
+			if got := len(spec.Linux.ReadonlyPaths) == 0; got != open {
+				t.Errorf("ReadonlyPaths = %v, want empty %v", spec.Linux.ReadonlyPaths, open)
+			}
+			hasMaskMount := slices.ContainsFunc(spec.Mounts, func(m specs.Mount) bool {
+				return m.Type == "tmpfs" && slices.Contains(guestMaskedDirPaths(runtime.GOARCH), m.Destination)
+			})
+			if hasMaskMount == open {
+				t.Errorf("tmpfs over masked directories = %v, want %v", hasMaskMount, !open)
+			}
+			var cgroups []specs.Mount
+			for _, m := range spec.Mounts {
+				if m.Destination == "/sys/fs/cgroup" {
+					cgroups = append(cgroups, m)
+				}
+			}
+			switch {
+			case tc.privileged:
+				if len(cgroups) != 1 || slices.Contains(cgroups[0].Options, "ro") {
+					t.Errorf("cgroup mounts = %+v, want one writable", cgroups)
+				}
+			case tc.unmasked:
+				if len(cgroups) != 1 || cgroups[0].Type != "cgroup2" || !slices.Contains(cgroups[0].Options, "ro") {
+					t.Errorf("cgroup mounts = %+v, want one read-only cgroup2", cgroups)
+				}
+			default:
+				if len(cgroups) != 0 {
+					t.Errorf("cgroup mounts = %+v, want none", cgroups)
+				}
+			}
+			if !tc.privileged {
+				if sys := mountFor(t, spec, "/sys"); !slices.Contains(sys.Options, "ro") {
+					t.Errorf("/sys options = %v, want read-only", sys.Options)
+				}
+				if !slices.Equal(spec.Process.Capabilities.Bounding, before) {
+					t.Errorf("bounding capabilities = %v, want unchanged %v", spec.Process.Capabilities.Bounding, before)
+				}
+			}
+			var tun int
+			for _, d := range spec.Linux.Devices {
+				if d.Path == "/dev/net/tun" && d.Major == 10 && d.Minor == 200 {
+					tun++
+				}
+			}
+			if tun != 1 {
+				t.Errorf("/dev/net/tun devices = %d, want 1", tun)
+			}
+		})
+	}
+}
+
+// FORK-ONLY(substrate-rl): a container with an unmasked /proc must be alone.
+func TestCheckRootlessEngine(t *testing.T) {
+	c := func(name string, unmasked bool) *ateworkerpb.Container {
+		return &ateworkerpb.Container{Name: name, ContainerSpec: &ateworkerpb.ContainerSpec{UnmaskedProcMount: unmasked}}
+	}
+	if err := CheckRootlessEngine([]*ateworkerpb.Container{c("dind", true)}); err != nil {
+		t.Errorf("alone: %v, want nil", err)
+	}
+	if err := CheckRootlessEngine([]*ateworkerpb.Container{c("a", false), c("b", false)}); err != nil {
+		t.Errorf("two masked: %v, want nil", err)
+	}
+	if err := CheckRootlessEngine([]*ateworkerpb.Container{c("dind", true), c("side", false)}); err == nil {
+		t.Error("unmasked with a sidecar: nil, want an error")
+	}
+}

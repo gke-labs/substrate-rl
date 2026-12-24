@@ -895,9 +895,14 @@ type ContainerSpec struct {
 	// accept it, and only for an actor with one container.
 	// FORK-ONLY(substrate-rl): field 8 is free on upstream main; check it at
 	// each checkpoint.
-	Privileged    bool `protobuf:"varint,8,opt,name=privileged,proto3" json:"privileged,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Privileged bool `protobuf:"varint,8,opt,name=privileged,proto3" json:"privileged,omitempty"`
+	// unmasked_proc_mount leaves out the masked and read-only paths under /proc
+	// while keeping /sys read-only. Only micro-VM workers apply it.
+	// FORK-ONLY(substrate-rl): field 9 is free on upstream main; check it at
+	// each checkpoint.
+	UnmaskedProcMount bool `protobuf:"varint,9,opt,name=unmasked_proc_mount,json=unmaskedProcMount,proto3" json:"unmasked_proc_mount,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ContainerSpec) Reset() {
@@ -975,6 +980,13 @@ func (x *ContainerSpec) GetCwd() string {
 func (x *ContainerSpec) GetPrivileged() bool {
 	if x != nil {
 		return x.Privileged
+	}
+	return false
+}
+
+func (x *ContainerSpec) GetUnmaskedProcMount() bool {
+	if x != nil {
+		return x.UnmaskedProcMount
 	}
 	return false
 }
@@ -2309,7 +2321,7 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"\x16external_volume_mounts\x18\x04 \x03(\v2\x16.ateworker.VolumeMountR\x14externalVolumeMounts\x12Q\n" +
 	"\x19system_info_volume_mounts\x18\x05 \x03(\v2\x16.ateworker.VolumeMountR\x16systemInfoVolumeMounts\x12F\n" +
 	"\x13image_volume_mounts\x18\x06 \x03(\v2\x16.ateworker.VolumeMountR\x11imageVolumeMounts\x12?\n" +
-	"\x0econtainer_spec\x18\a \x01(\v2\x18.ateworker.ContainerSpecR\rcontainerSpec\"\xfb\x01\n" +
+	"\x0econtainer_spec\x18\a \x01(\v2\x18.ateworker.ContainerSpecR\rcontainerSpec\"\xab\x02\n" +
 	"\rContainerSpec\x12\x12\n" +
 	"\x04args\x18\x01 \x03(\tR\x04args\x12\x15\n" +
 	"\x03env\x18\x02 \x03(\tB\x03\x80\x01\x01R\x03env\x12\"\n" +
@@ -2319,7 +2331,8 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"\x03cwd\x18\x06 \x01(\tR\x03cwd\x12\x1e\n" +
 	"\n" +
 	"privileged\x18\b \x01(\bR\n" +
-	"privileged\"Z\n" +
+	"privileged\x12.\n" +
+	"\x13unmasked_proc_mount\x18\t \x01(\bR\x11unmaskedProcMount\"Z\n" +
 	"\vProcessUser\x12\x10\n" +
 	"\x03uid\x18\x01 \x01(\rR\x03uid\x12\x10\n" +
 	"\x03gid\x18\x02 \x01(\rR\x03gid\x12'\n" +

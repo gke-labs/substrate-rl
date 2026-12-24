@@ -1878,6 +1878,38 @@ message SecurityContext {
   // +k8s:ifDisabled(PrivilegedContainers)=+k8s:forbidden
   // +k8s:optional
   bool privileged = 6 [ (field).preview_gate.name = "PrivilegedContainers" ];
+
+  // proc_mount selects the masks on the container's /proc and /sys, as the
+  // Kubernetes field of the same name does. `PROC_MOUNT_TYPE_UNMASKED` is for
+  // user namespace tools such as rootless container engines, which mount a
+  // fresh procfs that the kernel refuses while /proc has masked entries. The
+  // container keeps its user, its capabilities and a read-only /sys, but on
+  // micro-VM uid 0 in it can write /proc/sys, including kernel.core_pattern,
+  // and so become root in the guest. Such a container must therefore be the
+  // actor's only container. gVisor's procfs leaves out the masked files, so
+  // there this changes nothing.
+  //
+  // FORK-ONLY(substrate-rl): rootless Docker-in-Docker in micro-VM actors.
+  // Field 8 is free on upstream main; check it at each checkpoint.
+  //
+  // +k8s:ifDisabled(UnmaskedProcMount)=+k8s:forbidden
+  // +k8s:optional
+  // +k8s:minimum=0
+  // +k8s:maximum=2 # keep this in sync with the ProcMountType enum
+  ProcMountType proc_mount = 8 [ (field).preview_gate.name = "UnmaskedProcMount" ];
+}
+
+// ProcMountType is the masking of a container's /proc and /sys.
+//
+// FORK-ONLY(substrate-rl): rootless Docker-in-Docker in micro-VM actors.
+enum ProcMountType {
+  // Not set. The same as `PROC_MOUNT_TYPE_DEFAULT`.
+  PROC_MOUNT_TYPE_UNSPECIFIED = 0;
+  // Masked and read-only paths like containerd's defaults.
+  PROC_MOUNT_TYPE_DEFAULT = 1;
+  // No masked or read-only paths under /proc. /sys stays read-only.
+  // Keep this in sync with the maximums on fields of this type.
+  PROC_MOUNT_TYPE_UNMASKED = 2;
 }
 
 // Capabilities adjusts a container's Linux capabilities relative to the

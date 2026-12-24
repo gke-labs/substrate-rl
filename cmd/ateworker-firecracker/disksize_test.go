@@ -122,7 +122,9 @@ func TestRemoveStaleUpperTemplates(t *testing.T) {
 	files := map[string]time.Time{
 		"upper-template-8589934592.ext4":       now,
 		"upper-template-214748364800.ext4":     now, // v1 format: should be removed on upgrade
-		"upper-template-v2-214748364800.ext4":  now,
+		"upper-template-v2-214748364800.ext4":  now, // v2 format: root mode 0755
+		"upper-template-v3-214748364800.ext4":  now, // v3 test builds: root mode 0777
+		"upper-template-v4-214748364800.ext4":  now,
 		"upper-template-8589934592.ext4.tmp-1": now.Add(-2 * staleTempAge),
 		"upper-template-8589934592.ext4.tmp-2": now,
 		"etc-template.erofs":                   now,
@@ -138,7 +140,9 @@ func TestRemoveStaleUpperTemplates(t *testing.T) {
 	}
 	removeStaleUpperTemplates(dir, 200<<30, now)
 	for name, want := range map[string]bool{
-		"upper-template-v2-214748364800.ext4":  true,  // current format and size
+		"upper-template-v4-214748364800.ext4":  true,  // current format and size
+		"upper-template-v3-214748364800.ext4":  false, // v3 test builds
+		"upper-template-v2-214748364800.ext4":  false, // older v2 template
 		"upper-template-214748364800.ext4":     false, // legacy v1 template
 		"upper-template-8589934592.ext4":       false, // other size
 		"upper-template-8589934592.ext4.tmp-1": false, // old temp file

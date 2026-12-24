@@ -17,6 +17,7 @@
 package kata
 
 import (
+	"os"
 	"slices"
 	"testing"
 
@@ -192,5 +193,16 @@ func TestSpecToAgentPB_ForwardsCwd(t *testing.T) {
 	got := SpecToAgentPB(&specs.Spec{Process: &specs.Process{Cwd: "/work"}})
 	if got.GetProcess().GetCwd() != "/work" {
 		t.Fatalf("Process.Cwd = %q, want /work", got.GetProcess().GetCwd())
+	}
+}
+
+// FORK-ONLY(substrate-rl): device nodes such as /dev/net/tun reach the agent.
+func TestSpecToAgentPB_ForwardsDevices(t *testing.T) {
+	mode := os.FileMode(0o666)
+	uid, gid := uint32(0), uint32(0)
+	s := &specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/net/tun", Type: "c", Major: 10, Minor: 200, FileMode: &mode, UID: &uid, GID: &gid}}}}
+	got := SpecToAgentPB(s).GetLinux().GetDevices()
+	if len(got) != 1 || got[0].GetPath() != "/dev/net/tun" || got[0].GetMajor() != 10 || got[0].GetMinor() != 200 || got[0].GetFileMode() != 0o666 {
+		t.Fatalf("devices = %v, want /dev/net/tun c 10:200 0666", got)
 	}
 }

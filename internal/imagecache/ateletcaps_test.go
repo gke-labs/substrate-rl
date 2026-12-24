@@ -38,6 +38,7 @@ const (
 	capFowner      = 3
 	capFsetid      = 4
 	capSysAdmin    = 21
+	capSetfcap     = 31 // FORK-ONLY(substrate-rl)
 )
 
 // capSet is a capability set a root-gated test runs under, as root with
@@ -52,8 +53,9 @@ type capSet struct {
 var (
 	// ateletCaps is the set manifests/ate-install/atelet.yaml grants atelet.
 	ateletCaps = capSet{
-		bounding: "-all,+chown,+dac_override,+fowner,+fsetid",
-		eff:      1<<capChown | 1<<capDacOverride | 1<<capFowner | 1<<capFsetid,
+		// FORK-ONLY(substrate-rl): setfcap, for file capabilities.
+		bounding: "-all,+chown,+dac_override,+fowner,+fsetid,+setfcap",
+		eff:      1<<capChown | 1<<capDacOverride | 1<<capFowner | 1<<capFsetid | 1<<capSetfcap,
 	}
 	// gvisorWorkerCaps is the part of workerGvisorCapabilities
 	// (cmd/atecontroller/internal/controllers) that composing a rootfs uses.

@@ -660,12 +660,16 @@ func (s *AteWorkerService) buildActorContainers(actorUID string, actorDirs *atew
 	if err := ocispec.CheckPrivileged(containers); err != nil {
 		return nil, err
 	}
+	// FORK-ONLY(substrate-rl): rootless engines.
+	if err := ocispec.CheckRootlessEngine(containers); err != nil {
+		return nil, err
+	}
 	ctrs := make([]actorContainer, len(containers))
 	for i, c := range containers {
 		cn := c.GetName()
 		bundle := ociBundlePath(actorDirs, cn)
 		spec := ocispec.Build(ocispec.Options{ActorUID: actorUID, ActorDirs: actorDirs, Container: c})
-		if err := ocispec.ShapeMicroVM(spec, ocispec.MicroVMOptions{ActorDirs: actorDirs, ContainerName: cn, Privileged: c.GetContainerSpec().GetPrivileged()}); err != nil {
+		if err := ocispec.ShapeMicroVM(spec, ocispec.MicroVMOptions{ActorDirs: actorDirs, ContainerName: cn, Privileged: c.GetContainerSpec().GetPrivileged(), UnmaskedProcMount: c.GetContainerSpec().GetUnmaskedProcMount() /* FORK-ONLY(substrate-rl) */}); err != nil {
 			return nil, fmt.Errorf("while shaping the OCI spec for %q: %w", cn, err)
 		}
 		// Compose the bundle rootfs from the node's cached image layers (an

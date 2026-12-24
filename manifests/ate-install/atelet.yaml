@@ -300,6 +300,9 @@ spec:
         #   setuid file or setgid executable, and removing cached image content
         #   from another user's directories, also take FOWNER. Without either,
         #   unpacking such a layer fails.
+        # - SETFCAP (FORK-ONLY(substrate-rl)): writing the file capabilities an
+        #   image layer carries (security.capability), which binaries such as
+        #   newuidmap in docker:dind-rootless need.
         # runAsUser is pinned explicitly rather than relying on the base image's
         # default user.
         securityContext:
@@ -314,6 +317,7 @@ spec:
             - DAC_OVERRIDE
             - FOWNER
             - FSETID
+            - SETFCAP
         # Keep per-node reservations small; omit limits to allow usage to grow
         # with the number of hosted actors.
         resources:
