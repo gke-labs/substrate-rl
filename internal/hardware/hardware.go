@@ -180,6 +180,10 @@ func (r Requirement) attributeSatisfied(key, workerVal, snapVal string) bool {
 		w, ok := parseFeatureMask(workerVal)
 		return ok && r.cpuFeatures.subsetOf(w)
 	}
+	// FORK-ONLY(substrate-rl): match KVM TSC scaling capability and frequency within tolerance.
+	if key == AttrKVMTSC {
+		return kvmTSCSatisfied(workerVal, snapVal)
+	}
 	return workerVal == snapVal
 }
 

@@ -14,18 +14,30 @@
 
 package hardware
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+)
 
 const (
 	// AttrKVMTSC records the worker's KVM TSC scaling capability for microVM
 	// memory snapshots: "scalable" when KVM_CAP_TSC_CONTROL is available, or
-	// the host's nominal TSC frequency rounded to the nearest MHz (e.g.
-	// "2700mhz") when hardware TSC scaling is unavailable.
+	// the host's exact KVM_GET_TSC_KHZ frequency (e.g. "2699998khz") when
+	// hardware TSC scaling is unavailable.
 	AttrKVMTSC = "kvm_tsc"
 
 	// KVMTSCScalable is the AttrKVMTSC value reported when hardware KVM TSC
 	// scaling (KVM_CAP_TSC_CONTROL) is supported on the host.
 	KVMTSCScalable = "scalable"
+
+	// kvmTSCTolerancePPM is the maximum relative TSC frequency difference
+	// allowed between two non-scalable hosts, kept conservatively below Linux
+	// KVM's default ±250 ppm tsc_tolerance_ppm.
+	kvmTSCTolerancePPM = 200
+
+	kvmTSCKHzSuffix = "khz"
 )
 
 // KVMTSCInfo describes the host KVM subsystem's TSC scaling capability and
@@ -36,7 +48,7 @@ type KVMTSCInfo struct {
 }
 
 // FormatKVMTSCAttr formats info into the AttrKVMTSC compatibility attribute
-// value, or returns "" if TSC information is unavailable.
+// value, or returns "" if TSC information is not applicable or unavailable.
 func FormatKVMTSCAttr(info KVMTSCInfo) string {
 	if info.ScalingSupported {
 		return KVMTSCScalable
@@ -44,6 +56,55 @@ func FormatKVMTSCAttr(info KVMTSCInfo) string {
 	if info.TSCKHz == 0 {
 		return ""
 	}
-	mhz := (uint64(info.TSCKHz) + 500) / 1000
-	return fmt.Sprintf("%dmhz", mhz)
+	return fmt.Sprintf("%d%s", info.TSCKHz, kvmTSCKHzSuffix)
+}
+
+func parseKVMTSCKHz(val string) (uint64, bool) {
+	num, ok := strings.CutSuffix(val, kvmTSCKHzSuffix)
+	if !ok || num == "" || num[0] == '0' {
+		return 0, false
+	}
+	khz, err := strconv.ParseUint(num, 10, 32)
+	if err != nil || khz == 0 {
+		return 0, false
+	}
+	return khz, true
+}
+
+// kvmTSCSatisfied reports whether a worker's AttrKVMTSC value can memory-restore
+// a snapshot stamped with snapVal. A scalable worker restores any valid
+// snapshot; two non-scalable hosts match when their TSC frequencies agree
+// within kvmTSCTolerancePPM.
+func kvmTSCSatisfied(workerVal, snapVal string) bool {
+	var snapKHz uint64
+	if snapVal != KVMTSCScalable {
+		var ok bool
+		snapKHz, ok = parseKVMTSCKHz(snapVal)
+		if !ok {
+			return false
+		}
+	}
+	if workerVal == KVMTSCScalable {
+		return true
+	}
+	if snapVal == KVMTSCScalable {
+		return false
+	}
+	workerKHz, ok := parseKVMTSCKHz(workerVal)
+	if !ok {
+		return false
+	}
+	var diff uint64
+	if workerKHz >= snapKHz {
+		diff = workerKHz - snapKHz
+	} else {
+		diff = snapKHz - workerKHz
+	}
+	// Both values are bounded by math.MaxUint32, so multiplying by 1_000_000
+	// cannot overflow uint64.
+	const ppmScale = 1_000_000
+	if diff > math.MaxUint32 {
+		return false
+	}
+	return diff*ppmScale <= kvmTSCTolerancePPM*snapKHz
 }

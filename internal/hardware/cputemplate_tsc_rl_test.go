@@ -14,7 +14,11 @@
 
 package hardware
 
-import "testing"
+import (
+	"testing"
+
+	"go.ate.dev/substrate/api/ateapi/v1"
+)
 
 func TestFormatKVMTSCAttr(t *testing.T) {
 	cases := []struct {
@@ -23,16 +27,57 @@ func TestFormatKVMTSCAttr(t *testing.T) {
 		want string
 	}{
 		{"scalable", KVMTSCInfo{ScalingSupported: true, TSCKHz: 2695946}, "scalable"},
-		{"c3 2.70GHz slight drift", KVMTSCInfo{TSCKHz: 2699998}, "2700mhz"},
-		{"n2 2.80GHz slight drift", KVMTSCInfo{TSCKHz: 2800256}, "2800mhz"},
-		{"c4 2.30GHz exact", KVMTSCInfo{TSCKHz: 2300000}, "2300mhz"},
-		{"n4 2.10GHz exact", KVMTSCInfo{TSCKHz: 2100000}, "2100mhz"},
+		{"c3 2.70GHz exact khz", KVMTSCInfo{TSCKHz: 2699998}, "2699998khz"},
+		{"n2 2.80GHz exact khz", KVMTSCInfo{TSCKHz: 2800256}, "2800256khz"},
+		{"c4 2.30GHz exact khz", KVMTSCInfo{TSCKHz: 2300000}, "2300000khz"},
+		{"n4 2.10GHz exact khz", KVMTSCInfo{TSCKHz: 2100000}, "2100000khz"},
 		{"unavailable", KVMTSCInfo{}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := FormatKVMTSCAttr(tc.info); got != tc.want {
 				t.Errorf("FormatKVMTSCAttr(%+v) = %q, want %q", tc.info, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMatchesCompatKVMTSC(t *testing.T) {
+	compat := func(tsc string) *ateapi.VersionedSandboxCompat {
+		return &ateapi.VersionedSandboxCompat{
+			SchemaVersion: SchemaVersionV1,
+			Attributes: []*ateapi.AttributeEntry{
+				{Key: AttrKVMTSC, Value: tsc},
+			},
+		}
+	}
+
+	cases := []struct {
+		name      string
+		workerVal string
+		snapVal   string
+		want      bool
+	}{
+		{"exact khz match", "2300000khz", "2300000khz", true},
+		{"sub-ppm drift (c4 vs n1)", "2299998khz", "2300000khz", true},
+		{"across half-MHz boundary within 200 ppm", "2699510khz", "2699490khz", true},
+		{"exact 200 ppm upper bound", "2000400khz", "2000000khz", true},
+		{"exact 200 ppm lower bound", "1999600khz", "2000000khz", true},
+		{"just over 200 ppm rejected", "2000401khz", "2000000khz", false},
+		{"c3 to n2 rejected", "2800256khz", "2699998khz", false},
+		{"n4 to c4 rejected", "2300000khz", "2100000khz", false},
+		{"scalable worker restores non-scalable snapshot", "scalable", "2699998khz", true},
+		{"scalable worker restores scalable snapshot", "scalable", "scalable", true},
+		{"non-scalable worker rejects scalable snapshot", "2699998khz", "scalable", false},
+		{"scalable worker rejects malformed snapshot", "scalable", "bogus", false},
+		{"zero khz rejected", "0khz", "0khz", false},
+		{"leading zero rejected", "02300000khz", "2300000khz", false},
+		{"legacy mhz format rejected", "2700mhz", "2700mhz", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := MatchesCompat(compat(tc.workerVal), compat(tc.snapVal)); got != tc.want {
+				t.Errorf("MatchesCompat(worker=%q, snap=%q) = %v, want %v", tc.workerVal, tc.snapVal, got, tc.want)
 			}
 		})
 	}

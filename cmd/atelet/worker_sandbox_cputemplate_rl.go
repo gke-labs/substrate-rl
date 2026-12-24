@@ -18,15 +18,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"go.ate.dev/substrate/internal/hardware"
+	"go.ate.dev/substrate/internal/proto/ateletpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
-// microVMCPUModel returns the AttrCPUModel value for a microVM runtime version.
-// When the version omits the optional cpu-template-map asset, or the host CPU
-// is not listed in the map, it returns the raw host model unchanged. When the
-// host matches a Firecracker template entry, it returns "template:<profile>",
-// memoized by the cpu-template-map asset's SHA256 digest.
+// microVMCPUModel validates and returns the AttrCPUModel value for a microVM
+// runtime version before full-bundle asset staging. When the version omits the
+// optional cpu-template-map asset, or the host CPU is not listed in the map,
+// it returns the raw host model unchanged. When the host matches a Firecracker
+// template entry, it returns "template:<profile>", memoized by the
+// cpu-template-map asset's SHA256 digest.
 func (s *workerSandboxSyncer) microVMCPUModel(ctx context.Context, v hashedVersion, vendor, model string) (string, error) {
 	entry, ok := v.rec.Assets[hardware.AssetCPUTemplateMap]
 	if !ok {
@@ -47,7 +53,13 @@ func (s *workerSandboxSyncer) microVMCPUModel(ctx context.Context, v hashedVersi
 	}
 	s.mu.Unlock()
 
-	paths, done, err := s.stageScratch(ctx, v.rec)
+	// Stage only the small cpu-template-map asset so invalid configs fail
+	// permanently without downloading or double-staging the full microVM bundle.
+	mapRec := &sandboxAssetsRecord{
+		SandboxClass: v.rec.SandboxClass,
+		Assets:       map[string]assetEntry{hardware.AssetCPUTemplateMap: entry},
+	}
+	paths, done, err := s.stageScratch(ctx, mapRec)
 	if err != nil {
 		return "", err
 	}
@@ -77,4 +89,44 @@ func (s *workerSandboxSyncer) microVMCPUModel(ctx context.Context, v hashedVersi
 	s.cpuTemplateModels[digest] = resolved
 	s.mu.Unlock()
 	return resolved, nil
+}
+
+// validateCPUTemplateWorkerCapabilities rejects SetWorkerSandboxRuntimes when
+// any runtime advertises a template:<profile> cpu_model without the worker
+// declaring hardware.CapFirecrackerCPUTemplate. This keeps older workers that
+// ignore cpu-template-map from registering raw host CPUs as templated.
+func validateCPUTemplateWorkerCapabilities(req *ateletpb.SetWorkerSandboxRuntimesRequest) error {
+	for _, c := range req.GetSandboxClasses() {
+		if !classUsesCPUTemplate(c) {
+			continue
+		}
+		if slices.Contains(c.GetDeclaredCapabilities().GetSupported(), hardware.CapFirecrackerCPUTemplate) {
+			continue
+		}
+		return status.Errorf(codes.InvalidArgument,
+			"sandbox class %q advertises a %q %s without declaring capability %q",
+			c.GetSandboxClass(), hardware.CPUModelTemplatePrefix, hardware.AttrCPUModel, hardware.CapFirecrackerCPUTemplate)
+	}
+	return nil
+}
+
+func classUsesCPUTemplate(c *ateletpb.WorkerSandboxClass) bool {
+	if runtimeUsesCPUTemplate(c.GetDefaultRuntime()) {
+		return true
+	}
+	for _, rt := range c.GetRestorableRuntimes() {
+		if runtimeUsesCPUTemplate(rt) {
+			return true
+		}
+	}
+	return false
+}
+
+func runtimeUsesCPUTemplate(rt *ateletpb.WorkerSandboxRuntime) bool {
+	for _, attr := range rt.GetVersion().GetAttributes() {
+		if attr.GetKey() == hardware.AttrCPUModel && strings.HasPrefix(attr.GetValue(), hardware.CPUModelTemplatePrefix) {
+			return true
+		}
+	}
+	return false
 }

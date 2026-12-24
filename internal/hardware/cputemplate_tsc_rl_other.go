@@ -16,7 +16,8 @@
 
 package hardware
 
-// ProbeKVMTSC reports TSC scaling as not applicable on non-linux/amd64 hosts.
+// ProbeKVMTSC returns a zero KVMTSCInfo on non-linux/amd64 builds so
+// AttrKVMTSC is omitted.
 func ProbeKVMTSC() (KVMTSCInfo, error) {
-	return KVMTSCInfo{ScalingSupported: true}, nil
+	return KVMTSCInfo{}, nil
 }

@@ -15,6 +15,7 @@
 package hardware
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -65,6 +66,20 @@ func TestLookupCPUTemplate(t *testing.T) {
 	if profile, cfg, matched, err := LookupCPUTemplate(p, "GenuineIntel", "6:173"); err != nil || matched || profile != "" || cfg != nil {
 		t.Fatalf("unmapped model got (%q, %s, %v, %v), want empty/false/nil", profile, string(cfg), matched, err)
 	}
+
+	// Oversized file fails with ErrInvalidCPUTemplateMap.
+	bigPath := filepath.Join(t.TempDir(), "big.json")
+	if err := os.WriteFile(bigPath, bytes.Repeat([]byte(" "), maxCPUTemplateMapBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := LookupCPUTemplate(bigPath, "GenuineIntel", "6:143"); !errors.Is(err, ErrInvalidCPUTemplateMap) {
+		t.Fatalf("oversized file err = %v, want ErrInvalidCPUTemplateMap", err)
+	}
+
+	// Missing file returns an OS error, not ErrInvalidCPUTemplateMap.
+	if _, _, _, err := LookupCPUTemplate(filepath.Join(t.TempDir(), "missing.json"), "GenuineIntel", "6:143"); err == nil || errors.Is(err, ErrInvalidCPUTemplateMap) {
+		t.Fatalf("missing file err = %v, want non-schema OS error", err)
+	}
 }
 
 func TestParseCPUTemplateMapErrors(t *testing.T) {
@@ -73,6 +88,7 @@ func TestParseCPUTemplateMapErrors(t *testing.T) {
 		body string
 	}{
 		{"empty", ""},
+		{"empty object", "{}"},
 		{"null", "null"},
 		{"bad json", "{"},
 		{"trailing garbage", `{}{}`},
