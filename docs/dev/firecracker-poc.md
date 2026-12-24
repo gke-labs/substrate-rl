@@ -182,14 +182,15 @@ To allow `MEMORY` snapshot restores across different CPU generations (for exampl
 - When the host matches an entry, `atelet` stamps `cpu_model=template:<profile>` instead of the raw `family:model`, and `ateworker-firecracker` sends `PUT /cpu-config` on cold boots (never on `PUT /snapshot/load`). Unmapped hosts fail closed to their raw `family:model`.
 - `atelet` checks JSON syntax and the 50 KiB per-model size cap. Firecracker validates the `/cpu-config` top-level keys on cold boot, so a mistyped key still registers `template:<profile>` and fails at `PUT /cpu-config`.
 - `ateworker-firecracker` declares the `firecracker-cpu-template` capability; `atelet` rejects `template:<profile>` runtimes from older workers that do not declare it.
-- On `linux/amd64`, `ateworker-firecracker` probes `/dev/kvm` at startup and stamps `kvm_tsc=scalable` when `KVM_CAP_TSC_CONTROL` is supported, or `<N>khz` (`KVM_GET_TSC_KHZ`) otherwise. A `scalable` worker restores any valid `kvm_tsc` snapshot; two non-scalable hosts match when `snap >= worker` (handled by Linux KVM software `tsc_catchup`) or within `200 ppm` below `worker`, and fall back to `ROOTFS` otherwise.
-- **Upgrade and rollback:** While `ateworker-firecracker` rolls ahead of `ate-api-server`, an older `ate-api-server` compares `kvm_tsc` by exact string equality, so `scalable` vs `<N>khz` or sub-ppm drift temporarily falls back to `ROOTFS` until `ate-api-server` updates. If workers roll back to a build that does not report `kvm_tsc`, snapshots already stamped with `kvm_tsc` do not match those workers and fall back to `ROOTFS` (cold boot) until re-checkpointed.
+- On `linux/amd64`, `ateworker-firecracker` probes `/dev/kvm` at startup and stamps `kvm_tsc=scalable` when `KVM_CAP_TSC_CONTROL` is supported, or `<N>khz` (`KVM_GET_TSC_KHZ`) otherwise. A `scalable` worker restores any valid `kvm_tsc` snapshot. Two non-scalable hosts match when `snap >= worker` (handled by Linux KVM software `tsc_catchup`) or within `200 ppm` below `worker`, and fall back to `ROOTFS` otherwise.
+- **Upgrade and rollback:** While `ateworker-firecracker` rolls ahead of `ate-api-server`, an older `ate-api-server` compares `kvm_tsc` by exact string equality, so `scalable` vs `<N>khz`, sub-ppm drift, and faster-to-slower hops (for example `2300000khz` -> `2100000khz`) temporarily fall back to `ROOTFS` until `ate-api-server` updates. If workers roll back to a build that does not report `kvm_tsc`, snapshots already stamped with `kvm_tsc` do not match those workers and fall back to `ROOTFS` (cold boot) until re-checkpointed.
 
 ## Limitations
 
 - `amd64` only (`arm64` is not wired).
 - External CSI volumes return `Unimplemented`.
 - No `jailer` (uses a capability-dropped netns helper + default Firecracker seccomp).
+- Without hardware TSC scaling (`KVM_CAP_TSC_CONTROL == 0`), faster-to-slower `MEMORY` restores run in Linux KVM software `tsc_catchup` mode with no upper frequency-gap cap. Between VM-exits the raw TSC ticks at the slower host rate and steps forward on VM-entry, so guest code reading the TSC directly can see clock jumps that grow with the frequency gap. The destination worker also stamps its own lower `kvm_tsc` rate on the next snapshot, so a round-trip back to the faster host (for example `c4 -> n4 -> c4`) falls back to `ROOTFS` (cold boot) on the return hop.
 
 ## Bare-metal A/B summary
 

@@ -35,7 +35,8 @@ const (
 	// TSC frequency may sit below a non-scalable destination worker's host TSC
 	// frequency, kept conservatively below Linux KVM's default 250 ppm
 	// tsc_tolerance_ppm. Higher snapshot frequencies (snapKHz >= workerKHz)
-	// are accepted unconditionally because KVM handles them via tsc_catchup.
+	// are accepted without an upper cap so faster-to-slower MEMORY restores
+	// stay available via Linux KVM software tsc_catchup.
 	kvmTSCTolerancePPM = 200
 
 	kvmTSCKHzSuffix = "khz"
@@ -74,7 +75,7 @@ func parseKVMTSCKHz(val string) (uint64, bool) {
 
 // kvmTSCSatisfied reports whether a worker's AttrKVMTSC value can memory-restore
 // a snapshot stamped with snapVal. A scalable worker restores any valid
-// snapshot; two non-scalable hosts match when snapKHz >= workerKHz (handled by
+// snapshot. Two non-scalable hosts match when snapKHz >= workerKHz (handled by
 // Linux KVM software tsc_catchup) or when snapKHz sits within
 // kvmTSCTolerancePPM below workerKHz.
 func kvmTSCSatisfied(workerVal, snapVal string) bool {
