@@ -115,7 +115,7 @@ func TestParseCPUTemplateMapErrors(t *testing.T) {
 
 func TestParseCPUTemplateMapModelPayloadBounds(t *testing.T) {
 	// Empty object (baseline host) and arbitrary top-level keys remain valid;
-	// Firecracker owns /cpu-config schema key enforcement.
+	// Firecracker validates the /cpu-config keys.
 	valid, err := ParseCPUTemplateMap([]byte(`{
 		"GenuineIntel": {
 			"profile": "intel-t2",
