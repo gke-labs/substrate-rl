@@ -302,7 +302,7 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 		return nil, "", nil, err
 	}
 	defer leaf.Close()
-	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), rootfsUpperDir(p.actorDirs), kernel, image, "", disks.drivePaths())
+	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), p.actorDirs.GetCheckpointDir(), rootfsUpperDir(p.actorDirs), kernel, image, "", disks.drivePaths())
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -403,6 +403,11 @@ func (s *AteWorkerService) cleanupFailedActivation(
 	s.cleanupSandboxState(cleanupCtx, attr.UID)
 	if err := os.RemoveAll(rootfsUpperDir(actorDirs)); err != nil {
 		slog.WarnContext(cleanupCtx, "Failed to remove rootfs upper dir after failure", slog.Any("err", err))
+	}
+	if stageDir := snapshotStageDir(actorDirs.GetRootDir(), actorDirs.GetCheckpointDir()); stageDir != "" {
+		if err := os.RemoveAll(stageDir); err != nil {
+			slog.WarnContext(cleanupCtx, "Failed to remove snapshot stage dir after failure", slog.Any("err", err))
+		}
 	}
 	if err := imagecache.UnmountAllUnder(actorDirs.GetOciBundleDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		slog.WarnContext(cleanupCtx, "Failed to unmount bundle rootfs overlays after failure", slog.Any("err", err))

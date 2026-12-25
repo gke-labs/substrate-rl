@@ -290,23 +290,92 @@ func chooseSnapshotFn(client *fc.Client, ra *runningActor) (bool, func(context.C
 
 func finalizeSnapshotFiles(ctx context.Context, stage, checkpointDir string, full, merge bool) error {
 	if stage != checkpointDir {
-		copyMem := fc.CopySparseFile
-		if merge {
-			// CopyExtents preserves explicit zeroed pages in a Diff delta so they overwrite non-zero base pages.
-			copyMem = fc.CopyExtents
+		moved, err := tryMoveSnapshotFiles(stage, checkpointDir)
+		if err != nil {
+			return err
 		}
-		if err := fc.CopySparseFile(ctx, filepath.Join(stage, vmStateFile), filepath.Join(checkpointDir, vmStateFile)); err != nil {
-			return fmt.Errorf("copying staged %s: %w", vmStateFile, err)
+		if !moved {
+			copyMem := fc.CopySparseFile
+			if merge {
+				// CopyExtents preserves explicit zeroed pages in a Diff delta so they overwrite non-zero base pages.
+				copyMem = fc.CopyExtents
+			}
+			if err := fc.CopySparseFile(ctx, filepath.Join(stage, vmStateFile), filepath.Join(checkpointDir, vmStateFile)); err != nil {
+				return fmt.Errorf("copying staged %s: %w", vmStateFile, err)
+			}
+			if err := copyMem(ctx, filepath.Join(stage, memoryRangesFile), filepath.Join(checkpointDir, memoryRangesFile)); err != nil {
+				return fmt.Errorf("copying staged %s: %w", memoryRangesFile, err)
+			}
+			return nil
 		}
-		if err := copyMem(ctx, filepath.Join(stage, memoryRangesFile), filepath.Join(checkpointDir, memoryRangesFile)); err != nil {
-			return fmt.Errorf("copying staged %s: %w", memoryRangesFile, err)
-		}
-		return nil
 	}
 	if full || !merge {
 		return sparsifyInPlace(ctx, filepath.Join(checkpointDir, memoryRangesFile))
 	}
 	return nil
+}
+
+func checkRegularSnapshotFile(path, name string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("stat staged %s: %w", name, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("staged %s is not a regular file (mode %s)", name, fi.Mode())
+	}
+	return nil
+}
+
+// tryMoveSnapshotFiles renames staged snapshot files into checkpointDir when both
+// live on the same filesystem, avoiding a full-file copy on tmpfs. Because stage
+// is jail-writable, each entry is verified to be a regular file via os.Lstat
+// after moving into root-owned checkpointDir (or before returning on EXDEV for
+// the copy fallback) so a compromised VMM cannot smuggle symlinks or FIFOs.
+// Returns (false, nil) on EXDEV so callers fall back to sparse/extent copying.
+func tryMoveSnapshotFiles(stage, checkpointDir string) (bool, error) {
+	srcState, dstState := filepath.Join(stage, vmStateFile), filepath.Join(checkpointDir, vmStateFile)
+	srcMem, dstMem := filepath.Join(stage, memoryRangesFile), filepath.Join(checkpointDir, memoryRangesFile)
+	rollbackState := func() {
+		if err := os.Rename(dstState, srcState); err != nil {
+			_ = os.RemoveAll(dstState)
+		}
+	}
+	if err := os.Rename(srcState, dstState); err != nil {
+		if errors.Is(err, unix.EXDEV) {
+			if err := checkRegularSnapshotFile(srcState, vmStateFile); err != nil {
+				return false, err
+			}
+			if err := checkRegularSnapshotFile(srcMem, memoryRangesFile); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		return false, fmt.Errorf("moving staged %s: %w", vmStateFile, err)
+	}
+	if err := checkRegularSnapshotFile(dstState, vmStateFile); err != nil {
+		_ = os.RemoveAll(dstState)
+		return false, err
+	}
+	if err := os.Rename(srcMem, dstMem); err != nil {
+		if errors.Is(err, unix.EXDEV) {
+			rollbackState()
+			if err := checkRegularSnapshotFile(srcState, vmStateFile); err != nil {
+				return false, err
+			}
+			if err := checkRegularSnapshotFile(srcMem, memoryRangesFile); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		rollbackState()
+		return false, fmt.Errorf("moving staged %s: %w", memoryRangesFile, err)
+	}
+	if err := checkRegularSnapshotFile(dstMem, memoryRangesFile); err != nil {
+		_ = os.RemoveAll(dstMem)
+		rollbackState()
+		return false, err
+	}
+	return true, nil
 }
 
 func sparsifyInPlace(ctx context.Context, path string) error {

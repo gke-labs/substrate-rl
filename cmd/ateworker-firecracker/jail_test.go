@@ -18,6 +18,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,6 +28,7 @@ import (
 	"testing"
 
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/kata"
+	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 )
 
 // useTempJailState points the jail uid registry at a temp dir and makes the
@@ -138,18 +140,37 @@ func TestParseMountsUnder(t *testing.T) {
 
 func TestNewJailLaunch(t *testing.T) {
 	useTempJailState(t, "000001ffffffffff")
-	if j, err := newJailLaunch("", "u", "/actors/u", "/actors/u/rootfs-upper", "k", "i", "", nil); j != nil || err != nil {
+	if j, err := newJailLaunch("", "u", "/actors/u", "/snapshots/u/checkpoint-state", "/actors/u/rootfs-upper", "k", "i", "", nil); j != nil || err != nil {
 		t.Errorf("newJailLaunch without a jailer = %v, %v, want nil, nil", j, err)
 	}
-	j, err := newJailLaunch("/actors/u/sandbox-assets/jailer", "u", "/actors/u", "/actors/u/rootfs-upper",
+	j, err := newJailLaunch("/actors/u/sandbox-assets/jailer", "u", "/actors/u", "/snapshots/u/checkpoint-state", "/actors/u/rootfs-upper",
 		"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore",
 		[]string{"/actors/u/rootfs-upper/upper.ext4", "/cache/vmdk/abc/image.vmdk"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{kata.VMDir("u"), "/actors/u/rootfs-upper", snapshotStageDir("/actors/u")} {
+	for _, want := range []string{kata.VMDir("u"), "/actors/u/rootfs-upper", "/snapshots/u/fc-snapshot-stage"} {
 		if !slices.Contains(j.spec.rw, want) {
 			t.Errorf("rw = %v, want %s", j.spec.rw, want)
+		}
+	}
+	if j.spec.snapshotStage != "/snapshots/u/fc-snapshot-stage" {
+		t.Errorf("snapshotStage = %q, want /snapshots/u/fc-snapshot-stage", j.spec.snapshotStage)
+	}
+	for _, tc := range []struct {
+		root, ckpt, want string
+	}{
+		{"/actors/u", "/snapshots/u/checkpoint-state", "/snapshots/u/fc-snapshot-stage"},
+		{"/actors/u", "/snapshots/u/checkpoint-state/", "/snapshots/u/fc-snapshot-stage"},
+		{"/actors/u", "", "/actors/u/fc-snapshot-stage"},
+		{"/actors/u", "/", "/actors/u/fc-snapshot-stage"},
+		{"/actors/u", "/checkpoint-state", "/actors/u/fc-snapshot-stage"},
+		{"/actors/u", "checkpoint-state", "/actors/u/fc-snapshot-stage"},
+		{"/actors/u", ".", "/actors/u/fc-snapshot-stage"},
+		{"", "", ""},
+	} {
+		if got := snapshotStageDir(tc.root, tc.ckpt); got != tc.want {
+			t.Errorf("snapshotStageDir(%q, %q) = %q, want %q", tc.root, tc.ckpt, got, tc.want)
 		}
 	}
 	for _, want := range []string{"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore", "/cache/vmdk/abc"} {
@@ -164,8 +185,208 @@ func TestNewJailLaunch(t *testing.T) {
 		t.Errorf("owner = %d:%d, want the jail's", uid, gid)
 	}
 	readProcStatus = func() ([]byte, error) { return []byte("CapEff:\t00000000002000db\n"), nil }
-	if _, err := newJailLaunch("/actors/v/sandbox-assets/jailer", "v", "/actors/v", "/actors/v/rootfs-upper", "k", "i", "", nil); err == nil {
+	if _, err := newJailLaunch("/actors/v/sandbox-assets/jailer", "v", "/actors/v", "/snapshots/v/checkpoint-state", "/actors/v/rootfs-upper", "k", "i", "", nil); err == nil {
 		t.Error("newJailLaunch without the jailer capabilities: want an error")
+	}
+}
+
+func TestFinalizeSnapshotFilesSameFSRename(t *testing.T) {
+	setupDirs := func(t *testing.T) (stage, ckpt string) {
+		t.Helper()
+		root := t.TempDir()
+		stage = filepath.Join(root, snapshotStageDirName, "run1")
+		ckpt = filepath.Join(root, "checkpoint-state")
+		for _, d := range []string{stage, ckpt} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return stage, ckpt
+	}
+	mustIno := func(t *testing.T, path string) uint64 {
+		t.Helper()
+		var st syscall.Stat_t
+		if err := syscall.Lstat(path, &st); err != nil {
+			t.Fatalf("lstat %s: %v", path, err)
+		}
+		return st.Ino
+	}
+
+	t.Run("non_merge_full_reclaims_zero_pages", func(t *testing.T) {
+		stage, ckpt := setupDirs(t)
+		srcState := filepath.Join(stage, vmStateFile)
+		srcMem := filepath.Join(stage, memoryRangesFile)
+		if err := os.WriteFile(srcState, []byte("vmstate"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 64*4096)
+		copy(buf[:4096], bytes.Repeat([]byte("A"), 4096))
+		if err := os.WriteFile(srcMem, buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srcStateIno := mustIno(t, srcState)
+		srcMemIno := mustIno(t, srcMem)
+		beforeBlocks := mustStatBlocks(t, srcMem)
+
+		if err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false); err != nil {
+			t.Fatalf("finalizeSnapshotFiles: %v", err)
+		}
+		dstState := filepath.Join(ckpt, vmStateFile)
+		dstMem := filepath.Join(ckpt, memoryRangesFile)
+		if got := mustIno(t, dstState); got != srcStateIno {
+			t.Errorf("%s inode = %d, want %d", vmStateFile, got, srcStateIno)
+		}
+		if got := mustIno(t, dstMem); got != srcMemIno {
+			t.Errorf("%s inode = %d, want %d", memoryRangesFile, got, srcMemIno)
+		}
+		if _, err := os.Lstat(srcState); !os.IsNotExist(err) {
+			t.Errorf("expected staged %s moved away, err = %v", vmStateFile, err)
+		}
+		if _, err := os.Lstat(srcMem); !os.IsNotExist(err) {
+			t.Errorf("expected staged %s moved away, err = %v", memoryRangesFile, err)
+		}
+		if afterBlocks := mustStatBlocks(t, dstMem); afterBlocks >= beforeBlocks {
+			t.Errorf("non-merge rename did not reclaim zero-page blocks: before=%d after=%d", beforeBlocks, afterBlocks)
+		}
+		got, err := os.ReadFile(dstMem)
+		if err != nil || !bytes.Equal(got, buf) {
+			t.Fatalf("memory-ranges content mismatch: err=%v len=%d", err, len(got))
+		}
+	})
+
+	t.Run("merge_diff_preserves_zero_pages", func(t *testing.T) {
+		stage, ckpt := setupDirs(t)
+		srcState := filepath.Join(stage, vmStateFile)
+		srcMem := filepath.Join(stage, memoryRangesFile)
+		if err := os.WriteFile(srcState, []byte("vmstate-diff"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 64*4096)
+		copy(buf[:4096], bytes.Repeat([]byte("B"), 4096))
+		if err := os.WriteFile(srcMem, buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srcStateIno := mustIno(t, srcState)
+		srcMemIno := mustIno(t, srcMem)
+		beforeBlocks := mustStatBlocks(t, srcMem)
+
+		if err := finalizeSnapshotFiles(t.Context(), stage, ckpt, false, true); err != nil {
+			t.Fatalf("finalizeSnapshotFiles(merge=true): %v", err)
+		}
+		dstState := filepath.Join(ckpt, vmStateFile)
+		dstMem := filepath.Join(ckpt, memoryRangesFile)
+		if got := mustIno(t, dstState); got != srcStateIno {
+			t.Errorf("%s inode = %d, want %d", vmStateFile, got, srcStateIno)
+		}
+		if got := mustIno(t, dstMem); got != srcMemIno {
+			t.Errorf("%s inode = %d, want %d", memoryRangesFile, got, srcMemIno)
+		}
+		if afterBlocks := mustStatBlocks(t, dstMem); afterBlocks != beforeBlocks {
+			t.Errorf("merge=true modified allocated zero-page blocks: before=%d after=%d", beforeBlocks, afterBlocks)
+		}
+	})
+
+	t.Run("rejects_symlink_in_stage", func(t *testing.T) {
+		for _, badFile := range []string{vmStateFile, memoryRangesFile} {
+			t.Run(badFile, func(t *testing.T) {
+				stage, ckpt := setupDirs(t)
+				hostTarget := filepath.Join(t.TempDir(), "host-secret")
+				origData := bytes.Repeat([]byte("S"), 8192)
+				if err := os.WriteFile(hostTarget, origData, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if badFile == vmStateFile {
+					if err := os.Symlink(hostTarget, filepath.Join(stage, vmStateFile)); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(stage, memoryRangesFile), make([]byte, 4096), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := os.WriteFile(filepath.Join(stage, vmStateFile), []byte("ok"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(hostTarget, filepath.Join(stage, memoryRangesFile)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false)
+				if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+					t.Fatalf("finalizeSnapshotFiles with symlink %s = %v, want non-regular error", badFile, err)
+				}
+				for _, name := range []string{vmStateFile, memoryRangesFile} {
+					if _, lerr := os.Lstat(filepath.Join(ckpt, name)); !os.IsNotExist(lerr) {
+						t.Errorf("expected %s absent from ckpt after rejection, lstat err = %v", name, lerr)
+					}
+				}
+				got, err := os.ReadFile(hostTarget)
+				if err != nil || !bytes.Equal(got, origData) {
+					t.Errorf("host target modified: err=%v equal=%v", err, bytes.Equal(got, origData))
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_fifo_in_stage", func(t *testing.T) {
+		stage, ckpt := setupDirs(t)
+		if err := os.WriteFile(filepath.Join(stage, vmStateFile), []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(filepath.Join(stage, memoryRangesFile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false)
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("finalizeSnapshotFiles with FIFO = %v, want non-regular error", err)
+		}
+		for _, name := range []string{vmStateFile, memoryRangesFile} {
+			if _, lerr := os.Lstat(filepath.Join(ckpt, name)); !os.IsNotExist(lerr) {
+				t.Errorf("expected %s absent from ckpt after FIFO rejection, lstat err = %v", name, lerr)
+			}
+		}
+	})
+
+	t.Run("rolls_back_vmstate_on_mem_rename_error", func(t *testing.T) {
+		stage, ckpt := setupDirs(t)
+		srcState := filepath.Join(stage, vmStateFile)
+		if err := os.WriteFile(srcState, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false); err == nil {
+			t.Fatal("expected error when memory-ranges is missing")
+		}
+		if _, err := os.Lstat(filepath.Join(ckpt, vmStateFile)); !os.IsNotExist(err) {
+			t.Errorf("expected %s rolled back out of ckpt, lstat err = %v", vmStateFile, err)
+		}
+	})
+}
+
+func TestTeardownActorRemovesSnapshotStageDir(t *testing.T) {
+	useTempJailState(t, "000001ffffffffff")
+
+	root := t.TempDir()
+	actorRoot := filepath.Join(root, "actors", "u1")
+	ckptDir := filepath.Join(root, "snapshots", "u1", "checkpoint-state")
+	stageDir := snapshotStageDir(actorRoot, ckptDir)
+	staleFile := filepath.Join(stageDir, "fc-snapshot-stale", memoryRangesFile)
+	if err := os.MkdirAll(filepath.Dir(staleFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleFile, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &AteWorkerService{cgroupKillAvailable: true}
+	actorDirs := &ateworkerpb.ActorDirs{
+		RootDir:       actorRoot,
+		CheckpointDir: ckptDir,
+		OciBundleDir:  filepath.Join(actorRoot, "bundles"),
+	}
+	if err := svc.teardownActor(t.Context(), "u1", actorDirs, nil); err != nil {
+		t.Fatalf("teardownActor: %v", err)
+	}
+	if _, err := os.Lstat(stageDir); !os.IsNotExist(err) {
+		t.Errorf("expected %s removed by teardownActor, lstat err = %v", stageDir, err)
 	}
 }
 
