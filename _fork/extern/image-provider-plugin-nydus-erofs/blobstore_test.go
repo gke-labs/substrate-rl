@@ -466,10 +466,12 @@ func TestFetchWindowEndOverflowClamped(t *testing.T) {
 		WindowSizeBytes:  winSize,
 		UpstreamScheme:   "http",
 	})
-	// With non-power-of-two winSize=4097, start=(MaxUint64/winSize)*winSize=MaxUint64-230,
-	// so winSize-1 (4096) > MaxUint64-start (230) and the overflow clamp branch is exercised.
+	// The last window must extend past MaxUint64 to exercise the clamp.
 	winIdx := uint64(math.MaxUint64) / winSize
 	start := winIdx * winSize
+	if winSize-1 <= math.MaxUint64-start {
+		t.Fatal("test window ends without overflowing")
+	}
 	if _, err := bs.fetchWindow(context.Background(), strings.Repeat("7", 64), upHost, "p/r", strings.Repeat("a", 64), 0, winIdx); err != nil {
 		t.Fatalf("fetchWindow near MaxUint64 failed: %v", err)
 	}
