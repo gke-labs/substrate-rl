@@ -599,16 +599,48 @@ func dialAgentRetry(
 	timeout time.Duration,
 	stopped <-chan struct{},
 ) (*kata.AgentClient, error) {
+	return dialAgentRetrySchedule(ctx, vsockPath, timeout, stopped, []time.Duration{agentDialAttemptTimeout}, agentDialInterval)
+}
+
+func dialAgentRetrySchedule(
+	ctx context.Context,
+	vsockPath string,
+	timeout time.Duration,
+	stopped <-chan struct{},
+	attemptTimeouts []time.Duration,
+	interval time.Duration,
+) (*kata.AgentClient, error) {
+	return dialAgentRetryScheduleWith(ctx, vsockPath, timeout, stopped, attemptTimeouts, interval, func(dctx context.Context) (*kata.AgentClient, error) {
+		return kata.DialAgent(dctx, vsockPath)
+	})
+}
+
+func dialAgentRetryScheduleWith(
+	ctx context.Context,
+	vsockPath string,
+	timeout time.Duration,
+	stopped <-chan struct{},
+	attemptTimeouts []time.Duration,
+	interval time.Duration,
+	dial func(context.Context) (*kata.AgentClient, error),
+) (*kata.AgentClient, error) {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
+	attempt := 0
 	for {
 		select {
 		case <-stopped:
 			return nil, fmt.Errorf("%w (firecracker process exited): %v", errGuestStopped, lastErr)
 		default:
 		}
-		dctx, cancel := context.WithTimeout(ctx, agentDialAttemptTimeout)
-		ac, err := kata.DialAgent(dctx, vsockPath)
+		perAttempt := agentDialAttemptTimeout
+		if len(attemptTimeouts) > 0 {
+			idx := min(attempt, len(attemptTimeouts)-1)
+			perAttempt = attemptTimeouts[idx]
+		}
+		attempt++
+		dctx, cancel := context.WithTimeout(ctx, perAttempt)
+		ac, err := dial(dctx)
 		cancel()
 		if err == nil {
 			return ac, nil
@@ -625,7 +657,7 @@ func dialAgentRetry(
 			return nil, ctx.Err()
 		case <-stopped:
 			return nil, fmt.Errorf("%w (firecracker process exited): %w", errGuestStopped, lastErr)
-		case <-time.After(agentDialInterval):
+		case <-time.After(interval):
 		}
 	}
 }
