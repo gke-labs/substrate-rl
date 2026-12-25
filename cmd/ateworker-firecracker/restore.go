@@ -223,7 +223,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		return err
 	}
 
-	leaf, err := cgroup.OpenActorLeaf(p.actorUID, p.size.MilliCPU, p.size.CPUWeight(), s.leafMemoryHigh(p.size.MemoryBytes))
+	leaf, err := s.openRestoreActorLeaf(ctx, p, restoreDir)
 	if err != nil {
 		return err
 	}
@@ -294,6 +294,38 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		return err
 	}
 	return nil
+}
+
+func (s *AteWorkerService) openRestoreActorLeaf(ctx context.Context, p actorBootParams, restoreDir string) (*cgroup.ActorLeaf, error) {
+	return s.openRestoreActorLeafWith(ctx, p, restoreDir, cgroup.OpenActorLeaf)
+}
+
+func (s *AteWorkerService) openRestoreActorLeafWith(
+	ctx context.Context,
+	p actorBootParams,
+	restoreDir string,
+	openLeaf func(actorUID string, milliCPU, cpuWeight, memoryHigh int64) (*cgroup.ActorLeaf, error),
+) (*cgroup.ActorLeaf, error) {
+	memHigh, shmemBytes := s.restoreMemoryAllowance(ctx, restoreDir, p.size.MemoryBytes)
+	if shmemBytes > 0 {
+		// Book tmpfs shmem before waiting on borrow so concurrent snapshot
+		// writeback flushes dirty page cache before Firecracker faults pages in.
+		s.setRestoreShmemBytes(p.actorUID, shmemBytes)
+		if s.borrow != nil {
+			if err := s.borrow.Wait(ctx); err != nil {
+				s.setRestoreShmemBytes(p.actorUID, 0)
+				return nil, err
+			}
+		}
+	}
+	leaf, err := openLeaf(p.actorUID, p.size.MilliCPU, p.size.CPUWeight(), memHigh)
+	if err != nil {
+		if shmemBytes > 0 {
+			s.setRestoreShmemBytes(p.actorUID, 0)
+		}
+		return nil, err
+	}
+	return leaf, nil
 }
 
 func loadAndResumeSnapshot(

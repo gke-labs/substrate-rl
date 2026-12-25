@@ -23,6 +23,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -37,12 +38,14 @@ import (
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/third_party/kata/agentpb"
 	"go.ate.dev/substrate/internal/actorlog"
 	"go.ate.dev/substrate/internal/apierror"
+	"go.ate.dev/substrate/internal/ateworker/cgroup"
 	"go.ate.dev/substrate/internal/ateworker/memborrow"
 	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/sizing"
 	"go.ate.dev/substrate/internal/workerstats"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 )
 
@@ -201,12 +204,187 @@ func TestMemoryWatchConfigAndBooking(t *testing.T) {
 
 	svc := NewService("pod-1", "firecracker", false, 10, nil, nil, "b1", nil)
 	svc.throttleMemory = true
-	if got := svc.leafMemoryHigh(512 << 20); got != actorBooking(512<<20, 512<<20) {
-		t.Errorf("leafMemoryHigh = %d", got)
+	ctx := context.Background()
+	wantBase := actorBooking(512<<20, 512<<20)
+	if got := svc.leafMemoryHigh(512 << 20); got != wantBase {
+		t.Errorf("leafMemoryHigh = %d, want %d", got, wantBase)
+	}
+	// Tmpfs restore with an explicit memory-ranges file sizes the finite
+	// memory.high and shmem booking to actorBooking + file size.
+	snapDir := t.TempDir()
+	const memRangesSize = int64(256 << 20)
+	memRangesFile, err := os.Create(filepath.Join(snapDir, memoryRangesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := memRangesFile.Truncate(memRangesSize); err != nil {
+		t.Fatal(err)
+	}
+	_ = memRangesFile.Close()
+
+	if gotHigh, gotShmem := svc.restoreMemoryAllowanceForFS(ctx, unix.TMPFS_MAGIC, snapDir, 512<<20); gotHigh != wantBase+memRangesSize || gotShmem != memRangesSize {
+		t.Errorf("restoreMemoryAllowanceForFS(tmpfs, with file) = (%d, %d), want (%d, %d)", gotHigh, gotShmem, wantBase+memRangesSize, memRangesSize)
+	}
+	// Oversized sparse memory-ranges file must be capped at guest RAM size so
+	// malformed files cannot starve memborrow or overflow memory.high.
+	hugeSnapDir := t.TempDir()
+	hugeMemFile, err := os.Create(filepath.Join(hugeSnapDir, memoryRangesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hugeMemFile.Truncate(1 << 40); err != nil {
+		t.Fatal(err)
+	}
+	_ = hugeMemFile.Close()
+	if gotHigh, gotShmem := svc.restoreMemoryAllowanceForFS(ctx, unix.TMPFS_MAGIC, hugeSnapDir, 512<<20); gotHigh != wantBase+(512<<20) || gotShmem != 512<<20 {
+		t.Errorf("restoreMemoryAllowanceForFS(tmpfs, huge sparse file) = (%d, %d), want (%d, %d)", gotHigh, gotShmem, wantBase+(512<<20), int64(512<<20))
+	}
+	// Missing memory-ranges file falls back to guest RAM size as the shmem upper bound.
+	emptyDir := t.TempDir()
+	if gotHigh, gotShmem := svc.restoreMemoryAllowanceForFS(ctx, unix.RAMFS_MAGIC, emptyDir, 512<<20); gotHigh != wantBase+(512<<20) || gotShmem != 512<<20 {
+		t.Errorf("restoreMemoryAllowanceForFS(ramfs, missing file) = (%d, %d), want (%d, %d)", gotHigh, gotShmem, wantBase+(512<<20), int64(512<<20))
+	}
+	if gotHigh, gotShmem := svc.restoreMemoryAllowanceForFS(ctx, unix.EXT4_SUPER_MAGIC, snapDir, 512<<20); gotHigh != wantBase || gotShmem != 0 {
+		t.Errorf("restoreMemoryAllowanceForFS(ext4) = (%d, %d), want (%d, 0)", gotHigh, gotShmem, wantBase)
+	}
+	// Nonexistent restoreDir falls back to 1x memory.high with 0 shmem booking.
+	if gotHigh, gotShmem := svc.restoreMemoryAllowance(ctx, filepath.Join(snapDir, "missing"), 512<<20); gotHigh != wantBase || gotShmem != 0 {
+		t.Errorf("restoreMemoryAllowance(missing dir) = (%d, %d), want (%d, 0)", gotHigh, gotShmem, wantBase)
+	}
+	// Verify openRestoreActorLeaf wires the restore allowance into cgroup leaf
+	// opening and books the tmpfs shmem charge in unbookedMemory.
+	var shmStat unix.Statfs_t
+	if err := unix.Statfs("/dev/shm", &shmStat); err == nil && int64(shmStat.Type) == unix.TMPFS_MAGIC {
+		tmpfsSnap, err := os.MkdirTemp("/dev/shm", "fc-restore-memlimit-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(tmpfsSnap)
+		f, err := os.Create(filepath.Join(tmpfsSnap, memoryRangesFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(memRangesSize); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		var gotLeafHigh int64
+		const restorePodLimit = int64(2 << 30)
+		restoreAttr := resources.ActorAttribution{UID: "00000000-0000-4000-8000-000000000002"}
+		if _, _, err := svc.admitActor(restoreAttr, true, 512<<20, 512<<20); err != nil {
+			t.Fatal(err)
+		}
+		restoreParams := bootParamsFromRequest(&ateworkerpb.RunWorkloadRequest{
+			ActorUid:  restoreAttr.UID,
+			Atespace:  "ns",
+			ActorName: "a2",
+			Resources: &ateworkerpb.ResourceRequirements{
+				Requests: &ateworkerpb.Resources{CpuMillicores: 1000, MemoryBytes: 512 << 20},
+				Limits:   &ateworkerpb.Resources{CpuMillicores: 1000, MemoryBytes: 512 << 20},
+			},
+		})
+		// Borrow an amount that fits in unbookedMemory before shmem booking
+		// (1,336 MiB) but exceeds it once restoreShmemBytes (256 MiB) is booked
+		// (1,080 MiB). borrow.Wait must therefore block until Return runs.
+		svc.borrow.PodMemory = func() (int64, int64, error) { return restorePodLimit, 0, nil }
+		const loan = int64(1200 << 20)
+		if got := svc.borrow.Take(loan); got != loan {
+			t.Fatalf("borrow.Take(%d) = %d", loan, got)
+		}
+		waitCtx, cancelWait := context.WithTimeout(ctx, 20*time.Millisecond)
+		_, err = svc.openRestoreActorLeafWith(waitCtx, restoreParams, tmpfsSnap, func(_ string, _, _, _ int64) (*cgroup.ActorLeaf, error) {
+			t.Error("openLeaf must not run while borrow.Wait is blocked by tmpfs shmem booking")
+			return nil, nil
+		})
+		cancelWait()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("openRestoreActorLeafWith with tight borrow err = %v, want DeadlineExceeded", err)
+		}
+		// Canceled Wait must clear restoreShmemBytes.
+		if got := svc.unbookedMemory(restorePodLimit); got != restorePodLimit-memoryReservedBytes-wantBase {
+			t.Errorf("unbookedMemory after canceled Wait = %d, want %d", got, restorePodLimit-memoryReservedBytes-wantBase)
+		}
+		// Returning the borrowed balance unblocks openRestoreActorLeafWith.
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			svc.borrow.Return(loan)
+		}()
+		_, err = svc.openRestoreActorLeafWith(ctx, restoreParams, tmpfsSnap, func(_ string, _, _, memoryHigh int64) (*cgroup.ActorLeaf, error) {
+			gotLeafHigh = memoryHigh
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatalf("openRestoreActorLeafWith(tmpfs) err = %v", err)
+		}
+		if gotLeafHigh != wantBase+memRangesSize {
+			t.Errorf("openRestoreActorLeafWith(tmpfs) memoryHigh = %d, want %d", gotLeafHigh, wantBase+memRangesSize)
+		}
+		wantUnbookedRestore := restorePodLimit - memoryReservedBytes - (wantBase + memRangesSize)
+		if got := svc.unbookedMemory(restorePodLimit); got != wantUnbookedRestore {
+			t.Errorf("unbookedMemory with tmpfs restore = %d, want %d", got, wantUnbookedRestore)
+		}
+		// Failed openLeaf must clear restoreShmemBytes.
+		if _, err := svc.openRestoreActorLeafWith(ctx, restoreParams, tmpfsSnap, func(_ string, _, _, _ int64) (*cgroup.ActorLeaf, error) {
+			return nil, errors.New("cgroup open failed")
+		}); err == nil {
+			t.Fatal("expected error from failing openLeaf")
+		}
+		if got := svc.unbookedMemory(restorePodLimit); got != restorePodLimit-memoryReservedBytes-wantBase {
+			t.Errorf("unbookedMemory after failed openLeaf = %d, want %d", got, restorePodLimit-memoryReservedBytes-wantBase)
+		}
+		svc.borrow.PodMemory = nil
+		svc.actorsMu.Lock()
+		delete(svc.actors, restoreAttr.UID)
+		svc.actorsMu.Unlock()
+	} else {
+		t.Logf("skipping /dev/shm tmpfs openRestoreActorLeafWith assertion: statfs err=%v type=0x%x", err, shmStat.Type)
+	}
+	var diskStat unix.Statfs_t
+	if err := unix.Statfs(snapDir, &diskStat); err == nil && !isInMemoryFS(int64(diskStat.Type)) {
+		var gotLeafHigh int64
+		restoreAttr := resources.ActorAttribution{UID: "00000000-0000-4000-8000-000000000003"}
+		if _, _, err := svc.admitActor(restoreAttr, true, 512<<20, 512<<20); err != nil {
+			t.Fatal(err)
+		}
+		restoreParams := bootParamsFromRequest(&ateworkerpb.RunWorkloadRequest{
+			ActorUid:  restoreAttr.UID,
+			Atespace:  "ns",
+			ActorName: "a3",
+			Resources: &ateworkerpb.ResourceRequirements{
+				Requests: &ateworkerpb.Resources{CpuMillicores: 1000, MemoryBytes: 512 << 20},
+				Limits:   &ateworkerpb.Resources{CpuMillicores: 1000, MemoryBytes: 512 << 20},
+			},
+		})
+		if _, err := svc.openRestoreActorLeafWith(ctx, restoreParams, snapDir, func(_ string, _, _, memoryHigh int64) (*cgroup.ActorLeaf, error) {
+			gotLeafHigh = memoryHigh
+			return nil, nil
+		}); err != nil {
+			t.Fatalf("openRestoreActorLeafWith(disk) err = %v", err)
+		}
+		if gotLeafHigh != wantBase {
+			t.Errorf("openRestoreActorLeafWith(disk) memoryHigh = %d, want %d", gotLeafHigh, wantBase)
+		}
+		const restorePodLimit = int64(2 << 30)
+		wantUnbookedDisk := restorePodLimit - memoryReservedBytes - wantBase
+		if got := svc.unbookedMemory(restorePodLimit); got != wantUnbookedDisk {
+			t.Errorf("unbookedMemory with disk restore = %d, want %d", got, wantUnbookedDisk)
+		}
+		svc.actorsMu.Lock()
+		delete(svc.actors, restoreAttr.UID)
+		svc.actorsMu.Unlock()
+	} else {
+		t.Logf("skipping non-tmpfs openRestoreActorLeafWith assertion: statfs err=%v type=0x%x", err, diskStat.Type)
 	}
 	svc.throttleMemory = false
 	if got := svc.leafMemoryHigh(512 << 20); got != 0 {
 		t.Errorf("leafMemoryHigh with throttleMemory=false = %d, want 0", got)
+	}
+	if gotHigh, gotShmem := svc.restoreMemoryAllowanceForFS(ctx, unix.TMPFS_MAGIC, snapDir, 512<<20); gotHigh != 0 || gotShmem != memRangesSize {
+		t.Errorf("restoreMemoryAllowanceForFS(tmpfs, throttleMemory=false) = (%d, %d), want (0, %d)", gotHigh, gotShmem, memRangesSize)
+	}
+	if gotHigh, gotShmem := svc.restoreMemoryAllowanceForFS(ctx, unix.EXT4_SUPER_MAGIC, snapDir, 512<<20); gotHigh != 0 || gotShmem != 0 {
+		t.Errorf("restoreMemoryAllowanceForFS(ext4, throttleMemory=false) = (%d, %d), want (0, 0)", gotHigh, gotShmem)
 	}
 
 	// unbookedMemory and CacheBudget must account for request < limit accurately.

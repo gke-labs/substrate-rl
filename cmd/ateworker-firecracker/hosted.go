@@ -34,13 +34,14 @@ import (
 )
 
 type hostedActor struct {
-	attribution      resources.ActorAttribution
-	network          *actornet.SandboxSession
-	vm               *runningActor
-	guest            *guestStatsTarget
-	usage            *workerstats.Activation
-	memoryBytes      int64
-	limitMemoryBytes int64
+	attribution       resources.ActorAttribution
+	network           *actornet.SandboxSession
+	vm                *runningActor
+	guest             *guestStatsTarget
+	usage             *workerstats.Activation
+	memoryBytes       int64
+	limitMemoryBytes  int64
+	restoreShmemBytes int64
 }
 
 func (s *AteWorkerService) admitActor(
@@ -174,6 +175,10 @@ func (s *AteWorkerService) withHostedActor(actorUID string, fn func(*hostedActor
 
 func (s *AteWorkerService) setRunningVM(actorUID string, vm *runningActor) {
 	s.withHostedActor(actorUID, func(h *hostedActor) { h.vm = vm })
+}
+
+func (s *AteWorkerService) setRestoreShmemBytes(actorUID string, shmemBytes int64) {
+	s.withHostedActor(actorUID, func(h *hostedActor) { h.restoreShmemBytes = shmemBytes })
 }
 
 func (s *AteWorkerService) runningVM(actorUID string) *runningActor {
