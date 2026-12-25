@@ -1222,3 +1222,83 @@ func TestBootDiskCacheLRUEvictionByMtime(t *testing.T) {
 		t.Fatalf("newest unleased key was unexpectedly evicted: %v", err)
 	}
 }
+
+func TestAccessVerifyTTLCacheAndTenantIsolation(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	var manifestHeads atomic.Int64
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if auth != "Bearer tenant-a-token" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
+			if r.Method == http.MethodHead {
+				manifestHeads.Add(1)
+			}
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(imgData.manifestRaw)
+			}
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg.Close()
+	imgData.host = strings.TrimPrefix(reg.URL, "http://")
+	ref := imgData.host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+	srv.maxBootDiskBytes = 10 << 20
+	srv.accessVerifyTTL = 5 * time.Minute
+
+	ctx := context.Background()
+	authA := &imageprovider.RegistryAuth{RegistryToken: "tenant-a-token"}
+	authB := &imageprovider.RegistryAuth{RegistryToken: "tenant-b-token"}
+
+	// Tenant A prepares, releases, and re-prepares 3x: manifest GET records access, subsequent prepares hit TTL cache with 0 HEADs.
+	for i := 0; i < 3; i++ {
+		lid := fmt.Sprintf("lease-a-%d", i)
+		if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+			ImageRef: ref, LeaseId: lid, Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authA,
+		}); err != nil {
+			t.Fatalf("PrepareImage(tenant A #%d): %v", i, err)
+		}
+		if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: lid}); err != nil {
+			t.Fatalf("ReleaseImage(tenant A #%d): %v", i, err)
+		}
+	}
+	if got := manifestHeads.Load(); got != 0 {
+		t.Fatalf("manifestHeads for repeated tenant A = %d, want 0 (should hit accessVerifyCache)", got)
+	}
+
+	// Tenant B with a different token MUST NOT inherit tenant A's cached verification.
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-b", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authB,
+	}); err == nil {
+		t.Fatal("PrepareImage(tenant B) unexpectedly succeeded using tenant A's cached access verification")
+	}
+	if got := manifestHeads.Load(); got != 0 {
+		// Note: tenant B got 403 before increment or hit HEAD directly; either way PrepareImage failed.
+	}
+	// Missing auth must also be rejected.
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-anon", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}); err == nil {
+		t.Fatal("PrepareImage(anonymous) unexpectedly succeeded using tenant A's cached access verification")
+	}
+}

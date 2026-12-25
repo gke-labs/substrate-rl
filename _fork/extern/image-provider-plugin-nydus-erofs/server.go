@@ -41,12 +41,13 @@ import (
 )
 
 const (
-	providerName       = "nydus-erofs"
-	maxManifestBytes   = 4 << 20
-	maxConfigBytes     = 4 << 20
-	maxBootFileBytes   = 128 << 20
-	maxBootTarBytes    = 256 << 20
-	maxNotNydusEntries = 4096
+	providerName           = "nydus-erofs"
+	maxManifestBytes       = 4 << 20
+	maxConfigBytes         = 4 << 20
+	maxBootFileBytes       = 128 << 20
+	maxBootTarBytes        = 256 << 20
+	maxNotNydusEntries     = 4096
+	maxAccessVerifyEntries = 65536
 )
 
 type preparedImage struct {
@@ -73,12 +74,15 @@ type nydusEROFSServer struct {
 	mountDir string
 	cacheDir string
 
-	draining         atomic.Bool
-	bootFetches      atomic.Int64
-	bootCacheHits    atomic.Int64
-	maxBootDiskBytes int64
-	pruneMu          sync.Mutex
-	prepSF           singleflight.Group
+	draining          atomic.Bool
+	bootFetches       atomic.Int64
+	bootCacheHits     atomic.Int64
+	maxBootDiskBytes  int64
+	accessVerifyTTL   time.Duration
+	accessVerifyMu    sync.RWMutex
+	accessVerifyCache map[string]time.Time
+	pruneMu           sync.Mutex
+	prepSF            singleflight.Group
 
 	mu             sync.RWMutex
 	byKey          map[string]*preparedImage // cacheKey -> *preparedImage
@@ -278,10 +282,56 @@ var errNotNydusImage = errors.New("image does not carry a Nydus RAFS v6 bootstra
 
 const manifestAcceptHeader = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 
+func (s *nydusEROFSServer) accessVerifyKey(host, repoPath, reference, explicitAuth string) string {
+	return host + "|" + repoPath + "|" + reference + "|" + hashAuthHeader(explicitAuth)
+}
+
+func (s *nydusEROFSServer) recordAccessVerified(host, repoPath, reference, explicitAuth string) {
+	if s.accessVerifyTTL <= 0 {
+		return
+	}
+	now := time.Now()
+	exp := now.Add(s.accessVerifyTTL)
+	key := s.accessVerifyKey(host, repoPath, reference, explicitAuth)
+	s.accessVerifyMu.Lock()
+	if s.accessVerifyCache == nil {
+		s.accessVerifyCache = make(map[string]time.Time, 1024)
+	}
+	if len(s.accessVerifyCache) >= maxAccessVerifyEntries {
+		for k, t := range s.accessVerifyCache {
+			if !now.Before(t) {
+				delete(s.accessVerifyCache, k)
+			}
+		}
+		if len(s.accessVerifyCache) >= maxAccessVerifyEntries {
+			// Evict arbitrary excess entries to enforce hard memory cap.
+			for k := range s.accessVerifyCache {
+				delete(s.accessVerifyCache, k)
+				if len(s.accessVerifyCache) < maxAccessVerifyEntries/2 {
+					break
+				}
+			}
+		}
+	}
+	s.accessVerifyCache[key] = exp
+	s.accessVerifyMu.Unlock()
+}
+
 // verifyManifestAccess checks caller authorization against upstream using a
 // manifest HEAD request with only the caller's own credentials (or ambient GCE
 // when explicitly opted-in, never another lease's stored credentials).
+// When accessVerifyTTL > 0, successful verifications are cached strictly per
+// (host, repoPath, reference, sha256(explicitAuth)) for up to accessVerifyTTL.
 func (s *nydusEROFSServer) verifyManifestAccess(ctx context.Context, imageRef, host, repoPath, reference, explicitAuth string) error {
+	if s.accessVerifyTTL > 0 {
+		key := s.accessVerifyKey(host, repoPath, reference, explicitAuth)
+		s.accessVerifyMu.RLock()
+		exp, ok := s.accessVerifyCache[key]
+		s.accessVerifyMu.RUnlock()
+		if ok && time.Now().Before(exp) {
+			return nil
+		}
+	}
 	mURL := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", s.store.upstreamScheme, host, repoPath, reference)
 	resp, err := s.store.doAuthHeadRequestWithAuth(ctx, host, mURL, explicitAuth, map[string]string{
 		"Accept": manifestAcceptHeader,
@@ -293,6 +343,7 @@ func (s *nydusEROFSServer) verifyManifestAccess(ctx context.Context, imageRef, h
 	_ = resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
+		s.recordAccessVerified(host, repoPath, reference, explicitAuth)
 		return nil
 	case http.StatusUnauthorized:
 		return status.Errorf(codes.Unauthenticated, "manifest HEAD %s unauthorized: status %d", imageRef, resp.StatusCode)
@@ -472,6 +523,7 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("manifest GET %s: status %d: %s", imageRef, resp.StatusCode, string(body))
 	}
+	s.recordAccessVerified(host, repoPath, reference, explicitAuth)
 	mBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading manifest body for %s: %w", imageRef, err)
