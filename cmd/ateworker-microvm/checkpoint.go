@@ -567,6 +567,9 @@ func (s *AteWorkerService) teardownActor(ctx context.Context, id string, actorDi
 		slog.WarnContext(ctx, "Failed to remove rootfs upper dir", slog.String("actorUID", id), slog.Any("err", err))
 	}
 
+	// FORK-ONLY(substrate-rl): clear and release per-actor project quota after removing rootfs-upper (substrate#3602).
+	s.releaseStorageLimit(ctx, id)
+
 	// Detach the bundle rootfs overlays composed in buildActorContainers, so
 	// atelet's bundle wipe doesn't strand live mounts in this namespace.
 	if err := imagecache.UnmountBundlesUnder(actorDirs.GetOciBundleDir()); err != nil {

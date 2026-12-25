@@ -1125,9 +1125,17 @@ type Resources struct {
 	//
 	// +k8s:optional
 	// +k8s:minimum=0
-	MemoryBytes   int64 `protobuf:"varint,2,opt,name=memory_bytes,json=memoryBytes,proto3" json:"memory_bytes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	MemoryBytes int64 `protobuf:"varint,2,opt,name=memory_bytes,json=memoryBytes,proto3" json:"memory_bytes,omitempty"`
+	// ephemeral_storage_bytes caps total local node writes in bytes across the
+	// actor's rootfs upper and durable-dir volumes. 0 means unset.
+	//
+	// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+	//
+	// +k8s:optional
+	// +k8s:minimum=0
+	EphemeralStorageBytes int64 `protobuf:"varint,3,opt,name=ephemeral_storage_bytes,json=ephemeralStorageBytes,proto3" json:"ephemeral_storage_bytes,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *Resources) Reset() {
@@ -1174,6 +1182,13 @@ func (x *Resources) GetMemoryBytes() int64 {
 	return 0
 }
 
+func (x *Resources) GetEphemeralStorageBytes() int64 {
+	if x != nil {
+		return x.EphemeralStorageBytes
+	}
+	return 0
+}
+
 // VolumeMount is one volume mounted into a container.
 type VolumeMount struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1190,9 +1205,16 @@ type VolumeMount struct {
 	// +k8s:required
 	// +k8s:maxLength=4096
 	// +k8s:customValidation # clean absolute path, not /dev, outside /dev/pts, /proc and /sys
-	MountPath     string `protobuf:"bytes,2,opt,name=mount_path,json=mountPath,proto3" json:"mount_path,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	MountPath string `protobuf:"bytes,2,opt,name=mount_path,json=mountPath,proto3" json:"mount_path,omitempty"`
+	// size_limit_bytes caps a durable-dir volume in bytes. 0 means unset.
+	//
+	// FORK-ONLY(substrate-rl): per-volume durableDir limit (substrate#3602).
+	//
+	// +k8s:optional
+	// +k8s:minimum=0
+	SizeLimitBytes int64 `protobuf:"varint,3,opt,name=size_limit_bytes,json=sizeLimitBytes,proto3" json:"size_limit_bytes,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *VolumeMount) Reset() {
@@ -1237,6 +1259,13 @@ func (x *VolumeMount) GetMountPath() string {
 		return x.MountPath
 	}
 	return ""
+}
+
+func (x *VolumeMount) GetSizeLimitBytes() int64 {
+	if x != nil {
+		return x.SizeLimitBytes
+	}
+	return 0
 }
 
 // WakeupProbe describes how to check that a container is ready to serve.
@@ -2339,14 +2368,16 @@ const file_internal_proto_ateworkerpb_ateworker_proto_rawDesc = "" +
 	"\x0fadditional_gids\x18\x03 \x03(\rR\x0eadditionalGids\"v\n" +
 	"\x14ResourceRequirements\x12,\n" +
 	"\x06limits\x18\x01 \x01(\v2\x14.ateworker.ResourcesR\x06limits\x120\n" +
-	"\brequests\x18\x02 \x01(\v2\x14.ateworker.ResourcesR\brequests\"U\n" +
+	"\brequests\x18\x02 \x01(\v2\x14.ateworker.ResourcesR\brequests\"\x8d\x01\n" +
 	"\tResources\x12%\n" +
 	"\x0ecpu_millicores\x18\x01 \x01(\x03R\rcpuMillicores\x12!\n" +
-	"\fmemory_bytes\x18\x02 \x01(\x03R\vmemoryBytes\"@\n" +
+	"\fmemory_bytes\x18\x02 \x01(\x03R\vmemoryBytes\x126\n" +
+	"\x17ephemeral_storage_bytes\x18\x03 \x01(\x03R\x15ephemeralStorageBytes\"j\n" +
 	"\vVolumeMount\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"mount_path\x18\x02 \x01(\tR\tmountPath\"k\n" +
+	"mount_path\x18\x02 \x01(\tR\tmountPath\x12(\n" +
+	"\x10size_limit_bytes\x18\x03 \x01(\x03R\x0esizeLimitBytes\"k\n" +
 	"\vWakeupProbe\x123\n" +
 	"\bhttp_get\x18\x01 \x01(\v2\x18.ateworker.HttpGetActionR\ahttpGet\x12'\n" +
 	"\x0ftimeout_seconds\x18\x02 \x01(\x05R\x0etimeoutSeconds\"7\n" +

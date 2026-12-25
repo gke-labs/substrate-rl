@@ -38,6 +38,7 @@ import (
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/ateworker/actornet"
 	"go.ate.dev/substrate/internal/imagecache"
+	"go.ate.dev/substrate/internal/localstorage"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/ocispec"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
@@ -106,6 +107,8 @@ type diskStore struct {
 	upperBytes int64
 	podResolv  string
 	locks      sync.Map
+	// FORK-ONLY(substrate-rl): guards upper template build/copy against eviction (substrate#3602).
+	upperCacheMu sync.RWMutex
 }
 
 // newDefaultDiskStore sizes each writable disk (rootfs upper and durable-dir
@@ -185,9 +188,11 @@ func clampBlockDiskBytes(n int64) int64 {
 	return max(n, minNodeDiskBytes)
 }
 
+// FORK-ONLY(substrate-rl): v4, the root directory is mode 1777.
+const upperTemplatePrefix = "upper-template-v4-"
+
 func upperTemplateName(size int64) string {
-	// FORK-ONLY(substrate-rl): v4, the root directory is mode 1777.
-	return fmt.Sprintf("upper-template-v4-%d.ext4", size)
+	return fmt.Sprintf("%s%d.ext4", upperTemplatePrefix, size)
 }
 
 // removeStaleUpperTemplates deletes cached upper templates of other sizes,
@@ -215,19 +220,6 @@ func removeStaleUpperTemplates(cacheDir string, size int64, now time.Time) {
 			slog.Info("Removed a stale disk template", slog.String("file", name))
 		}
 	}
-}
-
-// logRestoredDiskSize notes a restored disk whose size differs from the
-// configured one. A restore keeps the size the snapshot has, so actors from a
-// golden snapshot taken before a size change keep the old size until the
-// golden snapshot is rebuilt.
-func (st *diskStore) logRestoredDiskSize(path string) {
-	info, err := os.Stat(path)
-	if err != nil || info.Size() == st.upperBytes {
-		return
-	}
-	slog.Info("Restored disk keeps the snapshot's size",
-		slog.String("disk", filepath.Base(path)), slog.Int64("bytes", info.Size()), slog.Int64("configuredBytes", st.upperBytes))
 }
 
 func newDiskStore(cacheDir string, imageStore *imagecache.Store, upperBytes int64) *diskStore {
@@ -322,8 +314,23 @@ func (st *diskStore) prepareActorDisks(
 	containers []*ateworkerpb.Container,
 	from *restoreSource,
 ) (*actorDisks, error) {
+	return st.prepareActorDisksWithLimit(ctx, actorDirs, containers, 0, from)
+}
+
+// FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+func (st *diskStore) prepareActorDisksWithLimit(
+	ctx context.Context,
+	actorDirs *ateworkerpb.ActorDirs,
+	containers []*ateworkerpb.Container,
+	ephemeralStorageBytes int64,
+	from *restoreSource,
+) (*actorDisks, error) {
 	if hasCsiVolumes(containers) {
 		return nil, apierror.Unimplemented("ateworker-firecracker does not support CSI volumes")
+	}
+	plan, err := planActorDisks(ephemeralStorageBytes, containers)
+	if err != nil {
+		return nil, err
 	}
 	upperBase := rootfsUpperDir(actorDirs)
 	if err := resetPrivateDir(upperBase, "rootfs upper dir"); err != nil {
@@ -345,10 +352,10 @@ func (st *diskStore) prepareActorDisks(
 	if err := st.stageEtcDisk(ctx, out.etc, from); err != nil {
 		return nil, err
 	}
-	if err := st.prepareDurableDisks(ctx, out, actorDirs, containers, from); err != nil {
+	if err := st.prepareDurableDisks(ctx, out, actorDirs, containers, plan, from); err != nil {
 		return nil, err
 	}
-	if err := st.prepareUpperDisk(ctx, out.upper, containers, from); err != nil {
+	if err := st.prepareUpperDisk(ctx, out.upper, containers, plan, from); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -485,6 +492,7 @@ func (st *diskStore) prepareDurableDisks(
 	out *actorDisks,
 	actorDirs *ateworkerpb.ActorDirs,
 	containers []*ateworkerpb.Container,
+	plan localstorage.DiskPlan,
 	from *restoreSource,
 ) error {
 	upperBase := rootfsUpperDir(actorDirs)
@@ -493,7 +501,8 @@ func (st *diskStore) prepareDurableDisks(
 			return fmt.Errorf("invalid durable volume name %q", vol)
 		}
 		dst := filepath.Join(upperBase, "durable-"+vol+".ext4")
-		if err := st.stageDurableDisk(ctx, dst, vol, from); err != nil {
+		sizeBytes, limited := st.resolveDiskSize(plan.DurableBytes[vol])
+		if err := st.stageDurableDisk(ctx, dst, vol, sizeBytes, limited, from); err != nil {
 			return fmt.Errorf("preparing durable volume %q: %w", vol, err)
 		}
 		out.durables = append(out.durables, durableVolumeDisk{name: vol, path: dst})
@@ -501,20 +510,22 @@ func (st *diskStore) prepareDurableDisks(
 	return nil
 }
 
-func (st *diskStore) stageDurableDisk(ctx context.Context, dst, vol string, from *restoreSource) error {
+func (st *diskStore) stageDurableDisk(ctx context.Context, dst, vol string, sizeBytes int64, limited bool, from *restoreSource) error {
 	if from == nil {
-		return st.newSparseExt4(ctx, dst)
+		return st.newSparseExt4Sized(ctx, dst, sizeBytes)
 	}
 	ext4Snap, err := durableExt4SnapshotFile(vol)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(filepath.Join(from.dir, ext4Snap)); err == nil {
-		if err := stageSnapshotDisk(ctx, filepath.Join(from.dir, ext4Snap), dst); err != nil {
+	ext4Path := filepath.Join(from.dir, ext4Snap)
+	if _, err := os.Stat(ext4Path); err == nil {
+		if err := st.checkRestoredDiskSize(ext4Path, sizeBytes, limited, "durable-dir "+vol); err != nil {
 			return err
 		}
-		st.logRestoredDiskSize(dst)
-		return nil
+		return stageSnapshotDisk(ctx, ext4Path, dst)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	// Fallback for legacy CHV ROOTFS/VOLUMES snapshots carrying per-volume tar archives.
 	tarSnap, err := durableTarSnapshotFile(vol)
@@ -523,7 +534,7 @@ func (st *diskStore) stageDurableDisk(ctx context.Context, dst, vol string, from
 	}
 	tarPath := filepath.Join(from.dir, tarSnap)
 	if _, err := os.Stat(tarPath); errors.Is(err, fs.ErrNotExist) {
-		return st.newSparseExt4(ctx, dst)
+		return st.newSparseExt4Sized(ctx, dst, sizeBytes)
 	}
 	stageDir, err := os.MkdirTemp(filepath.Dir(dst), ".legacy-durable-")
 	if err != nil {
@@ -533,28 +544,31 @@ func (st *diskStore) stageDurableDisk(ctx context.Context, dst, vol string, from
 	if err := tarutil.Extract(tarPath, stageDir); err != nil {
 		return err
 	}
-	return st.buildExt4FromDir(ctx, dst, stageDir)
+	return st.buildExt4FromDir(ctx, dst, stageDir, sizeBytes)
 }
 
 func (st *diskStore) prepareUpperDisk(
 	ctx context.Context,
 	dst string,
 	containers []*ateworkerpb.Container,
+	plan localstorage.DiskPlan,
 	from *restoreSource,
 ) error {
+	sizeBytes, limited := st.resolveDiskSize(plan.UpperBytes)
 	if from == nil || !includesRootfs(from.fidelity) {
-		return st.newSparseExt4(ctx, dst)
+		return st.newSparseExt4Sized(ctx, dst, sizeBytes)
 	}
 	snapPath := filepath.Join(from.dir, upperSnapshotFile)
 	if _, err := os.Stat(snapPath); err == nil {
-		if err := stageSnapshotDisk(ctx, snapPath, dst); err != nil {
+		if err := st.checkRestoredDiskSize(snapPath, sizeBytes, limited, "rootfs upper"); err != nil {
 			return err
 		}
-		st.logRestoredDiskSize(dst)
-		return nil
+		return stageSnapshotDisk(ctx, snapPath, dst)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	// Fallback for legacy CHV ROOTFS snapshots carrying rootfs-upper-<container>.tar files.
-	return st.stageLegacyTarUppers(ctx, dst, containers, from.dir)
+	return st.stageLegacyTarUppers(ctx, dst, containers, from.dir, sizeBytes)
 }
 
 func (st *diskStore) stageLegacyTarUppers(
@@ -562,6 +576,7 @@ func (st *diskStore) stageLegacyTarUppers(
 	dst string,
 	containers []*ateworkerpb.Container,
 	snapshotDir string,
+	sizeBytes int64,
 ) error {
 	stageDir, err := os.MkdirTemp(filepath.Dir(dst), ".legacy-upper-")
 	if err != nil {
@@ -580,7 +595,7 @@ func (st *diskStore) stageLegacyTarUppers(
 	if !foundAny {
 		return apierror.FailedPrecondition("snapshot in %q has neither %s nor legacy rootfs-upper-*.tar files", snapshotDir, upperSnapshotFile)
 	}
-	return st.buildExt4FromDir(ctx, dst, stageDir)
+	return st.buildExt4FromDir(ctx, dst, stageDir, sizeBytes)
 }
 
 func extractLegacyUpperTar(stageDir, snapshotDir, cname string) (bool, error) {
@@ -606,17 +621,10 @@ func extractLegacyUpperTar(stageDir, snapshotDir, cname string) (bool, error) {
 	return true, nil
 }
 
-func (st *diskStore) newSparseExt4(ctx context.Context, dst string) error {
-	tmpl := filepath.Join(st.cacheDir, upperTemplateName(st.upperBytes))
-	if err := st.buildCachedFile(tmpl, func(tmp string) error {
-		return formatSparseExt4(tmp, st.upperBytes)
-	}); err != nil {
-		return err
+func (st *diskStore) buildExt4FromDir(ctx context.Context, dst, srcDir string, sizeBytes int64) error {
+	if sizeBytes <= 0 {
+		sizeBytes = st.upperBytes
 	}
-	return copyReflinkOrSparse(ctx, tmpl, dst)
-}
-
-func (st *diskStore) buildExt4FromDir(ctx context.Context, dst, srcDir string) error {
 	mkfs, err := findBinary("mkfs.ext4", "/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4")
 	if err != nil {
 		return fmt.Errorf("populating ext4 from legacy tar requires mkfs.ext4: %w", err)
@@ -626,7 +634,7 @@ func (st *diskStore) buildExt4FromDir(ctx context.Context, dst, srcDir string) e
 		return err
 	}
 	_ = f.Close()
-	if err := os.Truncate(dst, st.upperBytes); err != nil {
+	if err := os.Truncate(dst, sizeBytes); err != nil {
 		return err
 	}
 	out, err := exec.CommandContext(ctx, mkfs, "-F", "-q", "-O", "^has_journal", "-U", ext4FixedUUID, "-d", srcDir, dst).CombinedOutput()

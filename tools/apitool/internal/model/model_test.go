@@ -340,8 +340,10 @@ func TestBuild_Annotations(t *testing.T) {
 	wantFieldGates := map[string]*model.FieldPreviewGate{
 		"ActorStatus.external_volumes":                  {Name: "ExternalVolumes", AllowWhenDisabled: true},
 		"ActorTemplate.golden_egress_policy":            {Name: "GoldenEgressPolicy"},
+		"DurableDirVolumeSource.size_limit_bytes":       {Name: "EphemeralStorageLimit"}, // FORK-ONLY(substrate-rl): per-volume durableDir limit
 		"HttpsRule.tls_effects":                         {Name: "EgressClientCertificates"},
 		"MintActorJwtRequest.client_certificate_sha256": {Name: "EgressClientCertificates"},
+		"Resources.ephemeral_storage_bytes":             {Name: "EphemeralStorageLimit"}, // FORK-ONLY(substrate-rl): per-actor local storage limit
 		"SecurityContext.privileged":                    {Name: "PrivilegedContainers"},
 		"SecurityContext.proc_mount":                    {Name: "UnmaskedProcMount"}, // FORK-ONLY(substrate-rl)
 		"SnapshotConfig.storage_location":               {Name: "PerTemplateSnapshotLocation"},

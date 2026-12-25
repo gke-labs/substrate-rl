@@ -23,15 +23,15 @@ import (
 )
 
 func TestFromLimits(t *testing.T) {
-	got := FromLimits(&ateworkerpb.Resources{CpuMillicores: 1500, MemoryBytes: 2147483648})
-	if got.MilliCPU != 1500 || got.MemoryBytes != 2147483648 {
+	got := FromLimits(&ateworkerpb.Resources{CpuMillicores: 1500, MemoryBytes: 2147483648, EphemeralStorageBytes: 10 << 30})
+	if got.MilliCPU != 1500 || got.MemoryBytes != 2147483648 || got.EphemeralStorageBytes != 10<<30 {
 		t.Fatalf("FromLimits() = %+v", got)
 	}
 }
 
 func TestFromLimitsClampsNegative(t *testing.T) {
-	got := FromLimits(&ateworkerpb.Resources{CpuMillicores: -5, MemoryBytes: -1})
-	if got.MilliCPU != 0 || got.MemoryBytes != 0 {
+	got := FromLimits(&ateworkerpb.Resources{CpuMillicores: -5, MemoryBytes: -1, EphemeralStorageBytes: -1})
+	if got.MilliCPU != 0 || got.MemoryBytes != 0 || got.EphemeralStorageBytes != 0 {
 		t.Fatalf("FromLimits() = %+v, want zero", got)
 	}
 }

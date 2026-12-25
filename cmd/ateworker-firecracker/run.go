@@ -249,7 +249,8 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	if err := checkResourceEnvelope(ctrs, guestEnvelope{memMiB: memMiB, vcpus: vcpus}); err != nil {
 		return err
 	}
-	disks, err := s.disks.prepareActorDisks(ctx, p.actorDirs, p.containers, p.from)
+	// FORK-ONLY(substrate-rl): size writable ext4 disks from actor ephemeral_storage_bytes (substrate#3602).
+	disks, err := s.disks.prepareActorDisksWithLimit(ctx, p.actorDirs, p.containers, p.size.EphemeralStorageBytes, p.from)
 	if err != nil {
 		return err
 	}

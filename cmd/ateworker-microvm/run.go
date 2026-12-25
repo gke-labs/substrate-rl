@@ -294,10 +294,16 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 			// Detached: the RPC's context may be what failed it.
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cleanupCancel()
+			// FORK-ONLY(substrate-rl): release storage quota on failed start (substrate#3602).
+			s.releaseStorageLimit(cleanupCtx, attribution.UID)
 			_ = s.unhostActor(cleanupCtx, attribution.UID)
 		}
 	}()
 	if err := s.borrow.Wait(ctx); err != nil {
+		return nil, err
+	}
+	// FORK-ONLY(substrate-rl): apply project quota before staging rootfs upper and durable dirs (substrate#3602).
+	if err := s.applyStorageLimit(p.actorUID, p.actorDirs, p.containers, p.size.EphemeralStorageBytes); err != nil {
 		return nil, err
 	}
 
