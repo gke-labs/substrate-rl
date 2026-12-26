@@ -214,6 +214,8 @@ func main() {
 		drainCompleteFile   = flag.String("drain-complete-file", "/run/ate/drain-complete", "File touched after graceful shutdown and FUSE unmount")
 		drainTimeout        = flag.Duration("drain-timeout", 5*time.Minute, "Max time to wait for active leases to release during graceful drain")
 		chunkCacheMiB       = flag.Int64("chunk-cache-mib", 512, "In-memory content-addressed decompressed chunk LRU size (MiB)")
+		bootDiskCacheMiB    = flag.Int64("boot-disk-cache-mib", 0, "Max MiB of unleased .boot/.config.json files to retain on disk LRU (0 = immediate delete on lease release)")
+		accessVerifyTTL     = flag.Duration("access-verify-ttl", 0, "Optional TTL to cache per-credential upstream manifest access verification (0 = verify on every PrepareImage)")
 		windowCacheMiB      = flag.Int64("window-cache-mib", 512, "In-memory HTTP Range window LRU size (MiB)")
 		maxCacheBytes       = flag.Int64("max-cache-bytes", 0, "Optional combined cap (bytes) across chunk + window LRU caches (0 = auto from container memory limit)")
 		maxMemoryMiB        = flag.Int64("max-memory-mib", 0, "Optional container memory budget (MiB) for GOMEMLIMIT and cache auto-sizing (0 = auto-detect cgroup limit)")
@@ -346,6 +348,12 @@ func main() {
 	_ = os.Chmod(*listenSocket, 0o660)
 
 	srv := newNydusEROFSServer(store, root, *mountDir, *cacheDir)
+	if *bootDiskCacheMiB > 0 {
+		srv.maxBootDiskBytes = *bootDiskCacheMiB << 20
+	}
+	if *accessVerifyTTL > 0 {
+		srv.accessVerifyTTL = *accessVerifyTTL
+	}
 	grpcSrv := grpc.NewServer()
 	imageprovider.RegisterImageProviderPluginServer(grpcSrv, srv)
 
