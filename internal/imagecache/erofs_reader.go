@@ -19,6 +19,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"io/fs"
+	"strings"
 )
 
 type erofsImage struct {
@@ -240,6 +242,9 @@ func (img *erofsImage) readChunkBasedBytes(in erofsReadInode) ([]byte, error) {
 	if in.chunkFormat&uint16(erofsChunkFormatIndexes) == 0 {
 		return nil, fmt.Errorf("unsupported block-map chunk format on inode %d", in.nid)
 	}
+	if in.chunkBits > erofsMaxChunkBits {
+		return nil, fmt.Errorf("chunkBits %d exceeds max %d on inode %d", in.chunkBits, erofsMaxChunkBits, in.nid)
+	}
 	chunkBytes := uint64(erofsBlockSize) << in.chunkBits
 	nchunks := int((in.size + chunkBytes - 1) / chunkBytes)
 	idxBuf := make([]byte, nchunks*erofsChunkIndexSize)
@@ -389,4 +394,127 @@ func (img *erofsImage) walkChildren(rel string, dirents []erofsDirentItem, out *
 		}
 	}
 	return nil
+}
+
+// FORK-ONLY(substrate-rl): readFile resolves rel inside an EROFS image (following
+// symlinks confined to the image root, up to 40 hops and 256 total path lookup
+// steps) and returns the regular file's contents bounded by maxBytes.
+func (img *erofsImage) readFile(rel string, maxBytes uint64) ([]byte, error) {
+	const (
+		maxSymlinkHops = 40
+		maxPathSteps   = 256
+		maxSymlinkSize = 4096
+		maxDirSize     = 4 << 20
+	)
+	rootInode, err := img.readInodeNoXattrs(uint64(img.sb.RootNid))
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Split(rel, "/")
+	stack := []erofsReadInode{rootInode}
+	hops := 0
+	steps := 0
+
+	for len(parts) > 0 {
+		steps++
+		if steps > maxPathSteps {
+			return nil, fmt.Errorf("too many path lookup steps resolving %q", rel)
+		}
+		comp := parts[0]
+		parts = parts[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			if len(stack) > 1 {
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+		cur := stack[len(stack)-1]
+		if cur.mode&erofsStatTypeMask != erofsStatTypeDir {
+			return nil, fs.ErrNotExist
+		}
+		if cur.size > maxDirSize {
+			return nil, fmt.Errorf("erofs directory inode %d exceeds %d bytes", cur.nid, maxDirSize)
+		}
+		dirents, err := img.readDir(cur)
+		if err != nil {
+			return nil, err
+		}
+		var found *erofsDirentItem
+		for i := range dirents {
+			if dirents[i].name == comp {
+				found = &dirents[i]
+				break
+			}
+		}
+		if found == nil {
+			return nil, fs.ErrNotExist
+		}
+		nextInode, err := img.readInodeNoXattrs(found.nid)
+		if err != nil {
+			return nil, err
+		}
+		if nextInode.mode&erofsStatTypeMask == erofsStatTypeLnk {
+			hops++
+			if hops > maxSymlinkHops {
+				return nil, fmt.Errorf("too many symlinks resolving %q", rel)
+			}
+			if nextInode.size > maxSymlinkSize {
+				return nil, fmt.Errorf("symlink target too large (%d bytes)", nextInode.size)
+			}
+			targetBytes, err := img.readInodeBytes(nextInode)
+			if err != nil {
+				return nil, err
+			}
+			target := string(targetBytes)
+			if target == "" {
+				return nil, fs.ErrNotExist
+			}
+			if strings.HasPrefix(target, "/") {
+				stack = stack[:1]
+				target = strings.TrimLeft(target, "/")
+			}
+			var nextParts []string
+			if target != "" {
+				nextParts = append(nextParts, strings.Split(target, "/")...)
+			}
+			parts = append(nextParts, parts...)
+			continue
+		}
+		stack = append(stack, nextInode)
+	}
+
+	target := stack[len(stack)-1]
+	if target.mode&erofsStatTypeMask != erofsStatTypeReg {
+		return nil, fs.ErrNotExist
+	}
+	if target.size > maxBytes {
+		return nil, fmt.Errorf("larger than %d bytes", maxBytes)
+	}
+	return img.readInodeBytes(target)
+}
+
+func (img *erofsImage) readInodeNoXattrs(nid uint64) (erofsReadInode, error) {
+	pos := img.iloc(nid)
+	var hdr [erofsInodeExtendedSize]byte
+	if _, err := img.r.ReadAt(hdr[:erofsInodeCompactSize], pos); err != nil {
+		return erofsReadInode{}, fmt.Errorf("reading inode %d: %w", nid, err)
+	}
+	ifmt := binary.LittleEndian.Uint16(hdr[0:2])
+	extended := ifmt&1 != 0
+	layout := uint8((ifmt >> 1) & 0x7)
+
+	in, inodeSize, xattrICount, inodeData, err := img.decodeInodeCore(pos, nid, layout, extended, &hdr)
+	if err != nil {
+		return erofsReadInode{}, err
+	}
+	assignInodeData(&in, layout, inodeData)
+	xattrSize := int64(erofsXattrIbodySize(xattrICount))
+	in.inlineOff = pos + inodeSize + xattrSize
+	if layout == erofsLayoutChunkBased {
+		in.chunkOff = int64(alignUp(int(in.inlineOff), erofsChunkIndexSize))
+	}
+	return in, nil
 }

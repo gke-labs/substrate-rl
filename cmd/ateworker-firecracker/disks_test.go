@@ -466,3 +466,103 @@ func TestEnsureBundleVMDKSpecAndVerifyDiskImages(t *testing.T) {
 		t.Errorf("exact verifyDiskImages failed: %v", err)
 	}
 }
+
+func TestProviderExtraDirsRecordingAndCreation(t *testing.T) {
+	st := newTestDiskStore(t)
+	dirs := makeTestActorDirs(t)
+
+	writeFakeBundleSpec(t, dirs, "erofs-ctr", &imagecache.OverlaySpec{
+		ExtraDirs: []string{"/workspace", "/var/run/ate/identity", "/workspace", "/"},
+		VMDK: &imagecache.VMDKSpec{
+			Key:            "erofs-k",
+			Path:           "/var/lib/ate/nydus-erofs/test.erofs",
+			ManifestDigest: "sha256:1111",
+		},
+	})
+	writeFakeBundleSpec(t, dirs, "vmdk-ctr", &imagecache.OverlaySpec{
+		ExtraDirs: []string{"/workspace"},
+		VMDK: &imagecache.VMDKSpec{
+			Key:            "vmdk-k",
+			Path:           "/cache/vmdk/k/image.vmdk",
+			ManifestDigest: "sha256:2222",
+		},
+	})
+	disks, err := st.prepareActorDisks(context.Background(), dirs, []*ateworkerpb.Container{
+		{Name: "erofs-ctr"},
+		{Name: "vmdk-ctr"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("prepareActorDisks: %v", err)
+	}
+	if want := []string{"/var/run/ate/identity", "/workspace"}; !slices.Equal(disks.providerExtraDirs["erofs-ctr"], want) {
+		t.Fatalf("providerExtraDirs[erofs-ctr] = %v, want %v", disks.providerExtraDirs["erofs-ctr"], want)
+	}
+	if len(disks.providerExtraDirs["vmdk-ctr"]) != 0 {
+		t.Fatalf("providerExtraDirs[vmdk-ctr] = %v, want empty for VMDK", disks.providerExtraDirs["vmdk-ctr"])
+	}
+
+	// Verify helper container mounts GuestSharedRootfs(cid) and invokes the script.
+	agent := &fakeSysInfoAgent{}
+	if err := ensureProviderExtraDirs(context.Background(), agent, "ctr-erofs-ctr", disks.providerExtraDirs["erofs-ctr"]); err != nil {
+		t.Fatalf("ensureProviderExtraDirs: %v", err)
+	}
+	if agent.lastHelper == nil {
+		t.Fatal("expected helper CreateContainer call")
+	}
+	wantSrc := kata.GuestSharedRootfs("ctr-erofs-ctr")
+	foundMount := false
+	for _, m := range agent.lastHelper.OCI.Mounts {
+		if m.Destination == "/mnt/rootfs" && m.Source == wantSrc {
+			foundMount = true
+			break
+		}
+	}
+	if !foundMount {
+		t.Fatalf("helper mounts missing %s -> /mnt/rootfs: %+v", wantSrc, agent.lastHelper.OCI.Mounts)
+	}
+	caps := agent.lastHelper.OCI.Process.GetCapabilities()
+	if !slices.Contains(caps.GetEffective(), "CAP_DAC_OVERRIDE") || !slices.Contains(caps.GetPermitted(), "CAP_DAC_OVERRIDE") {
+		t.Fatalf("extra-dirs helper must grant CAP_DAC_OVERRIDE for non-root/0555 parents, got %+v", caps)
+	}
+
+	// Execute providerExtraDirsScript directly against a temp rootfs with symlinks,
+	// parent escapes, existing dirs, and a non-directory conflict.
+	rootfs := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(rootfs, "var"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/run", filepath.Join(rootfs, "var", "run")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../../../etc", filepath.Join(rootfs, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootfs, "blocker"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmdArgs := append([]string{"-euc", providerExtraDirsScript, "--", rootfs},
+		"/workspace/app", "/var/run/ate/identity", "/escape/sub")
+	if out, err := exec.Command("/bin/sh", cmdArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("providerExtraDirsScript failed: %v: %s", err, out)
+	}
+	for _, wantDir := range []string{
+		filepath.Join(rootfs, "workspace", "app"),
+		filepath.Join(rootfs, "run", "ate", "identity"),
+		filepath.Join(rootfs, "etc", "sub"),
+	} {
+		info, err := os.Stat(wantDir)
+		if err != nil || !info.IsDir() {
+			t.Errorf("expected directory %s: info=%v err=%v", wantDir, info, err)
+		}
+	}
+	// /var/run must remain a symlink to /run (not shadowed).
+	if target, err := os.Readlink(filepath.Join(rootfs, "var", "run")); err != nil || target != "/run" {
+		t.Errorf("var/run symlink changed: target=%q err=%v", target, err)
+	}
+	// Non-directory component must fail clearly.
+	badArgs := []string{"-euc", providerExtraDirsScript, "--", rootfs, "/blocker/sub"}
+	if out, err := exec.Command("/bin/sh", badArgs...).CombinedOutput(); err == nil {
+		t.Errorf("expected failure for non-dir component /blocker/sub, got success: %s", out)
+	}
+}

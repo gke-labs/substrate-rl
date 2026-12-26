@@ -27,11 +27,13 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	providerclient "github.com/ai-on-gke/image-provider-plugin/client"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/spf13/pflag"
@@ -2436,11 +2438,21 @@ func (s *Atelet) releaseProviderLeases(ctx context.Context, actorUID string) {
 			continue
 		}
 		if spec.LeaseID != "" {
-			images.release(ctx, spec.LeaseID, spec.ImageDigest)
+			rel := images
+			// FORK-ONLY(substrate-rl): LAYER_FORM_EROFS leases use a single .erofs block file.
+			if spec.VMDK != nil && strings.HasSuffix(spec.VMDK.Path, ".erofs") {
+				rel.form = imageprovider.LayerForm_LAYER_FORM_EROFS
+			}
+			rel.release(ctx, spec.LeaseID, spec.ImageDigest)
 		}
 		for _, v := range spec.ImageVolumes {
 			if v.LeaseID != "" {
-				images.release(ctx, v.LeaseID, v.ImageDigest)
+				rel := images
+				// FORK-ONLY(substrate-rl): LAYER_FORM_EROFS volume leases use a single .erofs block file.
+				if v.VMDK != nil && strings.HasSuffix(v.VMDK.Path, ".erofs") {
+					rel.form = imageprovider.LayerForm_LAYER_FORM_EROFS
+				}
+				rel.release(ctx, v.LeaseID, v.ImageDigest)
 			}
 		}
 		if err := os.Remove(filepath.Join(bundle, imagecache.OverlaySpecFileName)); err != nil {

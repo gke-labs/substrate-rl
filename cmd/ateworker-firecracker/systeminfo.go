@@ -295,11 +295,12 @@ for rel in "$@"; do
 done`
 
 type guestOverlayHelperSpec struct {
-	role        string
-	cid         string
-	args        []string
-	extraMounts []*agentpb.Mount
-	timeout     time.Duration
+	role         string
+	cid          string
+	args         []string
+	extraMounts  []*agentpb.Mount
+	capabilities []string
+	timeout      time.Duration
 }
 
 func buildGuestOverlayHelperRequest(h guestOverlayHelperSpec) *agentpb.CreateContainerRequest {
@@ -333,6 +334,13 @@ func buildGuestOverlayHelperRequest(h guestOverlayHelperSpec) *agentpb.CreateCon
 		{Destination: "/dev", Type: "tmpfs", Source: "tmpfs", Options: []string{"nosuid", "strictatime", "mode=755", "size=65536k"}},
 	}
 	mounts = append(mounts, h.extraMounts...)
+	caps := &agentpb.LinuxCapabilities{}
+	if len(h.capabilities) > 0 {
+		caps.Bounding = h.capabilities
+		caps.Effective = h.capabilities
+		caps.Inheritable = h.capabilities
+		caps.Permitted = h.capabilities
+	}
 	spec := &agentpb.Spec{
 		Version: "1.0.2",
 		Root:    &agentpb.Root{Path: helperRoot, Readonly: false},
@@ -341,7 +349,7 @@ func buildGuestOverlayHelperRequest(h guestOverlayHelperSpec) *agentpb.CreateCon
 			Cwd:          "/",
 			Env:          []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"},
 			Args:         h.args,
-			Capabilities: &agentpb.LinuxCapabilities{},
+			Capabilities: caps,
 		},
 		Mounts: mounts,
 		Linux: &agentpb.Linux{

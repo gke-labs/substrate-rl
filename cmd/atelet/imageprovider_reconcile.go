@@ -93,15 +93,19 @@ func forEachOverlaySpec(actorsDir string, fn func(actorUID string, spec *imageca
 // under actorsDir record.
 func activeProviderLeases(actorsDir string) ([]*providerclient.ActiveLease, error) {
 	var leases []*providerclient.ActiveLease
-	add := func(leaseID, ref, digest string) {
+	add := func(leaseID, ref, digest string, vmdk *imagecache.VMDKSpec) {
 		if leaseID != "" {
-			leases = append(leases, &providerclient.ActiveLease{LeaseID: leaseID, ImageRef: ref, ImageDigest: digest})
+			var form imageprovider.LayerForm
+			if vmdk != nil && strings.HasSuffix(vmdk.Path, ".erofs") {
+				form = imageprovider.LayerForm_LAYER_FORM_EROFS
+			}
+			leases = append(leases, &providerclient.ActiveLease{LeaseID: leaseID, ImageRef: ref, ImageDigest: digest, Form: form})
 		}
 	}
 	err := forEachOverlaySpec(actorsDir, func(_ string, spec *imagecache.OverlaySpec) {
-		add(spec.LeaseID, spec.ImageRef, spec.ImageDigest)
+		add(spec.LeaseID, spec.ImageRef, spec.ImageDigest, spec.VMDK)
 		for _, v := range spec.ImageVolumes {
-			add(v.LeaseID, v.ImageRef, v.ImageDigest)
+			add(v.LeaseID, v.ImageRef, v.ImageDigest, v.VMDK)
 		}
 	})
 	if err != nil {

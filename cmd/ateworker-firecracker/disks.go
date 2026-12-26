@@ -275,14 +275,15 @@ func copyReflinkOrSparse(ctx context.Context, srcPath, dstPath string) error {
 }
 
 type actorDisks struct {
-	etc            string
-	images         []lowerImage
-	imageOf        []int
-	imgVols        []imageVolumeDisk
-	durables       []durableVolumeDisk
-	upper          string
-	containerNames []string
-	workDirName    string
+	etc               string
+	images            []lowerImage
+	imageOf           []int
+	imgVols           []imageVolumeDisk
+	durables          []durableVolumeDisk
+	upper             string
+	containerNames    []string
+	workDirName       string
+	providerExtraDirs map[string][]string
 }
 
 func (st *diskStore) lockPath(p string) func() {
@@ -410,6 +411,22 @@ func (st *diskStore) prepareLowerAndVolumeDisks(
 			out.images = append(out.images, img)
 		}
 		out.imageOf = append(out.imageOf, idx)
+
+		// Provider-backed EROFS images bypass EnsureVMDK, so record ExtraDirs
+		// to create any missing volume mount targets or WORKDIR inside the
+		// guest overlayfs before starting the container.
+		if strings.HasSuffix(img.Path, ".erofs") && len(ospec.ExtraDirs) > 0 {
+			extraDirs, err := normalizeProviderExtraDirs(ospec.ExtraDirs)
+			if err != nil {
+				return fmt.Errorf("normalizing extra dirs for %q: %w", cname, err)
+			}
+			if len(extraDirs) > 0 {
+				if out.providerExtraDirs == nil {
+					out.providerExtraDirs = map[string][]string{}
+				}
+				out.providerExtraDirs[cname] = extraDirs
+			}
+		}
 
 		cid := ocispec.GuestContainerID(cname)
 		for _, vm := range c.GetImageVolumeMounts() {
@@ -653,21 +670,29 @@ func (d *actorDisks) fcDrives() []fc.Drive {
 		{ID: "etc", PathOnHost: d.etc, ReadOnly: true, IOEngine: fc.IOEngineSync},
 	}
 	for i, img := range d.images {
+		imgFmt := fc.ImageFormatVmdk
+		if strings.HasSuffix(img.Path, ".erofs") {
+			imgFmt = ""
+		}
 		drives = append(drives, fc.Drive{
 			ID:          fmt.Sprintf("lower%d", i),
 			PathOnHost:  img.Path,
 			ReadOnly:    true,
 			IOEngine:    fc.IOEngineSync,
-			ImageFormat: fc.ImageFormatVmdk,
+			ImageFormat: imgFmt,
 		})
 	}
 	for i, iv := range d.imgVols {
+		imgFmt := fc.ImageFormatVmdk
+		if strings.HasSuffix(iv.Path, ".erofs") {
+			imgFmt = ""
+		}
 		drives = append(drives, fc.Drive{
 			ID:          fmt.Sprintf("imgvol%d", i),
 			PathOnHost:  iv.Path,
 			ReadOnly:    true,
 			IOEngine:    fc.IOEngineSync,
-			ImageFormat: fc.ImageFormatVmdk,
+			ImageFormat: imgFmt,
 		})
 	}
 	for i, dv := range d.durables {
@@ -917,4 +942,100 @@ func (d *actorDisks) drivePaths() []string {
 		out = append(out, drv.PathOnHost)
 	}
 	return out
+}
+
+func normalizeProviderExtraDirs(extraDirs []string) ([]string, error) {
+	var out []string
+	for _, raw := range extraDirs {
+		if raw == "" || strings.ContainsRune(raw, '\x00') || !strings.HasPrefix(raw, "/") {
+			return nil, fmt.Errorf("invalid extra dir %q", raw)
+		}
+		clean := path.Clean(raw)
+		if clean == "/" {
+			continue
+		}
+		out = append(out, clean)
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+// providerExtraDirsScript creates missing ExtraDirs inside a container's
+// mounted overlayfs rootfs while confining symlink resolution to that rootfs,
+// so existing lower symlinks (such as /var/run -> /run) are followed inside
+// the container rather than shadowed in upperdir or followed into the guest OS.
+const providerExtraDirsScript = `root="$1"
+shift
+umask 022
+mkdir_in_root() {
+  target="$1"
+  hops=0
+  while :; do
+    cur="$root"
+    rel="${target#/}"
+    restarted=0
+    while [ -n "$rel" ]; do
+      case "$rel" in
+        */*) seg="${rel%%/*}"; rel="${rel#*/}" ;;
+        *)   seg="$rel"; rel="" ;;
+      esac
+      if [ -z "$seg" ] || [ "$seg" = "." ]; then
+        continue
+      fi
+      if [ "$seg" = ".." ]; then
+        if [ "$cur" != "$root" ]; then
+          cur="${cur%/*}"
+        fi
+        continue
+      fi
+      next="$cur/$seg"
+      if [ -L "$next" ]; then
+        hops=$((hops + 1))
+        if [ "$hops" -gt 40 ]; then
+          echo "too many symlinks resolving $target" >&2
+          exit 1
+        fi
+        link="$(readlink "$next")"
+        case "$link" in
+          /*) prefix="$link" ;;
+          *)  prefix="${cur#"$root"}/$link" ;;
+        esac
+        if [ -n "$rel" ]; then
+          target="$prefix/$rel"
+        else
+          target="$prefix"
+        fi
+        restarted=1
+        break
+      elif [ ! -e "$next" ]; then
+        mkdir "$next"
+      elif [ ! -d "$next" ]; then
+        echo "extra dir component $next is not a directory" >&2
+        exit 1
+      fi
+      cur="$next"
+    done
+    if [ "$restarted" -eq 0 ]; then
+      break
+    fi
+  done
+}
+for d in "$@"; do
+  mkdir_in_root "$d"
+done`
+
+func ensureProviderExtraDirs(ctx context.Context, ac guestContainerRunner, cid string, extraDirs []string) error {
+	if len(extraDirs) == 0 {
+		return nil
+	}
+	return runGuestOverlayHelper(ctx, ac, guestOverlayHelperSpec{
+		role: "extra-dirs",
+		cid:  nextGuestHelperCID("extra-dirs"),
+		args: append([]string{"/bin/sh", "-euc", providerExtraDirsScript, "--", "/mnt/rootfs"}, extraDirs...),
+		extraMounts: []*agentpb.Mount{
+			{Destination: "/mnt/rootfs", Type: "bind", Source: kata.GuestSharedRootfs(cid), Options: []string{"rbind", "rw"}},
+		},
+		capabilities: []string{"CAP_DAC_OVERRIDE"},
+		timeout:      sysInfoHelperTimeout,
+	})
 }

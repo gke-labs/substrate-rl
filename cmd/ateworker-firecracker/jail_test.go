@@ -29,6 +29,7 @@ import (
 
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/kata"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"golang.org/x/sys/unix"
 )
 
 // useTempJailState points the jail uid registry at a temp dir and makes the
@@ -145,7 +146,7 @@ func TestNewJailLaunch(t *testing.T) {
 	}
 	j, err := newJailLaunch("/actors/u/sandbox-assets/jailer", "u", "/actors/u", "/snapshots/u/checkpoint-state", "/actors/u/rootfs-upper",
 		"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore",
-		[]string{"/actors/u/rootfs-upper/upper.ext4", "/cache/vmdk/abc/image.vmdk"})
+		[]string{"/actors/u/rootfs-upper/upper.ext4", "/cache/vmdk/abc/image.vmdk", "/var/lib/ate/nydus-erofs/deadbeef.erofs"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,10 +174,13 @@ func TestNewJailLaunch(t *testing.T) {
 			t.Errorf("snapshotStageDir(%q, %q) = %q, want %q", tc.root, tc.ckpt, got, tc.want)
 		}
 	}
-	for _, want := range []string{"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore", "/cache/vmdk/abc"} {
+	for _, want := range []string{"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore", "/cache/vmdk/abc", "/var/lib/ate/nydus-erofs/deadbeef.erofs"} {
 		if !slices.Contains(j.spec.ro, want) {
 			t.Errorf("ro = %v, want %s", j.spec.ro, want)
 		}
+	}
+	if slices.Contains(j.spec.ro, "/var/lib/ate/nydus-erofs") {
+		t.Errorf("ro = %v binds the entire EROFS FUSE mount dir instead of the single image file", j.spec.ro)
 	}
 	if slices.Contains(j.spec.ro, "/actors/u/rootfs-upper") {
 		t.Errorf("ro = %v binds a drive already under rw", j.spec.ro)
@@ -420,5 +424,64 @@ func TestReclaimFromJail(t *testing.T) {
 		if st.Uid != 0 || st.Gid != wantGID {
 			t.Errorf("%s owned by %d:%d, want 0:%d", p, st.Uid, st.Gid, wantGID)
 		}
+	}
+}
+
+func TestCanSkipGrantGroupRead(t *testing.T) {
+	tests := []struct {
+		name string
+		st   unix.Stat_t
+		need uint32
+		want bool
+	}{
+		{
+			name: "world-readable file outside jail uid/gid",
+			st:   unix.Stat_t{Uid: 0, Gid: 0, Mode: unix.S_IFREG | 0o444},
+			need: 0o004,
+			want: true,
+		},
+		{
+			name: "world-readable dir outside jail uid/gid",
+			st:   unix.Stat_t{Uid: 0, Gid: 0, Mode: unix.S_IFDIR | 0o555},
+			need: 0o005,
+			want: true,
+		},
+		{
+			name: "jailGID missing group read denies access despite other read",
+			st:   unix.Stat_t{Uid: 0, Gid: jailGID, Mode: unix.S_IFREG | 0o604},
+			need: 0o004,
+			want: false,
+		},
+		{
+			name: "jailGID with group read can skip",
+			st:   unix.Stat_t{Uid: 0, Gid: jailGID, Mode: unix.S_IFREG | 0o644},
+			need: 0o004,
+			want: true,
+		},
+		{
+			name: "jailGID dir missing group exec denies access despite other rx",
+			st:   unix.Stat_t{Uid: 0, Gid: jailGID, Mode: unix.S_IFDIR | 0o745},
+			need: 0o005,
+			want: false,
+		},
+		{
+			name: "uid in jail range cannot skip",
+			st:   unix.Stat_t{Uid: jailUIDBase + 1, Gid: 0, Mode: unix.S_IFREG | 0o044},
+			need: 0o004,
+			want: false,
+		},
+		{
+			name: "not world-readable cannot skip",
+			st:   unix.Stat_t{Uid: 0, Gid: 0, Mode: unix.S_IFREG | 0o640},
+			need: 0o004,
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canSkipGrantGroupRead(&tc.st, tc.need); got != tc.want {
+				t.Errorf("canSkipGrantGroupRead(%+v, 0%o) = %v, want %v", tc.st, tc.need, got, tc.want)
+			}
+		})
 	}
 }

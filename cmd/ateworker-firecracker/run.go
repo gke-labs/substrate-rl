@@ -514,6 +514,11 @@ func (s *AteWorkerService) startActorContainers(
 		}
 	}
 	for _, c := range ctrs {
+		if extraDirs := disks.providerExtraDirs[c.name]; len(extraDirs) > 0 {
+			if err := ensureProviderExtraDirs(ctx, ac, c.id, extraDirs); err != nil {
+				return fmt.Errorf("while creating extra dirs for rootfs container %q: %w", c.name, err)
+			}
+		}
 		cCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		err := ac.StartRootfsContainer(cCtx, c.id, c.spec)
 		cancel()

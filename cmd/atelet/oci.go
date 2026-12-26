@@ -24,11 +24,13 @@ import (
 	"log/slog"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	providerclient "github.com/ai-on-gke/image-provider-plugin/client"
 	"github.com/google/go-containerregistry/pkg/authn"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -74,6 +76,15 @@ type imageSource struct {
 	authModes   *providerAuthModes
 	instruments *Instruments
 	gates       *preview.Gates
+	// FORK-ONLY(substrate-rl): requested LayerForm (defaults to LAYER_FORM_DIRS when unset).
+	form imageprovider.LayerForm
+}
+
+func (s imageSource) effectiveForm() imageprovider.LayerForm {
+	if s.form == imageprovider.LayerForm_LAYER_FORM_UNSPECIFIED {
+		return imageprovider.LayerForm_LAYER_FORM_DIRS
+	}
+	return s.form
 }
 
 // ensure returns ref's image. A digest ref already in the cache is served from
@@ -112,7 +123,7 @@ func (s imageSource) prepare(ctx context.Context, ref, leaseID string) (*imageca
 	if s.keychain != nil {
 		ctx = providerclient.WithKeychainContext(ctx, s.keychain)
 	}
-	req := &providerclient.PrepareRequest{ImageRef: ref, LeaseID: leaseID}
+	req := &providerclient.PrepareRequest{ImageRef: ref, LeaseID: leaseID, Form: s.effectiveForm()}
 	ok, err := s.provider.CanProvide(ctx, req)
 	if err != nil {
 		return nil, err
@@ -132,7 +143,7 @@ func (s imageSource) prepare(ctx context.Context, ref, leaseID string) (*imageca
 	if err != nil {
 		return nil, err
 	}
-	img, err := streamedImage(res, leaseID)
+	img, err := streamedImage(res, leaseID, s.effectiveForm())
 	if err != nil {
 		s.release(ctx, leaseID, res.ImageDigest)
 		return nil, err
@@ -143,16 +154,37 @@ func (s imageSource) prepare(ctx context.Context, ref, leaseID string) (*imageca
 
 // streamedImage converts the provider's result for one image, held under the
 // lease leaseID.
-func streamedImage(res *providerclient.PrepareResult, leaseID string) (*imagecache.Image, error) {
-	if len(res.LayerDirs) == 0 {
-		return nil, errors.New("the image provider plugin returned no layer directories")
-	}
+func streamedImage(res *providerclient.PrepareResult, leaseID string, form imageprovider.LayerForm) (*imagecache.Image, error) {
 	if res.Config == nil {
 		return nil, errors.New("the image provider plugin returned no image config")
 	}
 	digest, err := v1.NewHash(res.ImageDigest)
 	if err != nil {
 		return nil, fmt.Errorf("the image provider plugin returned image digest %q: %w", res.ImageDigest, err)
+	}
+	// FORK-ONLY(substrate-rl): accept single merged EROFS image from LAYER_FORM_EROFS plugins.
+	if form == imageprovider.LayerForm_LAYER_FORM_EROFS {
+		if len(res.EROFSLayers) != 1 || res.EROFSLayers[0].Path == "" {
+			return nil, fmt.Errorf("the image provider plugin returned %d EROFS layers, want 1", len(res.EROFSLayers))
+		}
+		erofsPath := res.EROFSLayers[0].Path
+		if !filepath.IsAbs(erofsPath) || !strings.HasSuffix(erofsPath, ".erofs") {
+			return nil, fmt.Errorf("the image provider plugin returned invalid EROFS layer path %q (must be absolute and end with .erofs)", erofsPath)
+		}
+		erofsDigest := res.EROFSLayers[0].Digest
+		if erofsDigest == "" {
+			erofsDigest = digest.String()
+		}
+		return &imagecache.Image{
+			Digest:              digest,
+			Config:              *res.Config,
+			ProviderEROFSPath:   erofsPath,
+			ProviderEROFSDigest: erofsDigest,
+			LeaseID:             leaseID,
+		}, nil
+	}
+	if len(res.LayerDirs) == 0 {
+		return nil, errors.New("the image provider plugin returned no layer directories")
 	}
 	return &imagecache.Image{Digest: digest, Config: *res.Config, ProviderDirs: res.LayerDirs, LeaseID: leaseID}, nil
 }
@@ -163,7 +195,7 @@ func (s imageSource) release(ctx context.Context, leaseID, digest string) {
 	s.authModes.forget(leaseID)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerReleaseTimeout)
 	defer cancel()
-	if err := s.provider.ReleaseImage(ctx, &providerclient.ReleaseRequest{LeaseID: leaseID, ImageDigest: digest}); err != nil {
+	if err := s.provider.ReleaseImage(ctx, &providerclient.ReleaseRequest{LeaseID: leaseID, ImageDigest: digest, Form: s.effectiveForm()}); err != nil {
 		slog.WarnContext(ctx, "Failed to release an image provider lease",
 			slog.String("lease", leaseID), slog.String("provider", s.provider.Name()), slog.Any("err", err))
 	}
@@ -234,9 +266,9 @@ func prepareOCIDirectory(ctx context.Context, images imageSource, imageCache *im
 		return nil, "", err
 	}
 	if buildVMDK {
-		// Firecracker VMDK builds require unpacked imagecache StoreLayers,
-		// which image provider plugins (e.g. Riptide) do not populate.
-		images.provider = nil
+		// FORK-ONLY(substrate-rl): request LAYER_FORM_EROFS from image provider plugins
+		// (e.g. lazy Nydus EROFS) and fall back cleanly to StoreLayers + VMDK when declined.
+		images.form = imageprovider.LayerForm_LAYER_FORM_EROFS
 	}
 	img, imageVolumes, err := resolveBundleImages(ctx, images, actorUID, containerName, ref, volumes, volumeMounts)
 	if err != nil {
@@ -269,6 +301,14 @@ func prepareOCIDirectory(ctx context.Context, images imageSource, imageCache *im
 		StoreLayers:  img.LayerDirs,
 		ExtraDirs:    extraDirs,
 		ImageVolumes: imageVolumes,
+	}
+	// FORK-ONLY(substrate-rl): populate VMDK directly when a LAYER_FORM_EROFS plugin served the image.
+	if img.ProviderEROFSPath != "" {
+		spec.VMDK = &imagecache.VMDKSpec{
+			Key:            img.Digest.Hex,
+			Path:           img.ProviderEROFSPath,
+			ManifestDigest: img.ProviderEROFSDigest,
+		}
 	}
 	if buildVMDK {
 		if err := populateContainerVMDKs(ctx, imageCache, containerName, spec); err != nil {
@@ -343,24 +383,33 @@ func collectExtraDirs(volumeMounts []*ateletpb.VolumeMount, cwd string) []string
 }
 
 func populateContainerVMDKs(ctx context.Context, imageCache *imagecache.Store, containerName string, spec *imagecache.OverlaySpec) error {
-	if len(spec.StoreLayers) == 0 && len(spec.LowerDirs) > 0 {
+	needRootfs := spec.VMDK == nil || spec.VMDK.Path == ""
+	if needRootfs && len(spec.StoreLayers) == 0 && len(spec.LowerDirs) > 0 {
 		return fmt.Errorf("building rootfs VMDK for container %q: overlay spec has LowerDirs without StoreLayers", containerName)
 	}
 	for i := range spec.ImageVolumes {
+		if spec.ImageVolumes[i].VMDK != nil && spec.ImageVolumes[i].VMDK.Path != "" {
+			continue
+		}
 		if len(spec.ImageVolumes[i].StoreLayers) == 0 && len(spec.ImageVolumes[i].LowerDirs) > 0 {
 			return fmt.Errorf("building VMDK for image volume %q: overlay spec has LowerDirs without StoreLayers", spec.ImageVolumes[i].Name)
 		}
 	}
 	vg, vctx := errgroup.WithContext(ctx)
-	vg.Go(func() error {
-		vmdk, err := imageCache.EnsureVMDK(vctx, spec.StoreLayers, spec.ExtraDirs)
-		if err != nil {
-			return fmt.Errorf("building rootfs VMDK for container %q: %w", containerName, err)
-		}
-		spec.VMDK = vmdk
-		return nil
-	})
+	if needRootfs {
+		vg.Go(func() error {
+			vmdk, err := imageCache.EnsureVMDK(vctx, spec.StoreLayers, spec.ExtraDirs)
+			if err != nil {
+				return fmt.Errorf("building rootfs VMDK for container %q: %w", containerName, err)
+			}
+			spec.VMDK = vmdk
+			return nil
+		})
+	}
 	for i := range spec.ImageVolumes {
+		if spec.ImageVolumes[i].VMDK != nil && spec.ImageVolumes[i].VMDK.Path != "" {
+			continue
+		}
 		vg.Go(func() error {
 			vmdk, err := imageCache.EnsureVMDK(vctx, spec.ImageVolumes[i].StoreLayers, nil)
 			if err != nil {
@@ -413,7 +462,7 @@ func resolveImageVolumes(ctx context.Context, images imageSource, actorUID, cont
 			if err != nil {
 				return fmt.Errorf("while resolving image %q for volume %q: %w", volRef, vol.GetName(), err)
 			}
-			out[i] = imagecache.ImageVolumeOverlay{
+			ov := imagecache.ImageVolumeOverlay{
 				Name:        vol.GetName(),
 				ImageDigest: img.Digest.String(),
 				ImageRef:    volRef,
@@ -421,6 +470,14 @@ func resolveImageVolumes(ctx context.Context, images imageSource, actorUID, cont
 				LowerDirs:   img.LowerDirs(),
 				StoreLayers: img.LayerDirs,
 			}
+			if img.ProviderEROFSPath != "" {
+				ov.VMDK = &imagecache.VMDKSpec{
+					Key:            img.Digest.Hex,
+					Path:           img.ProviderEROFSPath,
+					ManifestDigest: img.ProviderEROFSDigest,
+				}
+			}
+			out[i] = ov
 			return nil
 		})
 	}

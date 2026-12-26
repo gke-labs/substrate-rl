@@ -48,6 +48,16 @@ func (img *Image) ReadFile(name string) ([]byte, error) {
 		return nil, fmt.Errorf("image file %q: %w", name, fs.ErrInvalid)
 	}
 	lowerDirs := img.LowerDirs()
+	// FORK-ONLY(substrate-rl): LAYER_FORM_EROFS provider images expose a single
+	// read-only EROFS block file rather than unpacked host directories. Read
+	// small config files (e.g. etc/passwd, etc/group) directly from the EROFS tree.
+	if len(lowerDirs) == 0 && img.ProviderEROFSPath != "" {
+		b, err := readEROFSFile(img.ProviderEROFSPath, rel)
+		if err != nil {
+			return nil, fmt.Errorf("image file %q: %w", name, err)
+		}
+		return b, nil
+	}
 	for i := len(lowerDirs) - 1; i >= 0; i-- {
 		b, err := readLayerFile(lowerDirs[i], rel)
 		switch {
@@ -137,4 +147,20 @@ func layerHides(layerDir, rel string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// FORK-ONLY(substrate-rl): readEROFSFile reads rel from a single EROFS image file.
+func readEROFSFile(erofsPath, rel string) ([]byte, error) {
+	f, err := os.Open(erofsPath)
+	if err != nil {
+		// Format with %v so a missing EROFS file is not mistaken for fs.ErrNotExist
+		// of the requested path inside the image by callers like readOptionalImageFile.
+		return nil, fmt.Errorf("opening EROFS image %q: %v", erofsPath, err)
+	}
+	defer f.Close()
+	eimg, err := openEROFS(f)
+	if err != nil {
+		return nil, err
+	}
+	return eimg.readFile(rel, maxImageFileSize)
 }
