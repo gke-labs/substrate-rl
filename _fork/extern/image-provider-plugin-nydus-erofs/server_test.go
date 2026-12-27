@@ -2123,3 +2123,111 @@ func TestLateRePinAfterDeferredCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestRestartRecoveredLeaseReleaseDuringFailedPrepare(t *testing.T) {
+	cases := []struct {
+		name         string
+		maxDiskBytes int64
+		wantRetained bool
+	}{
+		{name: "cache_off_0", maxDiskBytes: 0, wantRetained: false},
+		{name: "cap_1_byte", maxDiskBytes: 1, wantRetained: false},
+		{name: "cap_1_mib", maxDiskBytes: 1 << 20, wantRetained: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			imgData := newTestOCIImage(t)
+			headStarted := make(chan struct{})
+			unblockHead := make(chan struct{})
+			var headOnce sync.Once
+
+			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead && r.URL.Path == "/v2/"+imgData.repo+"/manifests/sha256:"+imgData.manifestHex {
+					headOnce.Do(func() { close(headStarted) })
+					<-unblockHead
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer reg.Close()
+
+			host := strings.TrimPrefix(reg.URL, "http://")
+			digestRef := host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+			cacheKey := imageScopeKey(host, imgData.repo, imgData.manifestHex)
+
+			store := newBlobStoreWithOptions(BlobStoreOptions{
+				ChunkCacheBytes:  1 << 20,
+				WindowCacheBytes: 1 << 20,
+				UpstreamScheme:   "http",
+			})
+			root := newEROFSRoot(store)
+			cacheDir := t.TempDir()
+			srv := newNydusEROFSServer(store, root, t.TempDir(), cacheDir)
+			srv.maxBootDiskBytes = tc.maxDiskBytes
+
+			// Simulate post-restart state: disk files exist, no s.byKey entry,
+			// and ReconcileImages recovers an active lease.
+			bootsDir := filepath.Join(cacheDir, "boots")
+			if err := os.MkdirAll(bootsDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			bootPath := filepath.Join(bootsDir, cacheKey+".boot")
+			cfgPath := filepath.Join(bootsDir, cacheKey+".config.json")
+			if err := os.WriteFile(bootPath, bytes.Repeat([]byte("x"), 64), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, []byte(`{}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := context.Background()
+			if _, err := srv.ReconcileImages(ctx, &imageprovider.ReconcileImagesRequest{
+				ActiveLeases: []*imageprovider.ActiveLease{
+					{
+						LeaseId:     "recovered-lease",
+						ImageRef:    digestRef,
+						ImageDigest: "sha256:" + imgData.manifestHex,
+						Form:        imageprovider.LayerForm_LAYER_FORM_EROFS,
+					},
+				},
+			}); err != nil {
+				t.Fatalf("ReconcileImages: %v", err)
+			}
+
+			// Start a digest PrepareImage that pins inFlightPrep + inFlightDisk and stalls on HEAD.
+			prepErrCh := make(chan error, 1)
+			go func() {
+				_, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+					ImageRef: digestRef, LeaseId: "new-lease", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+				})
+				prepErrCh <- err
+			}()
+			<-headStarted
+
+			// Release the recovered last lease while inFlightPrep > 0 (and s.byKey has no entry).
+			if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "recovered-lease"}); err != nil {
+				close(unblockHead)
+				t.Fatalf("ReleaseImage(recovered-lease): %v", err)
+			}
+
+			// Let HEAD fail with 404; final unpin must retry deferred cleanup.
+			close(unblockHead)
+			if err := <-prepErrCh; err == nil {
+				t.Fatal("PrepareImage unexpectedly succeeded on 404 HEAD")
+			}
+
+			_, bootErr := os.Stat(bootPath)
+			_, cfgErr := os.Stat(cfgPath)
+			if tc.wantRetained {
+				if bootErr != nil || cfgErr != nil {
+					t.Fatalf("expected files retained for cap=%d, got bootErr=%v cfgErr=%v", tc.maxDiskBytes, bootErr, cfgErr)
+				}
+			} else {
+				if !os.IsNotExist(bootErr) || !os.IsNotExist(cfgErr) {
+					t.Fatalf("expected files removed for cap=%d after recovered lease release + failed prepare, got bootErr=%v cfgErr=%v", tc.maxDiskBytes, bootErr, cfgErr)
+				}
+			}
+		})
+	}
+}

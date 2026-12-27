@@ -1255,9 +1255,14 @@ func (s *nydusEROFSServer) ReleaseImage(_ context.Context, req *imageprovider.Re
 		}
 		delete(s.leases, leaseID)
 		s.digestRefCount[rec.cacheKey]--
-		if s.digestRefCount[rec.cacheKey] <= 0 && s.inFlightPrep[rec.cacheKey] <= 0 {
-			evictedKey = rec.cacheKey
-			evictedRAFS = s.evictDigestLocked(rec.cacheKey)
+		if s.digestRefCount[rec.cacheKey] <= 0 {
+			delete(s.digestRefCount, rec.cacheKey)
+			if s.inFlightPrep[rec.cacheKey] <= 0 {
+				evictedKey = rec.cacheKey
+				evictedRAFS = s.evictDigestLocked(rec.cacheKey)
+			} else {
+				s.deferredEvict[rec.cacheKey] = struct{}{}
+			}
 		}
 		s.notifyLeaseChangeLocked()
 	}
