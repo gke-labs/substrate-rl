@@ -1046,7 +1046,7 @@ func (s *nydusEROFSServer) onBootKeyEvicted(evictedKey string) {
 		s.touchBootCacheFiles(evictedKey)
 	}
 	s.mu.Unlock()
-	s.pruneBootCacheDiskLocked(s.maxBootDiskBytes)
+	s.pruneBootCacheDiskLocked(s.maxBootDiskBytes, []string{evictedKey})
 }
 
 // cleanupInactiveBootKey retries deferred disk eviction/pruning when the final
@@ -1070,20 +1070,24 @@ func (s *nydusEROFSServer) cleanupInactiveBootKey(cacheKey string) {
 		s.mu.Unlock()
 		return
 	}
-	s.pruneBootCacheDiskLocked(s.maxBootDiskBytes)
+	s.pruneBootCacheDiskLocked(s.maxBootDiskBytes, []string{cacheKey})
 }
 
 // pruneBootCacheDisk retains unleased .boot/.config.json pairs on disk up to maxBytes
 // (evicting oldest-mtime unleased pairs first) so warm re-prepares hit bootsDir instead
 // of re-downloading nydus-bootstrap blobs over HTTP, while keeping Go heap/RSS bounded.
 func (s *nydusEROFSServer) pruneBootCacheDisk(maxBytes int64) {
-	s.pruneMu.Lock()
-	defer s.pruneMu.Unlock()
-	s.pruneBootCacheDiskLocked(maxBytes)
+	s.pruneBootCacheDiskWithIntent(maxBytes, nil)
 }
 
-func (s *nydusEROFSServer) pruneBootCacheDiskLocked(maxBytes int64) {
-	activeKeys := s.snapshotActiveKeys()
+func (s *nydusEROFSServer) pruneBootCacheDiskWithIntent(maxBytes int64, intentKeys []string) {
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
+	s.pruneBootCacheDiskLocked(maxBytes, intentKeys)
+}
+
+func (s *nydusEROFSServer) pruneBootCacheDiskLocked(maxBytes int64, intentKeys []string) {
+	activeKeys := s.snapshotActiveAndUpdateDeferred(intentKeys)
 	bootsDir := filepath.Join(s.cacheDir, "boots")
 	entries, err := os.ReadDir(bootsDir)
 	if err != nil {
@@ -1174,9 +1178,7 @@ func (s *nydusEROFSServer) pruneBootCacheDiskLocked(maxBytes int64) {
 	}
 }
 
-func (s *nydusEROFSServer) snapshotActiveKeys() map[string]struct{} {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *nydusEROFSServer) snapshotActiveKeysLocked() map[string]struct{} {
 	active := make(map[string]struct{}, len(s.digestRefCount)+len(s.inFlightPrep)+len(s.inFlightDisk)+len(s.byKey))
 	for k, n := range s.digestRefCount {
 		if n > 0 {
@@ -1195,6 +1197,27 @@ func (s *nydusEROFSServer) snapshotActiveKeys() map[string]struct{} {
 	}
 	for k := range s.byKey {
 		active[k] = struct{}{}
+	}
+	return active
+}
+
+// snapshotActiveAndUpdateDeferred atomically snapshots active keys and updates
+// deferredEvict for intentKeys: any intent key that is currently active is
+// marked deferred so its final unpin retries cleanup; any inactive intent key
+// has any prior deferred marker cleared so this prune pass handles it cleanly.
+func (s *nydusEROFSServer) snapshotActiveAndUpdateDeferred(intentKeys []string) map[string]struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	active := s.snapshotActiveKeysLocked()
+	for _, k := range intentKeys {
+		if k == "" {
+			continue
+		}
+		if _, isAct := active[k]; isAct {
+			s.deferredEvict[k] = struct{}{}
+		} else {
+			delete(s.deferredEvict, k)
+		}
 	}
 	return active
 }
@@ -1288,6 +1311,7 @@ func (s *nydusEROFSServer) ReconcileImages(_ context.Context, req *imageprovider
 		activeLeaseIDs[l.GetLeaseId()] = struct{}{}
 	}
 
+	oldCounts := s.digestRefCount
 	s.leases = newLeases
 	s.digestRefCount = newCounts
 	// Copy active and in-flight keys into an independent snapshot before
@@ -1303,12 +1327,26 @@ func (s *nydusEROFSServer) ReconcileImages(_ context.Context, req *imageprovider
 			activeKeys[k] = struct{}{}
 		}
 	}
+	intentSet := make(map[string]struct{})
+	for k, n := range oldCounts {
+		if n > 0 && newCounts[k] <= 0 {
+			intentSet[k] = struct{}{}
+		}
+	}
 	for k := range s.byKey {
 		if _, keep := activeKeys[k]; keep {
 			continue
 		}
 		if rafs := s.evictDigestLocked(k); rafs != nil {
 			evictedRAFS = append(evictedRAFS, rafs)
+		}
+		intentSet[k] = struct{}{}
+	}
+	reconcileIntent := make([]string, 0, len(intentSet))
+	for k := range intentSet {
+		reconcileIntent = append(reconcileIntent, k)
+		if s.isKeyActiveLocked(k) {
+			s.deferredEvict[k] = struct{}{}
 		}
 	}
 	for k := range s.notNydus {
@@ -1323,7 +1361,7 @@ func (s *nydusEROFSServer) ReconcileImages(_ context.Context, req *imageprovider
 	for _, rafs := range evictedRAFS {
 		_ = rafs.Close()
 	}
-	s.pruneBootCacheDisk(s.maxBootDiskBytes)
+	s.pruneBootCacheDiskWithIntent(s.maxBootDiskBytes, reconcileIntent)
 	return &imageprovider.ReconcileImagesResponse{}, nil
 }
 
