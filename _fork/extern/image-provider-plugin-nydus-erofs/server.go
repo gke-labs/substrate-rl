@@ -90,6 +90,7 @@ type nydusEROFSServer struct {
 	digestRefCount map[string]int            // cacheKey -> active lease count
 	inFlightPrep   map[string]int            // cacheKey -> active PrepareImage pins before lease registration
 	inFlightDisk   map[string]int            // cacheKey -> active loadOrFetch disk reads/writes
+	deferredEvict  map[string]struct{}       // cacheKey -> disk eviction/prune deferred while key was active
 	leaseChangeCh  chan struct{}             // closed & recreated whenever leases change
 }
 
@@ -106,6 +107,7 @@ func newNydusEROFSServer(store *BlobStore, root *erofsRoot, mountDir, cacheDir s
 		digestRefCount:    make(map[string]int),
 		inFlightPrep:      make(map[string]int),
 		inFlightDisk:      make(map[string]int),
+		deferredEvict:     make(map[string]struct{}),
 		leaseChangeCh:     make(chan struct{}),
 	}
 }
@@ -134,6 +136,7 @@ func (s *nydusEROFSServer) pinDigest(cacheKey string) func() {
 		once.Do(func() {
 			var evictedRAFS *RAFSImage
 			var evictedKey string
+			var cleanupKey string
 			s.mu.Lock()
 			s.inFlightPrep[cacheKey]--
 			if s.inFlightPrep[cacheKey] <= 0 {
@@ -142,6 +145,11 @@ func (s *nydusEROFSServer) pinDigest(cacheKey string) func() {
 					if _, has := s.byKey[cacheKey]; has {
 						evictedKey = cacheKey
 						evictedRAFS = s.evictDigestLocked(cacheKey)
+					} else if !s.isKeyActiveLocked(cacheKey) {
+						if _, deferred := s.deferredEvict[cacheKey]; deferred {
+							delete(s.deferredEvict, cacheKey)
+							cleanupKey = cacheKey
+						}
 					}
 				}
 			}
@@ -151,6 +159,8 @@ func (s *nydusEROFSServer) pinDigest(cacheKey string) func() {
 			}
 			if evictedKey != "" {
 				s.onBootKeyEvicted(evictedKey)
+			} else if cleanupKey != "" {
+				s.cleanupInactiveBootKey(cleanupKey)
 			}
 		})
 	}
@@ -166,12 +176,22 @@ func (s *nydusEROFSServer) pinDiskWrite(cacheKey string) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			var cleanupKey string
 			s.mu.Lock()
 			s.inFlightDisk[cacheKey]--
 			if s.inFlightDisk[cacheKey] <= 0 {
 				delete(s.inFlightDisk, cacheKey)
+				if !s.isKeyActiveLocked(cacheKey) {
+					if _, deferred := s.deferredEvict[cacheKey]; deferred {
+						delete(s.deferredEvict, cacheKey)
+						cleanupKey = cacheKey
+					}
+				}
 			}
 			s.mu.Unlock()
+			if cleanupKey != "" {
+				s.cleanupInactiveBootKey(cleanupKey)
+			}
 		})
 	}
 }
@@ -721,6 +741,7 @@ func (s *nydusEROFSServer) registerPrepared(cacheKey, digestHex string, cfgBytes
 		rafs:       rafs,
 	}
 	s.byKey[cacheKey] = p
+	delete(s.deferredEvict, cacheKey)
 	s.mu.Unlock()
 	return p
 }
@@ -1007,18 +1028,48 @@ func (s *nydusEROFSServer) onBootKeyEvicted(evictedKey string) {
 	s.pruneMu.Lock()
 	defer s.pruneMu.Unlock()
 	if s.maxBootDiskBytes <= 0 {
-		s.mu.RLock()
-		if !s.isKeyActiveLocked(evictedKey) {
+		s.mu.Lock()
+		if s.isKeyActiveLocked(evictedKey) {
+			s.deferredEvict[evictedKey] = struct{}{}
+		} else {
+			delete(s.deferredEvict, evictedKey)
 			s.removeBootCacheFiles(evictedKey)
 		}
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return
 	}
-	s.mu.RLock()
-	if !s.isKeyActiveLocked(evictedKey) {
+	s.mu.Lock()
+	if s.isKeyActiveLocked(evictedKey) {
+		s.deferredEvict[evictedKey] = struct{}{}
+	} else {
+		delete(s.deferredEvict, evictedKey)
 		s.touchBootCacheFiles(evictedKey)
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
+	s.pruneBootCacheDiskLocked(s.maxBootDiskBytes)
+}
+
+// cleanupInactiveBootKey retries deferred disk eviction/pruning when the final
+// in-flight disk or prepare pin for cacheKey drops with no remaining active
+// holders (no lease, no s.byKey entry, no pins). Unlike onBootKeyEvicted, it
+// does not refresh mtime so failed or unrelated reads never promote disk LRU.
+func (s *nydusEROFSServer) cleanupInactiveBootKey(cacheKey string) {
+	if cacheKey == "" {
+		return
+	}
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
+	if s.maxBootDiskBytes <= 0 {
+		s.mu.Lock()
+		if s.isKeyActiveLocked(cacheKey) {
+			s.deferredEvict[cacheKey] = struct{}{}
+		} else {
+			delete(s.deferredEvict, cacheKey)
+			s.removeBootCacheFiles(cacheKey)
+		}
+		s.mu.Unlock()
+		return
+	}
 	s.pruneBootCacheDiskLocked(s.maxBootDiskBytes)
 }
 
@@ -1111,12 +1162,15 @@ func (s *nydusEROFSServer) pruneBootCacheDiskLocked(maxBytes int64) {
 		if maxBytes > 0 && total <= maxBytes {
 			break
 		}
-		s.mu.RLock()
-		if !s.isKeyActiveLocked(v.key) {
+		s.mu.Lock()
+		if s.isKeyActiveLocked(v.key) {
+			s.deferredEvict[v.key] = struct{}{}
+		} else {
+			delete(s.deferredEvict, v.key)
 			s.removeBootCacheFiles(v.key)
 			total -= v.size
 		}
-		s.mu.RUnlock()
+		s.mu.Unlock()
 	}
 }
 

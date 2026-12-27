@@ -1791,3 +1791,133 @@ func TestValidateBootCacheFlags(t *testing.T) {
 		t.Fatal("negative --access-verify-ttl should be rejected")
 	}
 }
+
+func TestConcurrentTagDigestOverlapDeferredCleanup(t *testing.T) {
+	cases := []struct {
+		name         string
+		maxDiskBytes int64
+		wantRetained bool
+	}{
+		{name: "cache_off_0", maxDiskBytes: 0, wantRetained: false},
+		{name: "cap_1_byte", maxDiskBytes: 1, wantRetained: false},
+		{name: "cap_1_mib", maxDiskBytes: 1 << 20, wantRetained: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			imgData := newTestOCIImage(t)
+			var cfgCalls atomic.Int64
+			tagBootServed := make(chan struct{})
+			unblockTagCfg := make(chan struct{})
+			var tagBootOnce sync.Once
+
+			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v2/" + imgData.repo + "/manifests/v1":
+					w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgData.manifestRaw)
+				case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
+					w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+					w.WriteHeader(http.StatusOK)
+					if r.Method != http.MethodHead {
+						_, _ = w.Write(imgData.manifestRaw)
+					}
+				case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgData.bootTarGz)
+					tagBootOnce.Do(func() { close(tagBootServed) })
+				case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+					if cfgCalls.Add(1) == 1 {
+						// First config fetch belongs to the tag PrepareImage: stall until digest lease releases, then 404.
+						<-unblockTagCfg
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgData.configRaw)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer reg.Close()
+
+			host := strings.TrimPrefix(reg.URL, "http://")
+			tagRef := host + "/" + imgData.repo + ":v1"
+			digestRef := host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+
+			store := newBlobStoreWithOptions(BlobStoreOptions{
+				ChunkCacheBytes:  1 << 20,
+				WindowCacheBytes: 1 << 20,
+				UpstreamScheme:   "http",
+			})
+			root := newEROFSRoot(store)
+			cacheDir := t.TempDir()
+			srv := newNydusEROFSServer(store, root, t.TempDir(), cacheDir)
+			srv.maxBootDiskBytes = tc.maxDiskBytes
+
+			ctx := context.Background()
+			tagErrCh := make(chan error, 1)
+			go func() {
+				_, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+					ImageRef: tagRef, LeaseId: "lease-tag", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+				})
+				tagErrCh <- err
+			}()
+
+			// Wait until the tag prepare has written .boot and holds inFlightDisk[cacheKey].
+			<-tagBootServed
+			cacheKey := imageScopeKey(host, imgData.repo, imgData.manifestHex)
+			bootPath := filepath.Join(cacheDir, "boots", cacheKey+".boot")
+			cfgPath := filepath.Join(cacheDir, "boots", cacheKey+".config.json")
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(bootPath); err == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			// Concurrent digest PrepareImage for the same key succeeds and releases its last lease
+			// while the tag prepare still pins inFlightDisk[cacheKey].
+			if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+				ImageRef: digestRef, LeaseId: "lease-digest", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+			}); err != nil {
+				close(unblockTagCfg)
+				t.Fatalf("PrepareImage(digest): %v", err)
+			}
+			if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-digest"}); err != nil {
+				close(unblockTagCfg)
+				t.Fatalf("ReleaseImage(digest): %v", err)
+			}
+
+			// Now let the stalled tag config fetch fail with 404; its final pinDiskWrite unpin
+			// must retry deferred eviction/pruning.
+			close(unblockTagCfg)
+			if err := <-tagErrCh; err == nil {
+				t.Fatal("PrepareImage(tag) unexpectedly succeeded on 404 config")
+			}
+
+			_, bootErr := os.Stat(bootPath)
+			_, cfgErr := os.Stat(cfgPath)
+			if tc.wantRetained {
+				if bootErr != nil || cfgErr != nil {
+					t.Fatalf("expected files retained for cap=%d, got bootErr=%v cfgErr=%v", tc.maxDiskBytes, bootErr, cfgErr)
+				}
+			} else {
+				if !os.IsNotExist(bootErr) || !os.IsNotExist(cfgErr) {
+					t.Fatalf("expected files removed for cap=%d after deferred unpin, got bootErr=%v cfgErr=%v", tc.maxDiskBytes, bootErr, cfgErr)
+				}
+				// Next digest prepare must NOT hit disk cache.
+				beforeHits := srv.bootCacheHits.Load()
+				if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+					ImageRef: digestRef, LeaseId: "lease-after", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+				}); err != nil {
+					t.Fatalf("PrepareImage(after): %v", err)
+				}
+				if got := srv.bootCacheHits.Load(); got != beforeHits {
+					t.Fatalf("bootCacheHits increased from %d to %d despite cap=%d", beforeHits, got, tc.maxDiskBytes)
+				}
+			}
+		})
+	}
+}
