@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -40,6 +41,19 @@ func validateRangeProxyTLS(tlsCert, tlsKey string) error {
 		return fmt.Errorf("--proxy-tls-cert and --proxy-tls-key must either both be set or both be empty")
 	}
 	return nil
+}
+
+func validateBootCacheFlags(bootDiskCacheMiB int64, accessVerifyTTL time.Duration) (int64, time.Duration, error) {
+	if bootDiskCacheMiB < 0 {
+		return 0, 0, fmt.Errorf("--boot-disk-cache-mib must be >= 0 (got %d)", bootDiskCacheMiB)
+	}
+	if bootDiskCacheMiB > math.MaxInt64>>20 {
+		return 0, 0, fmt.Errorf("--boot-disk-cache-mib %d exceeds max %d", bootDiskCacheMiB, int64(math.MaxInt64>>20))
+	}
+	if accessVerifyTTL < 0 {
+		return 0, 0, fmt.Errorf("--access-verify-ttl must be >= 0 (got %v)", accessVerifyTTL)
+	}
+	return bootDiskCacheMiB << 20, accessVerifyTTL, nil
 }
 
 // detectCgroupMemoryLimit returns the tightest container cgroup v2 or v1 memory
@@ -255,6 +269,12 @@ func main() {
 		return
 	}
 
+	maxBootDiskBytes, verifiedAccessTTL, err := validateBootCacheFlags(*bootDiskCacheMiB, *accessVerifyTTL)
+	if err != nil {
+		slog.Error("invalid boot cache configuration", slog.Any("err", err))
+		os.Exit(1)
+	}
+
 	// Clean any stale FUSE mount BEFORE os.MkdirAll: a disconnected FUSE
 	// mountpoint returns ENOTCONN on stat, causing os.MkdirAll to call mkdir
 	// and fail with EEXIST.
@@ -348,12 +368,8 @@ func main() {
 	_ = os.Chmod(*listenSocket, 0o660)
 
 	srv := newNydusEROFSServer(store, root, *mountDir, *cacheDir)
-	if *bootDiskCacheMiB > 0 {
-		srv.maxBootDiskBytes = *bootDiskCacheMiB << 20
-	}
-	if *accessVerifyTTL > 0 {
-		srv.accessVerifyTTL = *accessVerifyTTL
-	}
+	srv.maxBootDiskBytes = maxBootDiskBytes
+	srv.accessVerifyTTL = verifiedAccessTTL
 	grpcSrv := grpc.NewServer()
 	imageprovider.RegisterImageProviderPluginServer(grpcSrv, srv)
 

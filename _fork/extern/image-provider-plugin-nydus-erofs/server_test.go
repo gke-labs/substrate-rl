@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1191,6 +1192,7 @@ func TestBootDiskCacheLRUEvictionByMtime(t *testing.T) {
 	kActive := strings.Repeat("a", 64)
 	kOld := strings.Repeat("b", 64)
 	kNew := strings.Repeat("c", 64)
+	kOrphan := strings.Repeat("d", 64)
 	now := time.Now()
 	writePair := func(k string, payloadSize int, ts time.Time) {
 		bp := filepath.Join(bootsDir, k+".boot")
@@ -1205,15 +1207,27 @@ func TestBootDiskCacheLRUEvictionByMtime(t *testing.T) {
 		_ = os.Chtimes(cp, ts, ts)
 	}
 
-	writePair(kActive, 1000, now.Add(-3*time.Minute))
+	// kActive is larger than maxBytes (1500), verifying maxBytes caps ONLY unleased bytes.
+	writePair(kActive, 5000, now.Add(-4*time.Minute))
 	writePair(kOld, 1000, now.Add(-2*time.Minute))
 	writePair(kNew, 1000, now.Add(-1*time.Minute))
+	// Incomplete orphan single file (no .config.json) should be removed before valid pairs.
+	orphanBoot := filepath.Join(bootsDir, kOrphan+".boot")
+	if err := os.WriteFile(orphanBoot, bytes.Repeat([]byte("z"), 400), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(orphanBoot, now, now)
 
-	active := map[string]struct{}{kActive: {}}
-	srv.pruneBootCacheDisk(active, 2100)
+	srv.mu.Lock()
+	srv.digestRefCount[kActive] = 1
+	srv.mu.Unlock()
+	srv.pruneBootCacheDisk(1500)
 
 	if _, err := os.Stat(filepath.Join(bootsDir, kActive+".boot")); err != nil {
 		t.Fatalf("active key was unexpectedly evicted: %v", err)
+	}
+	if _, err := os.Stat(orphanBoot); !os.IsNotExist(err) {
+		t.Fatalf("orphan single file should be evicted, stat err=%v", err)
 	}
 	if _, err := os.Stat(filepath.Join(bootsDir, kOld+".boot")); !os.IsNotExist(err) {
 		t.Fatalf("oldest unleased key should be evicted, stat err=%v", err)
@@ -1226,7 +1240,15 @@ func TestBootDiskCacheLRUEvictionByMtime(t *testing.T) {
 func TestAccessVerifyTTLCacheAndTenantIsolation(t *testing.T) {
 	imgData := newTestOCIImage(t)
 	var manifestHeads atomic.Int64
+	var manifestGets atomic.Int64
 	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/"+imgData.repo+"/manifests/sha256:"+imgData.manifestHex {
+			if r.Method == http.MethodHead {
+				manifestHeads.Add(1)
+			} else if r.Method == http.MethodGet {
+				manifestGets.Add(1)
+			}
+		}
 		auth := r.Header.Get("Authorization")
 		if auth != "Bearer tenant-a-token" {
 			w.WriteHeader(http.StatusForbidden)
@@ -1234,9 +1256,6 @@ func TestAccessVerifyTTLCacheAndTenantIsolation(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
-			if r.Method == http.MethodHead {
-				manifestHeads.Add(1)
-			}
 			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
 			w.WriteHeader(http.StatusOK)
 			if r.Method != http.MethodHead {
@@ -1270,7 +1289,7 @@ func TestAccessVerifyTTLCacheAndTenantIsolation(t *testing.T) {
 	authA := &imageprovider.RegistryAuth{RegistryToken: "tenant-a-token"}
 	authB := &imageprovider.RegistryAuth{RegistryToken: "tenant-b-token"}
 
-	// Tenant A prepares, releases, and re-prepares 3x: manifest GET records access, subsequent prepares hit TTL cache with 0 HEADs.
+	// Tenant A prepares, releases, and re-prepares 3x: manifest GET records access, subsequent prepares hit disk + TTL cache with 0 HEADs.
 	for i := 0; i < 3; i++ {
 		lid := fmt.Sprintf("lease-a-%d", i)
 		if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
@@ -1282,23 +1301,493 @@ func TestAccessVerifyTTLCacheAndTenantIsolation(t *testing.T) {
 			t.Fatalf("ReleaseImage(tenant A #%d): %v", i, err)
 		}
 	}
+	if got := manifestGets.Load(); got != 1 {
+		t.Fatalf("manifestGets for repeated tenant A = %d, want 1", got)
+	}
+	if got := srv.bootCacheHits.Load(); got != 2 {
+		t.Fatalf("bootCacheHits for repeated tenant A = %d, want 2", got)
+	}
 	if got := manifestHeads.Load(); got != 0 {
 		t.Fatalf("manifestHeads for repeated tenant A = %d, want 0 (should hit accessVerifyCache)", got)
 	}
 
 	// Tenant B with a different token MUST NOT inherit tenant A's cached verification.
-	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+	_, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
 		ImageRef: ref, LeaseId: "lease-b", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authB,
-	}); err == nil {
-		t.Fatal("PrepareImage(tenant B) unexpectedly succeeded using tenant A's cached access verification")
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("PrepareImage(tenant B) err = %v, want PermissionDenied", err)
 	}
-	if got := manifestHeads.Load(); got != 0 {
-		// Note: tenant B got 403 before increment or hit HEAD directly; either way PrepareImage failed.
+	if got := manifestHeads.Load(); got != 1 {
+		t.Fatalf("manifestHeads after tenant B = %d, want 1", got)
 	}
-	// Missing auth must also be rejected.
-	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+
+	// Missing auth must also be rejected with a fresh HEAD check.
+	_, err = srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
 		ImageRef: ref, LeaseId: "lease-anon", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
-	}); err == nil {
-		t.Fatal("PrepareImage(anonymous) unexpectedly succeeded using tenant A's cached access verification")
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("PrepareImage(anonymous) err = %v, want PermissionDenied", err)
+	}
+	if got := manifestHeads.Load(); got != 2 {
+		t.Fatalf("manifestHeads after anonymous = %d, want 2", got)
+	}
+}
+
+func TestAccessVerifyTTLExpiryAndRevocation(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	var tokenRevoked atomic.Bool
+	var manifestHeads atomic.Int64
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/"+imgData.repo+"/manifests/sha256:"+imgData.manifestHex && r.Method == http.MethodHead {
+			manifestHeads.Add(1)
+		}
+		if r.Header.Get("Authorization") != "Bearer tok-a" || tokenRevoked.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(imgData.manifestRaw)
+			}
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg.Close()
+	imgData.host = strings.TrimPrefix(reg.URL, "http://")
+	ref := imgData.host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+	srv.maxBootDiskBytes = 10 << 20
+	srv.accessVerifyTTL = 40 * time.Millisecond
+
+	ctx := context.Background()
+	authA := &imageprovider.RegistryAuth{RegistryToken: "tok-a"}
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-1", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authA,
+	}); err != nil {
+		t.Fatalf("PrepareImage(1): %v", err)
+	}
+	if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-1"}); err != nil {
+		t.Fatalf("ReleaseImage(1): %v", err)
+	}
+
+	// Revoke token and wait for accessVerifyTTL to expire.
+	tokenRevoked.Store(true)
+	time.Sleep(60 * time.Millisecond)
+
+	_, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-2", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authA,
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("PrepareImage after TTL expiry + revocation: err = %v, want PermissionDenied", err)
+	}
+	if got := manifestHeads.Load(); got != 1 {
+		t.Fatalf("manifestHeads after TTL expiry = %d, want 1", got)
+	}
+}
+
+func TestBootDiskCacheHitForTagRef(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	var bootTarGets atomic.Int64
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/manifests/v1":
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.manifestRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			bootTarGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg.Close()
+	imgData.host = strings.TrimPrefix(reg.URL, "http://")
+	tagRef := imgData.host + "/" + imgData.repo + ":v1"
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+	srv.maxBootDiskBytes = 10 << 20
+
+	ctx := context.Background()
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: tagRef, LeaseId: "lease-1", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}); err != nil {
+		t.Fatalf("PrepareImage(1): %v", err)
+	}
+	if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-1"}); err != nil {
+		t.Fatalf("ReleaseImage(1): %v", err)
+	}
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: tagRef, LeaseId: "lease-2", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}); err != nil {
+		t.Fatalf("PrepareImage(2): %v", err)
+	}
+	if got := bootTarGets.Load(); got != 1 {
+		t.Fatalf("bootTarGets = %d, want 1", got)
+	}
+	if got := srv.bootCacheHits.Load(); got != 1 {
+		t.Fatalf("bootCacheHits = %d, want 1", got)
+	}
+	if got := srv.bootFetches.Load(); got != 1 {
+		t.Fatalf("bootFetches = %d, want 1 (tag-ref disk-cache hit must not increment bootFetches)", got)
+	}
+}
+
+func TestReconcileImagesRetainsBootDiskCache(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	var bootTarGets atomic.Int64
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(imgData.manifestRaw)
+			}
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			bootTarGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg.Close()
+	imgData.host = strings.TrimPrefix(reg.URL, "http://")
+	ref := imgData.host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+	srv.maxBootDiskBytes = 10 << 20
+
+	ctx := context.Background()
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-1", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}); err != nil {
+		t.Fatalf("PrepareImage(1): %v", err)
+	}
+	if _, err := srv.ReconcileImages(ctx, &imageprovider.ReconcileImagesRequest{}); err != nil {
+		t.Fatalf("ReconcileImages: %v", err)
+	}
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-2", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}); err != nil {
+		t.Fatalf("PrepareImage(2): %v", err)
+	}
+	if got := bootTarGets.Load(); got != 1 {
+		t.Fatalf("bootTarGets = %d, want 1 (ReconcileImages should retain disk cache when maxBootDiskBytes > 0)", got)
+	}
+	if got := srv.bootCacheHits.Load(); got != 1 {
+		t.Fatalf("bootCacheHits = %d, want 1", got)
+	}
+}
+
+func TestConcurrentReleaseDuringInFlightTagRefPrepare(t *testing.T) {
+	for _, maxDisk := range []int64{0, 1} {
+		t.Run(fmt.Sprintf("maxDisk=%d", maxDisk), func(t *testing.T) {
+			imgA := newTestOCIImage(t)
+			imgA.repo = "ns/img-a"
+			imgB := newTestOCIImage(t)
+			imgB.repo = "ns/img-b"
+
+			bootBDone := make(chan struct{})
+			unblockCfgB := make(chan struct{})
+			var bootBDoneOnce sync.Once
+
+			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v2/" + imgA.repo + "/manifests/sha256:" + imgA.manifestHex:
+					w.Header().Set("Docker-Content-Digest", "sha256:"+imgA.manifestHex)
+					w.WriteHeader(http.StatusOK)
+					if r.Method != http.MethodHead {
+						_, _ = w.Write(imgA.manifestRaw)
+					}
+				case "/v2/" + imgA.repo + "/blobs/sha256:" + imgA.configHex:
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgA.configRaw)
+				case "/v2/" + imgA.repo + "/blobs/sha256:" + imgA.bootTarHex:
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgA.bootTarGz)
+				case "/v2/" + imgB.repo + "/manifests/latest":
+					w.Header().Set("Docker-Content-Digest", "sha256:"+imgB.manifestHex)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgB.manifestRaw)
+				case "/v2/" + imgB.repo + "/blobs/sha256:" + imgB.bootTarHex:
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgB.bootTarGz)
+					bootBDoneOnce.Do(func() { close(bootBDone) })
+				case "/v2/" + imgB.repo + "/blobs/sha256:" + imgB.configHex:
+					<-unblockCfgB
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgB.configRaw)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer reg.Close()
+
+			host := strings.TrimPrefix(reg.URL, "http://")
+			refA := host + "/" + imgA.repo + "@sha256:" + imgA.manifestHex
+			refB := host + "/" + imgB.repo + ":latest"
+
+			store := newBlobStoreWithOptions(BlobStoreOptions{
+				ChunkCacheBytes:  1 << 20,
+				WindowCacheBytes: 1 << 20,
+				UpstreamScheme:   "http",
+			})
+			root := newEROFSRoot(store)
+			cacheDir := t.TempDir()
+			srv := newNydusEROFSServer(store, root, t.TempDir(), cacheDir)
+			srv.maxBootDiskBytes = maxDisk
+
+			ctx := context.Background()
+			if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+				ImageRef: refA, LeaseId: "lease-a", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+			}); err != nil {
+				t.Fatalf("PrepareImage(A): %v", err)
+			}
+
+			prepBErrCh := make(chan error, 1)
+			go func() {
+				_, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+					ImageRef: refB, LeaseId: "lease-b", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+				})
+				prepBErrCh <- err
+			}()
+
+			// Wait until imgB's boot blob has been served and written to disk while config.json is still blocked.
+			<-bootBDone
+			keyB := imageScopeKey(host, imgB.repo, imgB.manifestHex)
+			bootPathB := filepath.Join(cacheDir, "boots", keyB+".boot")
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(bootPathB); err == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			// Concurrent ReleaseImage(A) and ReconcileImages must NOT delete imgB's in-flight .boot file.
+			if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-a"}); err != nil {
+				t.Fatalf("ReleaseImage(A): %v", err)
+			}
+			if _, err := srv.ReconcileImages(ctx, &imageprovider.ReconcileImagesRequest{}); err != nil {
+				t.Fatalf("ReconcileImages: %v", err)
+			}
+			close(unblockCfgB)
+
+			if err := <-prepBErrCh; err != nil {
+				t.Fatalf("in-flight tag-ref PrepareImage(B) failed after concurrent release/reconcile: %v", err)
+			}
+		})
+	}
+}
+
+func TestPinDigestUnpinRespectsBootDiskCache(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	var bootTarGets atomic.Int64
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(imgData.manifestRaw)
+			}
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			bootTarGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg.Close()
+	imgData.host = strings.TrimPrefix(reg.URL, "http://")
+	ref := imgData.host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+	srv.maxBootDiskBytes = 10 << 20
+
+	ctx := context.Background()
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-1", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}); err != nil {
+		t.Fatalf("PrepareImage(1): %v", err)
+	}
+
+	// Hold an in-flight pin while releasing the last lease, then drop the pin.
+	cacheKey := imageScopeKey(imgData.host, imgData.repo, imgData.manifestHex)
+	unpin := srv.pinDigest(cacheKey)
+	if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-1"}); err != nil {
+		t.Fatalf("ReleaseImage(1): %v", err)
+	}
+	unpin()
+
+	// Cached files must still be on disk when maxBootDiskBytes > 0.
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-2", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}); err != nil {
+		t.Fatalf("PrepareImage(2): %v", err)
+	}
+	if got := bootTarGets.Load(); got != 1 {
+		t.Fatalf("bootTarGets = %d, want 1 (pinDigest unpin must respect maxBootDiskBytes)", got)
+	}
+	if got := srv.bootCacheHits.Load(); got != 1 {
+		t.Fatalf("bootCacheHits = %d, want 1", got)
+	}
+}
+
+func TestReleaseRefreshesMtimeForHotImage(t *testing.T) {
+	imgA := newTestOCIImage(t)
+	imgA.repo = "ns/hot-a"
+	imgB := newTestOCIImage(t)
+	imgB.repo = "ns/idle-b"
+
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, img := range []*testOCIImage{&imgA, &imgB} {
+			switch r.URL.Path {
+			case "/v2/" + img.repo + "/manifests/sha256:" + img.manifestHex:
+				w.Header().Set("Docker-Content-Digest", "sha256:"+img.manifestHex)
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(img.manifestRaw)
+				}
+				return
+			case "/v2/" + img.repo + "/blobs/sha256:" + img.configHex:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(img.configRaw)
+				return
+			case "/v2/" + img.repo + "/blobs/sha256:" + img.bootTarHex:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(img.bootTarGz)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer reg.Close()
+	host := strings.TrimPrefix(reg.URL, "http://")
+	refA := host + "/" + imgA.repo + "@sha256:" + imgA.manifestHex
+	refB := host + "/" + imgB.repo + "@sha256:" + imgB.manifestHex
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	cacheDir := t.TempDir()
+	srv := newNydusEROFSServer(store, root, t.TempDir(), cacheDir)
+	srv.maxBootDiskBytes = 10 << 20
+
+	ctx := context.Background()
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: refA, LeaseId: "lease-a", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}); err != nil {
+		t.Fatalf("PrepareImage(A): %v", err)
+	}
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: refB, LeaseId: "lease-b", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}); err != nil {
+		t.Fatalf("PrepareImage(B): %v", err)
+	}
+	// Backdate both pairs so A looks older on disk while leased, then release B first.
+	bootsDir := filepath.Join(cacheDir, "boots")
+	keyA := imageScopeKey(host, imgA.repo, imgA.manifestHex)
+	keyB := imageScopeKey(host, imgB.repo, imgB.manifestHex)
+	oldA := time.Now().Add(-10 * time.Minute)
+	oldB := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(filepath.Join(bootsDir, keyA+".boot"), oldA, oldA)
+	_ = os.Chtimes(filepath.Join(bootsDir, keyA+".config.json"), oldA, oldA)
+	if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-b"}); err != nil {
+		t.Fatalf("ReleaseImage(B): %v", err)
+	}
+	_ = os.Chtimes(filepath.Join(bootsDir, keyB+".boot"), oldB, oldB)
+	_ = os.Chtimes(filepath.Join(bootsDir, keyB+".config.json"), oldB, oldB)
+
+	// Measure one pair's disk size and set budget to hold only 1 pair.
+	stBoot, err := os.Stat(filepath.Join(bootsDir, keyA+".boot"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stCfg, err := os.Stat(filepath.Join(bootsDir, keyA+".config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.maxBootDiskBytes = stBoot.Size() + stCfg.Size() + 16
+
+	// Now release A: its mtime should be refreshed to now, so idle B is evicted and A is kept.
+	if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-a"}); err != nil {
+		t.Fatalf("ReleaseImage(A): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(bootsDir, keyA+".boot")); err != nil {
+		t.Fatalf("recently released hot image A should be retained, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(bootsDir, keyB+".boot")); !os.IsNotExist(err) {
+		t.Fatalf("older idle image B should be evicted, stat err=%v", err)
+	}
+}
+
+func TestValidateBootCacheFlags(t *testing.T) {
+	if b, ttl, err := validateBootCacheFlags(0, 0); err != nil || b != 0 || ttl != 0 {
+		t.Fatalf("validateBootCacheFlags(0, 0) = (%d, %v, %v), want (0, 0, nil)", b, ttl, err)
+	}
+	if b, ttl, err := validateBootCacheFlags(64, 30*time.Second); err != nil || b != 64<<20 || ttl != 30*time.Second {
+		t.Fatalf("validateBootCacheFlags(64, 30s) = (%d, %v, %v)", b, ttl, err)
+	}
+	if _, _, err := validateBootCacheFlags(-1, 0); err == nil {
+		t.Fatal("negative --boot-disk-cache-mib should be rejected")
+	}
+	if _, _, err := validateBootCacheFlags((math.MaxInt64>>20)+1, 0); err == nil {
+		t.Fatal("overflowing --boot-disk-cache-mib should be rejected")
+	}
+	if _, _, err := validateBootCacheFlags(0, -time.Second); err == nil {
+		t.Fatal("negative --access-verify-ttl should be rejected")
 	}
 }
