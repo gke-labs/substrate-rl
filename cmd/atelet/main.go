@@ -2505,9 +2505,11 @@ func buildWorkerWorkloadSpec(spec *ateletpb.WorkloadSpec, containerSpecs []*atew
 
 			switch {
 			case vol.GetDurableDir() != nil:
+				// FORK-ONLY(substrate-rl): propagate durableDir size_limit_bytes (substrate#3602).
 				ddMounts = append(ddMounts, &ateworkerpb.VolumeMount{
-					Name:      volName,
-					MountPath: vm.GetMountPath(),
+					Name:           volName,
+					MountPath:      vm.GetMountPath(),
+					SizeLimitBytes: vol.GetDurableDir().GetSizeLimitBytes(),
 				})
 			case vol.GetExternal() != nil:
 				extMounts = append(extMounts, &ateworkerpb.VolumeMount{
@@ -2550,7 +2552,12 @@ func toAteworkerResources(r *ateletpb.ResourceRequirements) *ateworkerpb.Resourc
 	}
 	out := &ateworkerpb.ResourceRequirements{}
 	if l := r.GetLimits(); l != nil {
-		out.Limits = &ateworkerpb.Resources{CpuMillicores: l.GetCpuMillicores(), MemoryBytes: l.GetMemoryBytes()}
+		// FORK-ONLY(substrate-rl): propagate ephemeral_storage_bytes limit (substrate#3602).
+		out.Limits = &ateworkerpb.Resources{
+			CpuMillicores:         l.GetCpuMillicores(),
+			MemoryBytes:           l.GetMemoryBytes(),
+			EphemeralStorageBytes: l.GetEphemeralStorageBytes(),
+		}
 	}
 	if req := r.GetRequests(); req != nil {
 		out.Requests = &ateworkerpb.Resources{CpuMillicores: req.GetCpuMillicores(), MemoryBytes: req.GetMemoryBytes()}

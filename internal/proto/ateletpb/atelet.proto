@@ -320,6 +320,15 @@ message Resources {
   // +k8s:optional
   // +k8s:minimum=0
   int64 memory_bytes = 2;
+
+  // ephemeral_storage_bytes caps total local node writes in bytes across the
+  // actor's rootfs upper and durable-dir volumes. 0 means unset.
+  //
+  // FORK-ONLY(substrate-rl): per-actor local storage limit (substrate#3602).
+  //
+  // +k8s:optional
+  // +k8s:minimum=0
+  int64 ephemeral_storage_bytes = 3;
 }
 
 message RegisterWorkerResponse {
@@ -669,6 +678,13 @@ message WorkloadSpec {
 }
 
 message DurableDirVolumeSource {
+  // size_limit_bytes caps this durable-dir volume in bytes. 0 means unset.
+  //
+  // FORK-ONLY(substrate-rl): per-volume durableDir limit (substrate#3602).
+  //
+  // +k8s:optional
+  // +k8s:minimum=0
+  int64 size_limit_bytes = 1;
 }
 
 message ExternalVolumeSource {

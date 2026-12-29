@@ -49,7 +49,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -99,11 +98,9 @@ func stageRootfsUpper(actorDirs *ateworkerpb.ActorDirs, snapshotDir string, cont
 // staging (kata.StageMergedRootfs).
 func resetRootfsUpperDir(actorDirs *ateworkerpb.ActorDirs) error {
 	dir := rootfsUpperDir(actorDirs)
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("while clearing rootfs upper dir %q: %w", dir, err)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("while creating rootfs upper dir %q: %w", dir, err)
+	// FORK-ONLY(substrate-rl): keep dir inode so its project quota PROJINHERIT flag persists (substrate#3602).
+	if err := resetDirKeepingQuota(dir, 0o700); err != nil {
+		return fmt.Errorf("while resetting rootfs upper dir %q: %w", dir, err)
 	}
 	return nil
 }
@@ -134,11 +131,9 @@ func (s *AteWorkerService) tarRootfsUpper(ctx context.Context, dir, checkpointDi
 // would corrupt the overlay state the guest's find-paths re-opens. Every
 // directory above the upperdirs is created here, never taken from the tar.
 func untarRootfsUpper(dir, snapshotDir string, containers []string) error {
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("while clearing rootfs upper dir %q: %w", dir, err)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("while creating rootfs upper dir %q: %w", dir, err)
+	// FORK-ONLY(substrate-rl): keep dir inode so its project quota PROJINHERIT flag persists (substrate#3602).
+	if err := resetDirKeepingQuota(dir, 0o700); err != nil {
+		return fmt.Errorf("while resetting rootfs upper dir %q: %w", dir, err)
 	}
 	for _, cid := range containers {
 		name, err := rootfsUpperTarFile(cid)

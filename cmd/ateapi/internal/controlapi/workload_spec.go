@@ -29,14 +29,19 @@ import (
 func toAteletResources(r *ateapi.ResourceRequirements) *ateletpb.ResourceRequirements {
 	l := r.GetLimits()
 	req := r.GetRequests()
-	hasLimits := l.GetMemoryBytes() != 0 || l.GetCpuMillicores() != 0
+	// FORK-ONLY(substrate-rl): propagate ephemeral_storage_bytes limit (substrate#3602).
+	hasLimits := l.GetMemoryBytes() != 0 || l.GetCpuMillicores() != 0 || l.GetEphemeralStorageBytes() != 0
 	hasRequests := req.GetMemoryBytes() != 0 || req.GetCpuMillicores() != 0
 	if !hasLimits && !hasRequests {
 		return nil
 	}
 	out := &ateletpb.ResourceRequirements{}
 	if hasLimits {
-		out.Limits = &ateletpb.Resources{CpuMillicores: l.GetCpuMillicores(), MemoryBytes: l.GetMemoryBytes()}
+		out.Limits = &ateletpb.Resources{
+			CpuMillicores:         l.GetCpuMillicores(),
+			MemoryBytes:           l.GetMemoryBytes(),
+			EphemeralStorageBytes: l.GetEphemeralStorageBytes(),
+		}
 	}
 	if hasRequests {
 		out.Requests = &ateletpb.Resources{CpuMillicores: req.GetCpuMillicores(), MemoryBytes: req.GetMemoryBytes()}
@@ -54,9 +59,10 @@ func workloadSpecFromActorTemplate(actorTemplate *ateapi.ActorTemplate, volumes 
 	for _, vol := range actorTemplate.GetVolumes() {
 		switch {
 		case vol.GetDurableDir() != nil:
+			// FORK-ONLY(substrate-rl): propagate durableDir size_limit_bytes (substrate#3602).
 			workloadSpec.Volumes = append(workloadSpec.Volumes, &ateletpb.Volume{
 				Name:       vol.GetName(),
-				DurableDir: &ateletpb.DurableDirVolumeSource{},
+				DurableDir: &ateletpb.DurableDirVolumeSource{SizeLimitBytes: vol.GetDurableDir().GetSizeLimitBytes()},
 			})
 
 		case vol.GetSystemInfo() != nil:
