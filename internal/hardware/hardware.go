@@ -135,7 +135,10 @@ func (r Requirement) Matches(rt *ateapi.ActorSandboxRuntime) bool {
 // non-empty schema version, and every attribute on the snapshot satisfied by
 // worker. AttrCPUFeatures is satisfied when the snapshot's feature bitmask is
 // a subset of the worker's; every other attribute must be present on worker
-// with an equal value. Keys only the worker has are ignored, so a worker can
+// with an equal value.
+// FORK-ONLY(substrate-rl): AttrKVMTSC is also matched via kvmTSCSatisfied
+// (scalable worker, or directional kHz within 200 ppm below worker).
+// Keys only the worker has are ignored, so a worker can
 // start reporting a new key under the same schema version without
 // invalidating the snapshots taken before it; removing or recomputing a key
 // is a new schema version, under which older snapshots no longer match.
@@ -175,10 +178,16 @@ func (r Requirement) matchesCompat(worker *ateapi.VersionedSandboxCompat) bool {
 // snapshot's. AttrCPUFeatures is a set the worker's must include, compared
 // against the mask parsed by NewRequirement; every other attribute must be
 // equal.
+// FORK-ONLY(substrate-rl): AttrKVMTSC is matched via kvmTSCSatisfied instead
+// of exact string equality.
 func (r Requirement) attributeSatisfied(key, workerVal, snapVal string) bool {
 	if key == AttrCPUFeatures {
 		w, ok := parseFeatureMask(workerVal)
 		return ok && r.cpuFeatures.subsetOf(w)
+	}
+	// FORK-ONLY(substrate-rl): match KVM TSC scaling capability and frequency; see kvmTSCSatisfied.
+	if key == AttrKVMTSC {
+		return kvmTSCSatisfied(workerVal, snapVal)
 	}
 	return workerVal == snapVal
 }

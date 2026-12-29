@@ -47,6 +47,7 @@ import (
 	"go.ate.dev/substrate/internal/ateworker/register"
 	"go.ate.dev/substrate/internal/atunnel"
 	"go.ate.dev/substrate/internal/bootid"
+	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/otlprelay"
 	"go.ate.dev/substrate/internal/preview"
@@ -260,6 +261,10 @@ func do(ctx context.Context) error {
 		svr.GracefulStop()
 	}()
 
+	kvmTSCAttrs, err := probeKVMTSCRuntimeAttrs(ctx, hardware.ProbeKVMTSC)
+	if err != nil {
+		return fmt.Errorf("while probing KVM TSC capability: %w", err)
+	}
 	reportConfig := register.ReportConfig{
 		SocketPath:           nodepath.WorkerSupportSocket,
 		CredentialBundlePath: tunnelConfig.CredentialBundle,
@@ -269,6 +274,8 @@ func do(ctx context.Context) error {
 		PodIPs:               register.ParsePodIPs(*podIPs),
 		MemoryReservedBytes:  memoryReservedBytes,
 		ActorOverhead:        actorOverhead,
+		RuntimeAttributes:    kvmTSCAttrs,
+		Capabilities:         []string{hardware.CapFirecrackerCPUTemplate},
 		SandboxClass:         string(atev1.SandboxClassMicroVM),
 		RuntimesFile:         nodepath.WorkerSandboxRuntimesPath(*podUID),
 	}
@@ -321,6 +328,11 @@ type AteWorkerService struct {
 	actors     map[string]*hostedActor
 	draining   int
 	maxActors  int
+
+	hostCPUMu        sync.Mutex
+	hostCPUVendor    string
+	hostCPUModel     string
+	probeCPUIdentity func() (vendor, model string, err error)
 }
 
 var _ ateworkerpb.WorkerServer = (*AteWorkerService)(nil)
@@ -333,26 +345,31 @@ func NewService(
 	actorLogger *actorlog.ActorLogger,
 	bootID string,
 	disks *diskStore,
+	opts ...ServiceOption,
 ) *AteWorkerService {
 	selfExe, err := os.Executable()
 	if err != nil || selfExe == "" {
 		selfExe = os.Args[0]
 	}
 	s := &AteWorkerService{
-		locks:          actorlock.New(),
-		inFlight:       actorlock.NewInFlight(),
-		actors:         map[string]*hostedActor{},
-		guestSlots:     make(chan struct{}, statsFanOut),
-		maxActors:      maxActors,
-		podUID:         podUID,
-		selfExe:        selfExe,
-		fcBinary:       fcBinary,
-		guestDebug:     guestDebug,
-		disks:          disks,
-		snapshotWrites: make(chan struct{}, snapshotWriteSlots),
-		tunnel:         tunnel,
-		actorLogger:    actorLogger,
-		bootID:         bootID,
+		locks:            actorlock.New(),
+		inFlight:         actorlock.NewInFlight(),
+		actors:           map[string]*hostedActor{},
+		guestSlots:       make(chan struct{}, statsFanOut),
+		maxActors:        maxActors,
+		podUID:           podUID,
+		selfExe:          selfExe,
+		fcBinary:         fcBinary,
+		guestDebug:       guestDebug,
+		disks:            disks,
+		snapshotWrites:   make(chan struct{}, snapshotWriteSlots),
+		tunnel:           tunnel,
+		actorLogger:      actorLogger,
+		bootID:           bootID,
+		probeCPUIdentity: hardware.ProbeCPUIdentity,
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory}
 	return s

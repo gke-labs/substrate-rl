@@ -156,6 +156,39 @@ func TestConfigureAndStartSchema(t *testing.T) {
 	}
 }
 
+func TestConfigureAndStartWithCPUConfig(t *testing.T) {
+	sock, reqs := startFakeFCServer(t)
+	ctx := context.Background()
+	client := NewClient(sock)
+
+	err := client.ConfigureAndStart(ctx, BootConfig{
+		VCPUs:     2,
+		MemMiB:    512,
+		CPUConfig: json.RawMessage(`{"cpuid_modifiers":[{"leaf":"0x1","subleaf":"0x0","flags":0,"modifiers":[]}],"msr_modifiers":[]}`),
+		Kernel:    "/assets/vmlinux",
+		BootArgs:  "pci=off",
+		TapName:   "tap0_kata",
+		GuestMAC:  "02:a8:1e:00:00:02",
+		VsockPath: "/run/vc/vm/a/clh.sock",
+	})
+	if err != nil {
+		t.Fatalf("ConfigureAndStart: %v", err)
+	}
+	if len(*reqs) < 3 {
+		t.Fatalf("got %d calls, want at least 3", len(*reqs))
+	}
+	if (*reqs)[0].path != "/machine-config" || (*reqs)[1].path != "/cpu-config" || (*reqs)[2].path != "/boot-source" {
+		t.Fatalf("got call order [%s, %s, %s], want [/machine-config, /cpu-config, /boot-source]",
+			(*reqs)[0].path, (*reqs)[1].path, (*reqs)[2].path)
+	}
+	if (*reqs)[1].method != http.MethodPut {
+		t.Errorf("/cpu-config method = %s, want PUT", (*reqs)[1].method)
+	}
+	if _, ok := (*reqs)[1].body["cpuid_modifiers"]; !ok {
+		t.Errorf("missing cpuid_modifiers in /cpu-config body: %+v", (*reqs)[1].body)
+	}
+}
+
 func TestSnapshotAndLoadOverrides(t *testing.T) {
 	sock, reqs := startFakeFCServer(t)
 	ctx := context.Background()

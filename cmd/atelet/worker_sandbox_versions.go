@@ -317,6 +317,11 @@ func (s *workerSandboxSyncer) versionAttrs(ctx context.Context, uid string, clas
 		if err != nil {
 			return nil, fmt.Errorf("while probing host CPU identity: %w", err)
 		}
+		// FORK-ONLY(substrate-rl): validate and resolve microVM cpu_model via cpu-template-map before staging the full bundle.
+		model, err = s.microVMCPUModel(ctx, v, vendor, model)
+		if err != nil {
+			return nil, err
+		}
 		if err := s.ensureMicroVMAssets(ctx, uid, v); err != nil {
 			return nil, err
 		}

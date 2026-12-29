@@ -172,6 +172,10 @@ func (s *workerSupportServer) SetWorkerSandboxRuntimes(ctx context.Context, req 
 	if errs := apivalidation.ValidateSetWorkerSandboxRuntimesRequest(ctx, req); len(errs) > 0 {
 		return nil, resources.ToGRPCStatusError(errs)
 	}
+	// FORK-ONLY(substrate-rl): require worker CPU-template capability for template:<profile> runtimes.
+	if err := validateCPUTemplateWorkerCapabilities(req); err != nil {
+		return nil, err
+	}
 	if _, err := s.workers.SetWorkerSandboxRuntimes(ctx, &ateapi.SetWorkerSandboxRuntimesRequest{
 		Worker:         &ateapi.ObjectRef{Name: workerIdentity.PodUID},
 		Epoch:          req.GetEpoch(),
