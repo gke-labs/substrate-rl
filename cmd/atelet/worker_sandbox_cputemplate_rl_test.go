@@ -313,12 +313,15 @@ func TestMicroVMCPUTemplateModel(t *testing.T) {
 }
 
 func TestValidateCPUTemplateWorkerCapabilities(t *testing.T) {
-	rtWithModel := func(model string) *ateletpb.WorkerSandboxRuntime {
+	rtWithModel := func(hash, model string) *ateletpb.WorkerSandboxRuntime {
 		return &ateletpb.WorkerSandboxRuntime{
 			Version: &ateletpb.VersionedSandboxCompat{
 				SchemaVersion: hardware.SchemaVersionV1,
 				Attributes: []*ateletpb.AttributeEntry{
+					{Key: hardware.AttrArchitecture, Value: "amd64"},
+					{Key: hardware.AttrSandboxBundleHash, Value: hash},
 					{Key: hardware.AttrCPUModel, Value: model},
+					{Key: hardware.AttrKVMTSC, Value: "2300000khz"},
 				},
 			},
 		}
@@ -332,9 +335,10 @@ func TestValidateCPUTemplateWorkerCapabilities(t *testing.T) {
 		{
 			name: "raw cpu_model allowed without capability",
 			req: &ateletpb.SetWorkerSandboxRuntimesRequest{
+				Epoch: 3,
 				SandboxClasses: []*ateletpb.WorkerSandboxClass{{
 					SandboxClass:   "microvm",
-					DefaultRuntime: rtWithModel("6:143"),
+					DefaultRuntime: rtWithModel("9988", "6:143"),
 				}},
 			},
 			wantCode: codes.OK,
@@ -342,9 +346,10 @@ func TestValidateCPUTemplateWorkerCapabilities(t *testing.T) {
 		{
 			name: "template default runtime rejected without capability",
 			req: &ateletpb.SetWorkerSandboxRuntimesRequest{
+				Epoch: 3,
 				SandboxClasses: []*ateletpb.WorkerSandboxClass{{
 					SandboxClass:   "microvm",
-					DefaultRuntime: rtWithModel("template:intel-t2"),
+					DefaultRuntime: rtWithModel("9988", "template:intel-t2"),
 				}},
 			},
 			wantCode: codes.InvalidArgument,
@@ -352,10 +357,11 @@ func TestValidateCPUTemplateWorkerCapabilities(t *testing.T) {
 		{
 			name: "template restorable runtime rejected without capability",
 			req: &ateletpb.SetWorkerSandboxRuntimesRequest{
+				Epoch: 3,
 				SandboxClasses: []*ateletpb.WorkerSandboxClass{{
 					SandboxClass:       "microvm",
-					DefaultRuntime:     rtWithModel("6:143"),
-					RestorableRuntimes: []*ateletpb.WorkerSandboxRuntime{rtWithModel("template:intel-t2")},
+					DefaultRuntime:     rtWithModel("9988", "6:143"),
+					RestorableRuntimes: []*ateletpb.WorkerSandboxRuntime{rtWithModel("d547", "template:intel-t2")},
 				}},
 			},
 			wantCode: codes.InvalidArgument,
@@ -363,9 +369,10 @@ func TestValidateCPUTemplateWorkerCapabilities(t *testing.T) {
 		{
 			name: "template runtime accepted with capability",
 			req: &ateletpb.SetWorkerSandboxRuntimesRequest{
+				Epoch: 3,
 				SandboxClasses: []*ateletpb.WorkerSandboxClass{{
 					SandboxClass:         "microvm",
-					DefaultRuntime:       rtWithModel("template:intel-t2"),
+					DefaultRuntime:       rtWithModel("9988", "template:intel-t2"),
 					DeclaredCapabilities: &ateletpb.WorkerCapabilities{Supported: []string{hardware.CapFirecrackerCPUTemplate}},
 				}},
 			},
@@ -375,9 +382,18 @@ func TestValidateCPUTemplateWorkerCapabilities(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateCPUTemplateWorkerCapabilities(tc.req)
+			workers := &fakeWorkerService{}
+			svc := &workerSupportServer{workers: workers}
+			_, err := svc.SetWorkerSandboxRuntimes(workerContext(t, "pod-a"), tc.req)
 			if got := status.Code(err); got != tc.wantCode {
-				t.Fatalf("status.Code(%v) = %v, want %v", err, got, tc.wantCode)
+				t.Fatalf("SetWorkerSandboxRuntimes() code = %v (%v), want %v", got, err, tc.wantCode)
+			}
+			wantForwarded := 0
+			if tc.wantCode == codes.OK {
+				wantForwarded = 1
+			}
+			if len(workers.runtimesGot) != wantForwarded {
+				t.Fatalf("forwarded %d requests, want %d", len(workers.runtimesGot), wantForwarded)
 			}
 		})
 	}

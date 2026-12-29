@@ -44,11 +44,15 @@ func TestFormatKVMTSCAttr(t *testing.T) {
 
 func TestMatchesCompatKVMTSC(t *testing.T) {
 	compat := func(tsc string) *ateapi.VersionedSandboxCompat {
+		var attrs []*ateapi.AttributeEntry
+		if tsc != "" {
+			attrs = []*ateapi.AttributeEntry{
+				{Key: AttrKVMTSC, Value: tsc},
+			}
+		}
 		return &ateapi.VersionedSandboxCompat{
 			SchemaVersion: SchemaVersionV1,
-			Attributes: []*ateapi.AttributeEntry{
-				{Key: AttrKVMTSC, Value: tsc},
-			},
+			Attributes:    attrs,
 		}
 	}
 
@@ -75,7 +79,10 @@ func TestMatchesCompatKVMTSC(t *testing.T) {
 		{"scalable worker rejects malformed snapshot", "scalable", "bogus", false},
 		{"zero khz rejected", "0khz", "0khz", false},
 		{"leading zero rejected", "02300000khz", "2300000khz", false},
+		{"value over uint32 rejected", "4294967296khz", "4294967296khz", false},
 		{"mhz unit rejected", "2700mhz", "2700mhz", false},
+		{"snapshot without kvm_tsc matches worker with it", "2300000khz", "", true},
+		{"snapshot with kvm_tsc rejected by worker without it", "", "2300000khz", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
