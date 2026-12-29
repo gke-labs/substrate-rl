@@ -95,7 +95,7 @@ type nydusEROFSServer struct {
 }
 
 func newNydusEROFSServer(store *BlobStore, root *erofsRoot, mountDir, cacheDir string) *nydusEROFSServer {
-	return &nydusEROFSServer{
+	srv := &nydusEROFSServer{
 		store:             store,
 		root:              root,
 		mountDir:          mountDir,
@@ -110,6 +110,14 @@ func newNydusEROFSServer(store *BlobStore, root *erofsRoot, mountDir, cacheDir s
 		deferredEvict:     make(map[string]struct{}),
 		leaseChangeCh:     make(chan struct{}),
 	}
+	if store != nil && store.auth != nil {
+		store.auth.SetOnAuthRejected(func(verifyKey string) {
+			if srv.accessVerifyCache != nil {
+				srv.accessVerifyCache.Delete(verifyKey)
+			}
+		})
+	}
+	return srv
 }
 
 func (s *nydusEROFSServer) TotalMetaBytes() int64 {
@@ -348,10 +356,12 @@ func (s *nydusEROFSServer) deleteAccessVerified(host, repoPath, reference, expli
 // when explicitly opted-in, never another lease's stored credentials).
 // When accessVerifyTTL > 0, successful verifications are cached strictly per
 // sha256(host, repoPath, reference, explicitAuth) for up to accessVerifyTTL.
-func (s *nydusEROFSServer) verifyManifestAccess(ctx context.Context, imageRef, host, repoPath, reference, explicitAuth string) error {
+// It returns fromCache=true when authorization was satisfied from the TTL cache
+// without contacting upstream.
+func (s *nydusEROFSServer) verifyManifestAccess(ctx context.Context, imageRef, host, repoPath, reference, explicitAuth string) (bool, error) {
 	if s.accessVerifyTTL > 0 && s.accessVerifyCache != nil {
 		if s.accessVerifyCache.Has(s.accessVerifyKey(host, repoPath, reference, explicitAuth)) {
-			return nil
+			return true, nil
 		}
 	}
 	mURL := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", s.store.upstreamScheme, host, repoPath, reference)
@@ -359,30 +369,36 @@ func (s *nydusEROFSServer) verifyManifestAccess(ctx context.Context, imageRef, h
 		"Accept": manifestAcceptHeader,
 	})
 	if err != nil {
-		return fmt.Errorf("verifying manifest access for %s: %w", imageRef, err)
+		return false, fmt.Errorf("verifying manifest access for %s: %w", imageRef, err)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 	_ = resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
 		s.recordAccessVerified(host, repoPath, reference, explicitAuth)
-		return nil
+		return false, nil
 	case http.StatusUnauthorized:
 		s.deleteAccessVerified(host, repoPath, reference, explicitAuth)
-		return status.Errorf(codes.Unauthenticated, "manifest HEAD %s unauthorized: status %d", imageRef, resp.StatusCode)
+		return false, status.Errorf(codes.Unauthenticated, "manifest HEAD %s unauthorized: status %d", imageRef, resp.StatusCode)
 	case http.StatusForbidden:
 		s.deleteAccessVerified(host, repoPath, reference, explicitAuth)
-		return status.Errorf(codes.PermissionDenied, "manifest HEAD %s forbidden: status %d", imageRef, resp.StatusCode)
+		return false, status.Errorf(codes.PermissionDenied, "manifest HEAD %s forbidden: status %d", imageRef, resp.StatusCode)
 	default:
-		return fmt.Errorf("manifest HEAD %s: status %d", imageRef, resp.StatusCode)
+		return false, fmt.Errorf("manifest HEAD %s: status %d", imageRef, resp.StatusCode)
 	}
 }
 
-func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, explicitAuth string) (*preparedImage, string, func(), error) {
+type prepResult struct {
+	prep      *preparedImage
+	fromCache bool
+}
+
+func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, explicitAuth string) (*preparedImage, string, bool, string, func(), error) {
 	host, repoPath, reference, digestHex, err := parseImageRef(imageRef)
 	if err != nil {
-		return nil, "", nil, status.Errorf(codes.InvalidArgument, "%v", err)
+		return nil, "", false, "", nil, status.Errorf(codes.InvalidArgument, "%v", err)
 	}
+	verifyKey := s.accessVerifyKey(host, repoPath, reference, explicitAuth)
 	cacheKey := ""
 	if digestHex != "" {
 		cacheKey = imageScopeKey(host, repoPath, digestHex)
@@ -407,17 +423,18 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 		_, nope := s.notNydus[cacheKey]
 		s.mu.RUnlock()
 		if ok {
-			if verr := s.verifyManifestAccess(ctx, imageRef, host, repoPath, reference, explicitAuth); verr != nil {
-				return nil, "", nil, verr
+			fromCache, verr := s.verifyManifestAccess(ctx, imageRef, host, repoPath, reference, explicitAuth)
+			if verr != nil {
+				return nil, "", false, "", nil, verr
 			}
 			keepPin = true
-			return p, host, unpin, nil
+			return p, host, fromCache, verifyKey, unpin, nil
 		}
 		if nope {
-			if verr := s.verifyManifestAccess(ctx, imageRef, host, repoPath, reference, explicitAuth); verr != nil {
-				return nil, "", nil, verr
+			if _, verr := s.verifyManifestAccess(ctx, imageRef, host, repoPath, reference, explicitAuth); verr != nil {
+				return nil, "", false, "", nil, verr
 			}
-			return nil, "", nil, status.Errorf(codes.FailedPrecondition, "%v", errNotNydusImage)
+			return nil, "", false, "", nil, status.Errorf(codes.FailedPrecondition, "%v", errNotNydusImage)
 		}
 	}
 
@@ -435,16 +452,16 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 			s.mu.RUnlock()
 			if ok {
 				fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-				verr := s.verifyManifestAccess(fctx, imageRef, host, repoPath, reference, explicitAuth)
+				fromCache, verr := s.verifyManifestAccess(fctx, imageRef, host, repoPath, reference, explicitAuth)
 				cancel()
 				if verr != nil {
 					return nil, verr
 				}
-				return p, nil
+				return prepResult{prep: p, fromCache: fromCache}, nil
 			}
 			if nope {
 				fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-				verr := s.verifyManifestAccess(fctx, imageRef, host, repoPath, reference, explicitAuth)
+				_, verr := s.verifyManifestAccess(fctx, imageRef, host, repoPath, reference, explicitAuth)
 				cancel()
 				if verr != nil {
 					return nil, verr
@@ -456,13 +473,16 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 		// caller cannot poison concurrent waiters sharing this singleflight.
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 		defer cancel()
-		p, lerr := s.loadOrFetch(fetchCtx, imageRef, host, repoPath, reference, digestHex, explicitAuth)
+		p, fromCache, lerr := s.loadOrFetch(fetchCtx, imageRef, host, repoPath, reference, digestHex, explicitAuth)
 		if errors.Is(lerr, errNotNydusImage) && cacheKey != "" {
 			s.mu.Lock()
 			s.recordNotNydusLocked(cacheKey)
 			s.mu.Unlock()
 		}
-		return p, lerr
+		if lerr != nil {
+			return nil, lerr
+		}
+		return prepResult{prep: p, fromCache: fromCache}, nil
 	})
 	var res singleflight.Result
 	select {
@@ -472,31 +492,32 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 		// active leases or in-flight callers, evict it so it does not linger.
 		go func() {
 			if r := <-ch; r.Err == nil {
-				if p, ok := r.Val.(*preparedImage); ok && p != nil {
-					s.evictIfUnused(p.cacheKey)
+				if pr, ok := r.Val.(prepResult); ok && pr.prep != nil {
+					s.evictIfUnused(pr.prep.cacheKey)
 				}
 			}
 		}()
-		return nil, "", nil, status.FromContextError(ctx.Err()).Err()
+		return nil, "", false, "", nil, status.FromContextError(ctx.Err()).Err()
 	}
 	if res.Err != nil {
 		if errors.Is(res.Err, errNotNydusImage) {
-			return nil, "", nil, status.Errorf(codes.FailedPrecondition, "%v", res.Err)
+			return nil, "", false, "", nil, status.Errorf(codes.FailedPrecondition, "%v", res.Err)
 		}
-		return nil, "", nil, res.Err
+		return nil, "", false, "", nil, res.Err
 	}
-	p := res.Val.(*preparedImage)
+	pr := res.Val.(prepResult)
+	p := pr.prep
 	if cacheKey == "" {
 		unpin = s.pinDigest(p.cacheKey)
 	}
 	keepPin = true
-	return p, host, unpin, nil
+	return p, host, pr.fromCache, verifyKey, unpin, nil
 }
 
-func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repoPath, reference, digestHex, explicitAuth string) (*preparedImage, error) {
+func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repoPath, reference, digestHex, explicitAuth string) (*preparedImage, bool, error) {
 	bootsDir := filepath.Join(s.cacheDir, "boots")
 	if err := os.MkdirAll(bootsDir, 0o755); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	var unpinDisk func()
@@ -515,8 +536,9 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 		cfgPath := filepath.Join(bootsDir, cacheKey+".config.json")
 		if cfgBytes, err := os.ReadFile(cfgPath); err == nil {
 			if _, err := os.Stat(bootPath); err == nil {
-				if verr := s.verifyManifestAccess(ctx, imageRef, host, repoPath, reference, explicitAuth); verr != nil {
-					return nil, verr
+				fromCache, verr := s.verifyManifestAccess(ctx, imageRef, host, repoPath, reference, explicitAuth)
+				if verr != nil {
+					return nil, false, verr
 				}
 				rafs, perr := ParseRAFSv6Boot(bootPath, digestHex, imageRef, host, repoPath)
 				if perr == nil {
@@ -524,7 +546,7 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 					_ = os.Chtimes(bootPath, now, now)
 					_ = os.Chtimes(cfgPath, now, now)
 					s.bootCacheHits.Add(1)
-					return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), nil
+					return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), fromCache, nil
 				}
 				// Remove corrupt cached files so the fallback download re-fetches cleanly.
 				_ = os.Remove(bootPath)
@@ -539,46 +561,46 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 		"Accept": manifestAcceptHeader,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("fetching manifest for %s: %w", imageRef, err)
+		return nil, false, fmt.Errorf("fetching manifest for %s: %w", imageRef, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized {
 		s.deleteAccessVerified(host, repoPath, reference, explicitAuth)
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, status.Errorf(codes.Unauthenticated, "manifest GET %s: status %d: %s", imageRef, resp.StatusCode, string(body))
+		return nil, false, status.Errorf(codes.Unauthenticated, "manifest GET %s: status %d: %s", imageRef, resp.StatusCode, string(body))
 	}
 	if resp.StatusCode == http.StatusForbidden {
 		s.deleteAccessVerified(host, repoPath, reference, explicitAuth)
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, status.Errorf(codes.PermissionDenied, "manifest GET %s: status %d: %s", imageRef, resp.StatusCode, string(body))
+		return nil, false, status.Errorf(codes.PermissionDenied, "manifest GET %s: status %d: %s", imageRef, resp.StatusCode, string(body))
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("manifest GET %s: status %d: %s", imageRef, resp.StatusCode, string(body))
+		return nil, false, fmt.Errorf("manifest GET %s: status %d: %s", imageRef, resp.StatusCode, string(body))
 	}
 	mBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("reading manifest body for %s: %w", imageRef, err)
+		return nil, false, fmt.Errorf("reading manifest body for %s: %w", imageRef, err)
 	}
 	if len(mBytes) > maxManifestBytes {
-		return nil, fmt.Errorf("manifest body for %s exceeded %d bytes", imageRef, maxManifestBytes)
+		return nil, false, fmt.Errorf("manifest body for %s exceeded %d bytes", imageRef, maxManifestBytes)
 	}
 
 	mSum := sha256.Sum256(mBytes)
 	computedHex := hex.EncodeToString(mSum[:])
 	if digestHex != "" {
 		if computedHex != digestHex {
-			return nil, fmt.Errorf("manifest digest mismatch for %s: got sha256:%s want sha256:%s", imageRef, computedHex, digestHex)
+			return nil, false, fmt.Errorf("manifest digest mismatch for %s: got sha256:%s want sha256:%s", imageRef, computedHex, digestHex)
 		}
 		s.recordAccessVerified(host, repoPath, reference, explicitAuth)
 	} else {
 		if dHdr := strings.TrimSpace(resp.Header.Get("Docker-Content-Digest")); dHdr != "" {
 			hdrHex, ok := parseSHA256Digest(dHdr)
 			if !ok {
-				return nil, fmt.Errorf("invalid Docker-Content-Digest %q for %s", dHdr, imageRef)
+				return nil, false, fmt.Errorf("invalid Docker-Content-Digest %q for %s", dHdr, imageRef)
 			}
 			if hdrHex != computedHex {
-				return nil, fmt.Errorf("Docker-Content-Digest mismatch for %s: header %s != body sha256:%s", imageRef, dHdr, computedHex)
+				return nil, false, fmt.Errorf("Docker-Content-Digest mismatch for %s: header %s != body sha256:%s", imageRef, dHdr, computedHex)
 			}
 		}
 		digestHex = computedHex
@@ -593,7 +615,7 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 	s.mu.RLock()
 	if existing, ok := s.byKey[cacheKey]; ok {
 		s.mu.RUnlock()
-		return existing, nil
+		return existing, false, nil
 	}
 	s.mu.RUnlock()
 
@@ -608,7 +630,7 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 					_ = os.Chtimes(bootPath, now, now)
 					_ = os.Chtimes(cfgPath, now, now)
 					s.bootCacheHits.Add(1)
-					return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), nil
+					return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), false, nil
 				}
 				_ = os.Remove(bootPath)
 				_ = os.Remove(cfgPath)
@@ -619,7 +641,7 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 
 	var mf ociManifest
 	if err := json.Unmarshal(mBytes, &mf); err != nil {
-		return nil, fmt.Errorf("decoding manifest for %s: %w", imageRef, err)
+		return nil, false, fmt.Errorf("decoding manifest for %s: %w", imageRef, err)
 	}
 
 	var bsDigest string
@@ -630,16 +652,16 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 		}
 	}
 	if bsDigest == "" {
-		return nil, errNotNydusImage
+		return nil, false, errNotNydusImage
 	}
 
 	cfgHex, ok := parseSHA256Digest(mf.Config.Digest)
 	if !ok {
-		return nil, fmt.Errorf("invalid config digest %q for %s", mf.Config.Digest, imageRef)
+		return nil, false, fmt.Errorf("invalid config digest %q for %s", mf.Config.Digest, imageRef)
 	}
 	bsHex, ok := parseSHA256Digest(bsDigest)
 	if !ok {
-		return nil, fmt.Errorf("invalid bootstrap digest %q for %s", bsDigest, imageRef)
+		return nil, false, fmt.Errorf("invalid bootstrap digest %q for %s", bsDigest, imageRef)
 	}
 
 	// 2. Fetch config JSON and nydus-bootstrap tar.gz concurrently.
@@ -710,18 +732,18 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 	wg.Wait()
 
 	if cfgErr != nil {
-		return nil, cfgErr
+		return nil, false, cfgErr
 	}
 	if bootErr != nil {
-		return nil, bootErr
+		return nil, false, bootErr
 	}
 
 	rafs, err := ParseRAFSv6Boot(bootPath, digestHex, imageRef, host, repoPath)
 	if err != nil {
 		_ = os.Remove(bootPath)
-		return nil, err
+		return nil, false, err
 	}
-	return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), nil
+	return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), false, nil
 }
 
 func (s *nydusEROFSServer) registerPrepared(cacheKey, digestHex string, cfgBytes []byte, rafs *RAFSImage) *preparedImage {
@@ -927,11 +949,13 @@ func (s *nydusEROFSServer) PrepareImage(ctx context.Context, req *imageprovider.
 
 	var prep *preparedImage
 	var host string
+	var authFromCache bool
+	var verifyKey string
 	const maxPrepareAttempts = 3
 	for attempt := 0; attempt < maxPrepareAttempts; attempt++ {
 		var unpin func()
 		var err error
-		prep, host, unpin, err = s.ensurePrepared(ctx, req.GetImageRef(), explicitHdr)
+		prep, host, authFromCache, verifyKey, unpin, err = s.ensurePrepared(ctx, req.GetImageRef(), explicitHdr)
 		if err != nil {
 			if _, ok := status.FromError(err); ok {
 				return nil, err
@@ -975,7 +999,7 @@ func (s *nydusEROFSServer) PrepareImage(ctx context.Context, req *imageprovider.
 		break
 	}
 
-	s.store.auth.SetLeaseAuth(leaseID, prep.cacheKey, host, req.GetAuth())
+	s.store.auth.SetLeaseAuthVerified(leaseID, prep.cacheKey, host, req.GetAuth(), !authFromCache, verifyKey)
 
 	return &imageprovider.PrepareImageResponse{
 		ImageDigest:  prep.digest,
@@ -1073,19 +1097,15 @@ func (s *nydusEROFSServer) cleanupInactiveBootKey(cacheKey string) {
 	s.pruneBootCacheDiskLocked(s.maxBootDiskBytes, []string{cacheKey})
 }
 
-// pruneBootCacheDisk retains unleased .boot/.config.json pairs on disk up to maxBytes
-// (evicting oldest-mtime unleased pairs first) so warm re-prepares hit bootsDir instead
-// of re-downloading nydus-bootstrap blobs over HTTP, while keeping Go heap/RSS bounded.
-func (s *nydusEROFSServer) pruneBootCacheDisk(maxBytes int64) {
-	s.pruneBootCacheDiskWithIntent(maxBytes, nil)
-}
-
 func (s *nydusEROFSServer) pruneBootCacheDiskWithIntent(maxBytes int64, intentKeys []string) {
 	s.pruneMu.Lock()
 	defer s.pruneMu.Unlock()
 	s.pruneBootCacheDiskLocked(maxBytes, intentKeys)
 }
 
+// pruneBootCacheDiskLocked retains unleased .boot/.config.json pairs on disk up to maxBytes
+// (evicting oldest-mtime unleased pairs first) so warm re-prepares hit bootsDir instead
+// of re-downloading nydus-bootstrap blobs over HTTP, while keeping Go heap/RSS bounded.
 func (s *nydusEROFSServer) pruneBootCacheDiskLocked(maxBytes int64, intentKeys []string) {
 	activeKeys := s.snapshotActiveAndUpdateDeferred(intentKeys)
 	bootsDir := filepath.Join(s.cacheDir, "boots")

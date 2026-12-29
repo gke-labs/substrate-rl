@@ -17,6 +17,14 @@ When scaling cold boots across hundreds or thousands of nodes against a rate-lim
 - Node DaemonSet pods pass `--blob-mirror-headless=<svc>.<ns>.svc.cluster.local:8443 --blob-mirror-hosts=<host> --blob-mirror-auth-token-file=...` to route shared data-blob Range reads by FNV-1a rendezvous hash `(blobID, winIdx)` with transparent upstream HTTPS fallback. `Authorization` headers are only forwarded to `https://` mirrors.
 - Ambient GCE metadata OAuth tokens for `.pkg.dev` / `gcr.io` are opt-in via `--allow-ambient-gce-auth` and only used when no explicit `RegistryAuth` is supplied.
 
+## Warm-Restart Bootstrap Disk Cache & Access Verification TTL
+
+For high-density warm restarts across large image catalogs, two opt-in plugin flags reduce repeated registry traffic while keeping Go heap bounded:
+
+- `--boot-disk-cache-mib` (default `0`, immediate delete on final lease release): maximum MiB of unleased `.boot`/`.config.json` bootstrap pairs to retain on local disk in `cache-dir/boots` using oldest-mtime LRU eviction, so warm re-prepares reload RAFS metadata from local disk instead of re-fetching bootstrap blobs over HTTP.
+- `--access-verify-ttl` (default `0`, upstream manifest `HEAD` on every `PrepareImage`): optional TTL to cache successful upstream manifest access verifications keyed by `sha256(host, repoPath, reference, explicitAuth)`.
+  - **Security tradeoff:** Setting a positive `--access-verify-ttl` means a revoked or expired credential retains `PrepareImage` access for up to the TTL window (bounded by the cached duration, and never shared across different credentials, repositories, or hosts). Cold blob range reads that receive `401`/`403` from upstream still fail closed, evict the rejected TTL cache entry, and retry with other active leases' credentials for the same image when available.
+
 ## Build
 
 From the repository root:

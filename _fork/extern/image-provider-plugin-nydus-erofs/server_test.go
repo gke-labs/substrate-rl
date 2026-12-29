@@ -616,7 +616,7 @@ func TestInFlightPreparePinnedAgainstReconcile(t *testing.T) {
 	root := newEROFSRoot(store)
 	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
 
-	prep, _, unpin, err := srv.ensurePrepared(context.Background(), ref, "")
+	prep, _, _, _, unpin, err := srv.ensurePrepared(context.Background(), ref, "")
 	if err != nil {
 		t.Fatalf("ensurePrepared: %v", err)
 	}
@@ -1221,7 +1221,7 @@ func TestBootDiskCacheLRUEvictionByMtime(t *testing.T) {
 	srv.mu.Lock()
 	srv.digestRefCount[kActive] = 1
 	srv.mu.Unlock()
-	srv.pruneBootCacheDisk(1500)
+	srv.pruneBootCacheDiskWithIntent(1500, nil)
 
 	if _, err := os.Stat(filepath.Join(bootsDir, kActive+".boot")); err != nil {
 		t.Fatalf("active key was unexpectedly evicted: %v", err)
@@ -1374,6 +1374,13 @@ func TestAccessVerifyTTLExpiryAndRevocation(t *testing.T) {
 	})
 	root := newEROFSRoot(store)
 	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+	var clockMu sync.Mutex
+	now := time.Unix(1_700_000_000, 0)
+	srv.accessVerifyCache = newTTLSetCacheWithClock(maxAccessVerifyEntries, func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	})
 	srv.maxBootDiskBytes = 10 << 20
 	srv.accessVerifyTTL = 40 * time.Millisecond
 
@@ -1388,9 +1395,11 @@ func TestAccessVerifyTTLExpiryAndRevocation(t *testing.T) {
 		t.Fatalf("ReleaseImage(1): %v", err)
 	}
 
-	// Revoke token and wait for accessVerifyTTL to expire.
+	// Revoke token and advance fake clock past accessVerifyTTL without sleeping.
 	tokenRevoked.Store(true)
-	time.Sleep(60 * time.Millisecond)
+	clockMu.Lock()
+	now = now.Add(60 * time.Millisecond)
+	clockMu.Unlock()
 
 	_, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
 		ImageRef: ref, LeaseId: "lease-2", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authA,
@@ -1400,6 +1409,183 @@ func TestAccessVerifyTTLExpiryAndRevocation(t *testing.T) {
 	}
 	if got := manifestHeads.Load(); got != 1 {
 		t.Fatalf("manifestHeads after TTL expiry = %d, want 1", got)
+	}
+}
+
+func TestAccessVerifyTTLCachedLeaseDoesNotPoisonColdWindowReads(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	blobID := strings.Repeat("d", 64)
+	blobPayload := bytes.Repeat([]byte("A"), 4096)
+
+	var tokARevoked atomic.Bool
+	var tokBRevoked atomic.Bool
+	var manifestHeads atomic.Int64
+	var blobReqsMu sync.Mutex
+	var blobAuths []string
+
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		allowed := (auth == "Bearer tok-a" && !tokARevoked.Load()) || (auth == "Bearer tok-b" && !tokBRevoked.Load())
+		if r.URL.Path == "/v2/"+imgData.repo+"/manifests/sha256:"+imgData.manifestHex {
+			if r.Method == http.MethodHead {
+				manifestHeads.Add(1)
+			}
+			if !allowed {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(imgData.manifestRaw)
+			}
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			if !allowed {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			if !allowed {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + blobID:
+			blobReqsMu.Lock()
+			blobAuths = append(blobAuths, auth)
+			blobReqsMu.Unlock()
+			if !allowed {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(blobPayload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg.Close()
+	imgData.host = strings.TrimPrefix(reg.URL, "http://")
+	ref := imgData.host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+	scopeKey := imageScopeKey(imgData.host, imgData.repo, imgData.manifestHex)
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		WindowSizeBytes:  4096,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+	srv.maxBootDiskBytes = 10 << 20
+	srv.accessVerifyTTL = 5 * time.Minute
+
+	ctx := context.Background()
+	authA := &imageprovider.RegistryAuth{RegistryToken: "tok-a"}
+	authB := &imageprovider.RegistryAuth{RegistryToken: "tok-b"}
+
+	// 1. Seed accessVerifyCache for tok-a, then release lease-a1.
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-a1", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authA,
+	}); err != nil {
+		t.Fatalf("PrepareImage(lease-a1): %v", err)
+	}
+	if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-a1"}); err != nil {
+		t.Fatalf("ReleaseImage(lease-a1): %v", err)
+	}
+
+	// 2. Healthy actor B prepares with upstream-verified tok-b.
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-b1", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authB,
+	}); err != nil {
+		t.Fatalf("PrepareImage(lease-b1): %v", err)
+	}
+
+	// 3. Revoke tok-a while still inside accessVerifyTTL; lease-a2 hits TTL cache.
+	tokARevoked.Store(true)
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-a2", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authA,
+	}); err != nil {
+		t.Fatalf("PrepareImage(lease-a2 via TTL cache): %v", err)
+	}
+
+	// Subcase (i): TTL-cached lease-a2 MUST NOT outrank upstream-verified lease-b1.
+	if got := store.auth.AuthHeaderForDigest(ctx, scopeKey, imgData.host, false); got != "Bearer tok-b" {
+		t.Fatalf("AuthHeaderForDigest = %q, want %q (TTL-cached lease must not outrank verified lease)", got, "Bearer tok-b")
+	}
+	win, err := store.fetchWindow(ctx, scopeKey, imgData.host, imgData.repo, blobID, uint64(len(blobPayload)), 0)
+	if err != nil {
+		t.Fatalf("fetchWindow(subcase i) failed: %v", err)
+	}
+	if !bytes.Equal(win, blobPayload) {
+		t.Fatalf("fetchWindow(subcase i) payload mismatch")
+	}
+	blobReqsMu.Lock()
+	gotAuths := append([]string(nil), blobAuths...)
+	blobAuths = nil
+	blobReqsMu.Unlock()
+	if len(gotAuths) != 1 || gotAuths[0] != "Bearer tok-b" {
+		t.Fatalf("blob auths (subcase i) = %v, want [Bearer tok-b]", gotAuths)
+	}
+
+	// Subcase (ii): Suppose tok-a WAS upstream-verified more recently than tok-b (so it is tried first)
+	// and then gets revoked before a cold window read. fetchWindow MUST fall back to lease-b1's tok-b,
+	// succeed, AND evict tok-a's entry from accessVerifyCache so future PrepareImage re-verifies upstream.
+	store.windowCache = newShardedLRU(1 << 20)
+	store.auth.SetLeaseAuthVerified("lease-a2", scopeKey, imgData.host, authA, true, srv.accessVerifyKey(imgData.host, imgData.repo, "sha256:"+imgData.manifestHex, "Bearer tok-a"))
+
+	win, err = store.fetchWindow(ctx, scopeKey, imgData.host, imgData.repo, blobID, uint64(len(blobPayload)), 0)
+	if err != nil {
+		t.Fatalf("fetchWindow(subcase ii fallback) failed: %v", err)
+	}
+	if !bytes.Equal(win, blobPayload) {
+		t.Fatalf("fetchWindow(subcase ii) payload mismatch")
+	}
+	blobReqsMu.Lock()
+	gotAuths = append([]string(nil), blobAuths...)
+	blobAuths = nil
+	blobReqsMu.Unlock()
+	if len(gotAuths) != 2 || gotAuths[0] != "Bearer tok-a" || gotAuths[1] != "Bearer tok-b" {
+		t.Fatalf("blob auths (subcase ii) = %v, want [Bearer tok-a Bearer tok-b]", gotAuths)
+	}
+	// Verify tok-a was demoted below tok-b AND evicted from accessVerifyCache.
+	if got := store.auth.AuthHeaderForDigest(ctx, scopeKey, imgData.host, false); got != "Bearer tok-b" {
+		t.Fatalf("AuthHeaderForDigest after 401 demotion = %q, want %q", got, "Bearer tok-b")
+	}
+	headsBefore := manifestHeads.Load()
+	_, err = srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-a3", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authA,
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("PrepareImage(lease-a3 after eviction) err = %v, want PermissionDenied", err)
+	}
+	if manifestHeads.Load() != headsBefore+1 {
+		t.Fatalf("expected fresh upstream HEAD after TTL cache eviction, heads=%d want %d", manifestHeads.Load(), headsBefore+1)
+	}
+
+	// Subcase (iii): If ALL active leases for this digest have revoked credentials, fetchWindow tries
+	// each distinct credential once and returns the auth error cleanly without spinning or leaking
+	// credentials from other digests/hosts.
+	tokBRevoked.Store(true)
+	otherScopeKey := imageScopeKey(imgData.host, imgData.repo, strings.Repeat("e", 64))
+	store.auth.SetLeaseAuth("lease-other-digest", otherScopeKey, imgData.host, &imageprovider.RegistryAuth{RegistryToken: "tok-other"})
+	store.auth.SetLeaseAuth("lease-other-host", scopeKey, "other-registry.example.com", &imageprovider.RegistryAuth{RegistryToken: "tok-other-host"})
+	store.windowCache = newShardedLRU(1 << 20)
+	_, err = store.fetchWindow(ctx, scopeKey, imgData.host, imgData.repo, blobID, uint64(len(blobPayload)), 0)
+	if err == nil || !strings.Contains(err.Error(), "status 401") {
+		t.Fatalf("fetchWindow(subcase iii all revoked) err = %v, want status 401 error", err)
+	}
+	blobReqsMu.Lock()
+	gotAuths = append([]string(nil), blobAuths...)
+	blobReqsMu.Unlock()
+	if len(gotAuths) != 2 || gotAuths[0] != "Bearer tok-b" || gotAuths[1] != "Bearer tok-a" {
+		t.Fatalf("blob auths (subcase iii) = %v, want [Bearer tok-b Bearer tok-a] (bounded once per distinct cred, no cross-digest/host leak)", gotAuths)
 	}
 }
 
