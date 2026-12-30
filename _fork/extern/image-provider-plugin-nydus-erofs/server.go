@@ -398,7 +398,6 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 	if err != nil {
 		return nil, "", false, "", nil, status.Errorf(codes.InvalidArgument, "%v", err)
 	}
-	verifyKey := s.accessVerifyKey(host, repoPath, reference, explicitAuth)
 	cacheKey := ""
 	if digestHex != "" {
 		cacheKey = imageScopeKey(host, repoPath, digestHex)
@@ -428,7 +427,7 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 				return nil, "", false, "", nil, verr
 			}
 			keepPin = true
-			return p, host, fromCache, verifyKey, unpin, nil
+			return p, host, fromCache, s.accessVerifyKey(host, repoPath, p.digest, explicitAuth), unpin, nil
 		}
 		if nope {
 			if _, verr := s.verifyManifestAccess(ctx, imageRef, host, repoPath, reference, explicitAuth); verr != nil {
@@ -511,7 +510,7 @@ func (s *nydusEROFSServer) ensurePrepared(ctx context.Context, imageRef string, 
 		unpin = s.pinDigest(p.cacheKey)
 	}
 	keepPin = true
-	return p, host, pr.fromCache, verifyKey, unpin, nil
+	return p, host, pr.fromCache, s.accessVerifyKey(host, repoPath, p.digest, explicitAuth), unpin, nil
 }
 
 func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repoPath, reference, digestHex, explicitAuth string) (*preparedImage, bool, error) {

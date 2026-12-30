@@ -323,6 +323,7 @@ type leaseAuth struct {
 	header    string
 	updatedAt int64
 	verified  bool   // true when verified upstream (not solely via TTL cache)
+	rejected  bool   // true after upstream 401/403 rejected this credential
 	verifyKey string // optional accessVerifyCache key to evict on 401/403
 }
 
@@ -388,6 +389,7 @@ func (a *authManager) SetLeaseAuthVerified(leaseID, digestHex, host string, auth
 		header:    hdr,
 		updatedAt: seq,
 		verified:  verified,
+		rejected:  false,
 		verifyKey: verifyKey,
 	}
 	set := a.digestLeases[digestHex]
@@ -403,21 +405,28 @@ func (a *authManager) RefreshLeaseAuth(leaseID string, auth *imageprovider.Regis
 		return false
 	}
 	hdr := authHeaderFromProto(auth)
-	seq := a.seq.Add(1)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	rec, ok := a.leaseHeaders[leaseID]
 	if !ok {
 		return false
 	}
+	newHost := rec.host
 	if auth != nil && auth.GetServerAddress() != "" {
 		if valid, err := parseStrictUpstreamHost(auth.GetServerAddress()); err == nil {
-			rec.host = valid
+			newHost = valid
 		}
 	}
+	// Preserve updatedAt, verified/rejected state, and verifyKey when neither
+	// credential nor host changed (e.g., periodic no-op RefreshAuth ticks).
+	if hdr == rec.header && newHost == rec.host {
+		return true
+	}
+	rec.host = newHost
 	rec.header = hdr
-	rec.updatedAt = seq
+	rec.updatedAt = a.seq.Add(1)
 	rec.verified = true
+	rec.rejected = false
 	rec.verifyKey = ""
 	a.leaseHeaders[leaseID] = rec
 	return true
@@ -521,17 +530,26 @@ func (a *authManager) ResolveAuth(ctx context.Context, host, explicitHdr string,
 	return ""
 }
 
+func leaseAuthRank(verified, rejected bool) int {
+	if rejected {
+		return 2
+	}
+	if verified {
+		return 0
+	}
+	return 1
+}
+
 // ExplicitAuthHeadersForDigest returns distinct explicit credentials bound to
-// active leases for digestHex on host, ordered with upstream-verified
-// credentials first (newest first) ahead of TTL-cached or previously-rejected
-// credentials (newest first).
+// active leases for digestHex on host, ordered strictly across three tiers:
+// upstream-verified (newest first) -> TTL-cached (newest first) -> rejected (newest first).
 func (a *authManager) ExplicitAuthHeadersForDigest(digestHex, host string) []string {
 	if digestHex == "" {
 		return nil
 	}
 	type authCandidate struct {
 		header    string
-		verified  bool
+		rank      int
 		updatedAt int64
 	}
 	a.mu.RLock()
@@ -551,7 +569,7 @@ func (a *authManager) ExplicitAuthHeadersForDigest(digestHex, host string) []str
 		}
 		cands = append(cands, authCandidate{
 			header:    rec.header,
-			verified:  rec.verified,
+			rank:      leaseAuthRank(rec.verified, rec.rejected),
 			updatedAt: rec.updatedAt,
 		})
 	}
@@ -560,8 +578,8 @@ func (a *authManager) ExplicitAuthHeadersForDigest(digestHex, host string) []str
 		return nil
 	}
 	slices.SortFunc(cands, func(a, b authCandidate) int {
-		if a.verified != b.verified {
-			if a.verified {
+		if a.rank != b.rank {
+			if a.rank < b.rank {
 				return -1
 			}
 			return 1
@@ -586,14 +604,38 @@ func (a *authManager) ExplicitAuthHeadersForDigest(digestHex, host string) []str
 	return out
 }
 
+// HasAmbientLeaseForDigest reports whether at least one active lease for
+// digestHex on host carries no explicit credential (header == ""), permitting
+// anonymous or ambient GCE fallback.
+func (a *authManager) HasAmbientLeaseForDigest(digestHex, host string) bool {
+	if digestHex == "" {
+		return false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for leaseID := range a.digestLeases[digestHex] {
+		rec, ok := a.leaseHeaders[leaseID]
+		if !ok || rec.header != "" {
+			continue
+		}
+		if rec.host != "" && rec.host != host {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // MarkAuthRejected demotes active leases for digestHex on host carrying header
-// so verified leases take precedence on subsequent reads, and invokes any
-// registered callback (outside a.mu) to evict associated access-verify cache entries.
+// (including header == "" for anonymous/ambient leases) into the rejected tier
+// and invokes any registered callback (outside a.mu) to evict associated
+// access-verify cache entries.
 func (a *authManager) MarkAuthRejected(digestHex, host, header string) {
-	if digestHex == "" || header == "" {
+	if digestHex == "" {
 		return
 	}
 	var keysToEvict []string
+	seenKeys := make(map[string]struct{})
 	a.mu.Lock()
 	cb := a.onAuthRejected
 	for leaseID := range a.digestLeases[digestHex] {
@@ -604,12 +646,16 @@ func (a *authManager) MarkAuthRejected(digestHex, host, header string) {
 		if rec.host != "" && rec.host != host {
 			continue
 		}
-		if rec.verified {
+		if rec.verified || !rec.rejected {
 			rec.verified = false
+			rec.rejected = true
 			a.leaseHeaders[leaseID] = rec
 		}
 		if rec.verifyKey != "" {
-			keysToEvict = append(keysToEvict, rec.verifyKey)
+			if _, dup := seenKeys[rec.verifyKey]; !dup {
+				seenKeys[rec.verifyKey] = struct{}{}
+				keysToEvict = append(keysToEvict, rec.verifyKey)
+			}
 		}
 	}
 	a.mu.Unlock()
@@ -882,30 +928,61 @@ func (s *BlobStore) doAuthHeadRequestWithAuth(ctx context.Context, host, targetU
 }
 
 func (s *BlobStore) doAuthRequestForDigest(ctx context.Context, digestHex, host, targetURL string, extraHeaders map[string]string) (*http.Response, error) {
-	candidates := s.auth.ExplicitAuthHeadersForDigest(digestHex, host)
-	if len(candidates) == 0 {
-		return s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, false, func(forceRefresh bool) string {
-			return s.auth.ResolveAuth(ctx, host, "", forceRefresh)
-		})
-	}
-	for i, hdr := range candidates {
+	const maxExplicitAuthAttempts = 32
+	tried := make(map[string]struct{})
+	var lastAuthResp *http.Response
+
+	for len(tried) < maxExplicitAuthAttempts {
+		candidates := s.auth.ExplicitAuthHeadersForDigest(digestHex, host)
+		nextHdr := ""
+		for _, hdr := range candidates {
+			if _, seen := tried[hdr]; !seen {
+				nextHdr = hdr
+				break
+			}
+		}
+		if nextHdr == "" {
+			break
+		}
+		if lastAuthResp != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(lastAuthResp.Body, 512))
+			_ = lastAuthResp.Body.Close()
+			lastAuthResp = nil
+		}
+		tried[nextHdr] = struct{}{}
 		resp, err := s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, true, func(bool) string {
-			return hdr
+			return nextHdr
 		})
 		if err != nil {
 			return nil, err
 		}
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			s.auth.MarkAuthRejected(digestHex, host, hdr)
-			if i+1 < len(candidates) {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
-				_ = resp.Body.Close()
-				continue
-			}
+		if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+			return resp, nil
 		}
-		return resp, nil
+		s.auth.MarkAuthRejected(digestHex, host, nextHdr)
+		lastAuthResp = resp
 	}
-	return nil, fmt.Errorf("no usable credentials for %s", targetURL)
+
+	if lastAuthResp != nil {
+		// Explicit-only digests never fall back to ambient GCE; only fall back
+		// when another active lease for (digestHex, host) has header == "".
+		if !s.auth.HasAmbientLeaseForDigest(digestHex, host) {
+			return lastAuthResp, nil
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(lastAuthResp.Body, 512))
+		_ = lastAuthResp.Body.Close()
+	}
+
+	resp, err := s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, false, func(forceRefresh bool) string {
+		return s.auth.ResolveAuth(ctx, host, "", forceRefresh)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		s.auth.MarkAuthRejected(digestHex, host, "")
+	}
+	return resp, nil
 }
 
 func (s *BlobStore) doRequestWithResolver(ctx context.Context, method, targetURL string, extraHeaders map[string]string, hasExplicitAuth bool, resolveAuth func(forceRefresh bool) string) (*http.Response, error) {

@@ -1589,6 +1589,381 @@ func TestAccessVerifyTTLCachedLeaseDoesNotPoisonColdWindowReads(t *testing.T) {
 	}
 }
 
+func TestRefreshLeaseAuthUnchangedPreservesState(t *testing.T) {
+	am := newAuthManager(http.DefaultClient, false)
+	d := strings.Repeat("a", 64)
+	host := "us-central1-docker.pkg.dev"
+	authA := &imageprovider.RegistryAuth{RegistryToken: "tok-a", ServerAddress: host}
+
+	am.SetLeaseAuthVerified("lease-1", d, host, authA, false, "vk-a")
+	am.mu.RLock()
+	before := am.leaseHeaders["lease-1"]
+	am.mu.RUnlock()
+
+	// Unchanged RefreshLeaseAuth must preserve updatedAt, verified, rejected, and verifyKey.
+	if !am.RefreshLeaseAuth("lease-1", authA) {
+		t.Fatalf("RefreshLeaseAuth(unchanged) = false, want true")
+	}
+	am.mu.RLock()
+	after := am.leaseHeaders["lease-1"]
+	am.mu.RUnlock()
+	if after != before {
+		t.Fatalf("unchanged RefreshLeaseAuth mutated leaseAuth: got %+v, want %+v", after, before)
+	}
+
+	// Mark rejected, then run unchanged RefreshLeaseAuth again: rejected & verifyKey must stay intact.
+	am.MarkAuthRejected(d, host, "Bearer tok-a")
+	am.mu.RLock()
+	rejBefore := am.leaseHeaders["lease-1"]
+	am.mu.RUnlock()
+	if !rejBefore.rejected || rejBefore.verified || rejBefore.verifyKey != "vk-a" {
+		t.Fatalf("unexpected state after MarkAuthRejected: %+v", rejBefore)
+	}
+	if !am.RefreshLeaseAuth("lease-1", authA) {
+		t.Fatalf("RefreshLeaseAuth(unchanged rejected) = false, want true")
+	}
+	am.mu.RLock()
+	rejAfter := am.leaseHeaders["lease-1"]
+	am.mu.RUnlock()
+	if rejAfter != rejBefore {
+		t.Fatalf("unchanged RefreshLeaseAuth cleared rejected/verifyKey: got %+v, want %+v", rejAfter, rejBefore)
+	}
+
+	// Actual token rotation must reset verified=true, rejected=false, verifyKey="", and bump updatedAt.
+	authRotated := &imageprovider.RegistryAuth{RegistryToken: "tok-rotated", ServerAddress: host}
+	if !am.RefreshLeaseAuth("lease-1", authRotated) {
+		t.Fatalf("RefreshLeaseAuth(rotated) = false, want true")
+	}
+	am.mu.RLock()
+	rot := am.leaseHeaders["lease-1"]
+	am.mu.RUnlock()
+	if rot.header != "Bearer tok-rotated" || !rot.verified || rot.rejected || rot.verifyKey != "" || rot.updatedAt <= rejAfter.updatedAt {
+		t.Fatalf("rotated RefreshLeaseAuth state = %+v, want verified=true rejected=false verifyKey=\"\" updatedAt>%d", rot, rejAfter.updatedAt)
+	}
+}
+
+func TestExplicitAuthOrderingThreeTiers(t *testing.T) {
+	am := newAuthManager(http.DefaultClient, false)
+	d := strings.Repeat("b", 64)
+	host := "us-central1-docker.pkg.dev"
+
+	// Oldest: upstream-verified.
+	am.SetLeaseAuthVerified("lease-ver", d, host, &imageprovider.RegistryAuth{RegistryToken: "tok-verified"}, true, "")
+	// Middle: TTL-cached (older than rejected).
+	am.SetLeaseAuthVerified("lease-cached", d, host, &imageprovider.RegistryAuth{RegistryToken: "tok-cached"}, false, "vk-cached")
+	// Newest: initially verified, then rejected on 401/403.
+	am.SetLeaseAuthVerified("lease-rej", d, host, &imageprovider.RegistryAuth{RegistryToken: "tok-rejected"}, true, "vk-rej")
+	am.MarkAuthRejected(d, host, "Bearer tok-rejected")
+
+	got := am.ExplicitAuthHeadersForDigest(d, host)
+	want := []string{"Bearer tok-verified", "Bearer tok-cached", "Bearer tok-rejected"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("ExplicitAuthHeadersForDigest = %v, want %v (verified > TTL-cached > rejected)", got, want)
+	}
+}
+
+func TestAmbientLeaseRejectionAndFallbackIsolation(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	blobID := strings.Repeat("c", 64)
+	blobPayload := bytes.Repeat([]byte("B"), 4096)
+
+	var anonAllowed atomic.Bool
+	var manifestHeads atomic.Int64
+	var blobReqsMu sync.Mutex
+	var blobAuths []string
+
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if r.URL.Path == "/v2/"+imgData.repo+"/manifests/sha256:"+imgData.manifestHex {
+			if r.Method == http.MethodHead {
+				manifestHeads.Add(1)
+			}
+			if auth == "" && !anonAllowed.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(imgData.manifestRaw)
+			}
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + blobID:
+			blobReqsMu.Lock()
+			blobAuths = append(blobAuths, auth)
+			blobReqsMu.Unlock()
+			if auth == "" && anonAllowed.Load() {
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(blobPayload)
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg.Close()
+	imgData.host = strings.TrimPrefix(reg.URL, "http://")
+	ref := imgData.host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+	scopeKey := imageScopeKey(imgData.host, imgData.repo, imgData.manifestHex)
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		WindowSizeBytes:  4096,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+	srv.maxBootDiskBytes = 10 << 20
+	srv.accessVerifyTTL = 5 * time.Minute
+
+	ctx := context.Background()
+	anonAllowed.Store(true)
+
+	// (a) Anonymous lease (header == "") seeds accessVerifyCache; on 403 blob read, MarkAuthRejected("", ...)
+	// must evict its TTL cache entry so subsequent PrepareImage re-verifies upstream and fails.
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-anon", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+	}); err != nil {
+		t.Fatalf("PrepareImage(lease-anon): %v", err)
+	}
+	anonAllowed.Store(false)
+	_, err := store.fetchWindow(ctx, scopeKey, imgData.host, imgData.repo, blobID, uint64(len(blobPayload)), 0)
+	if err == nil || !strings.Contains(err.Error(), "status 403") {
+		t.Fatalf("fetchWindow(anon 403) err = %v, want status 403", err)
+	}
+	headsBefore := manifestHeads.Load()
+	_, err = srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: ref, LeaseId: "lease-anon-2", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("PrepareImage(lease-anon-2 after eviction) err = %v, want PermissionDenied", err)
+	}
+	if manifestHeads.Load() != headsBefore+1 {
+		t.Fatalf("expected fresh upstream HEAD after anon TTL eviction, heads=%d want %d", manifestHeads.Load(), headsBefore+1)
+	}
+
+	// (b) Revoked explicit lease + valid anonymous lease on the same (digest, host):
+	// fetchWindow tries explicit first (403), then falls back to anonymous because HasAmbientLeaseForDigest is true.
+	anonAllowed.Store(true)
+	store.auth.SetLeaseAuthVerified("lease-explicit-bad", scopeKey, imgData.host, &imageprovider.RegistryAuth{RegistryToken: "revoked-tok"}, true, "")
+	blobReqsMu.Lock()
+	blobAuths = nil
+	blobReqsMu.Unlock()
+	win, err := store.fetchWindow(ctx, scopeKey, imgData.host, imgData.repo, blobID, uint64(len(blobPayload)), 0)
+	if err != nil {
+		t.Fatalf("fetchWindow(revoked explicit + valid anon fallback) err = %v, want nil", err)
+	}
+	if !bytes.Equal(win, blobPayload) {
+		t.Fatalf("fetchWindow payload mismatch")
+	}
+	blobReqsMu.Lock()
+	gotAuths := append([]string(nil), blobAuths...)
+	blobAuths = nil
+	blobReqsMu.Unlock()
+	if len(gotAuths) != 2 || gotAuths[0] != "Bearer revoked-tok" || gotAuths[1] != "" {
+		t.Fatalf("blob auths (explicit->anon fallback) = %q, want [Bearer revoked-tok \"\"]", gotAuths)
+	}
+
+	// (c) Explicit-only digest (delete lease-anon): even though anonAllowed=true (or ambient GCE enabled),
+	// fetchWindow MUST NOT fall back to anonymous/ambient when no active lease has header == "".
+	store.auth.DeleteLeaseAuth("lease-anon")
+	store.windowCache = newShardedLRU(1 << 20)
+	_, err = store.fetchWindow(ctx, scopeKey, imgData.host, imgData.repo, blobID, uint64(len(blobPayload)), 0)
+	if err == nil || !strings.Contains(err.Error(), "status 403") {
+		t.Fatalf("fetchWindow(explicit-only must not fallback) err = %v, want status 403", err)
+	}
+	blobReqsMu.Lock()
+	gotAuths = append([]string(nil), blobAuths...)
+	blobReqsMu.Unlock()
+	if len(gotAuths) != 1 || gotAuths[0] != "Bearer revoked-tok" {
+		t.Fatalf("blob auths (explicit-only) = %q, want [Bearer revoked-tok] (must not attempt ambient fallback)", gotAuths)
+	}
+}
+
+func TestFetchWindowPicksUpRotatedCredentialMidRetry(t *testing.T) {
+	blobID := strings.Repeat("f", 64)
+	blobPayload := bytes.Repeat([]byte("R"), 4096)
+	scopeKey := strings.Repeat("1", 64)
+
+	var store *BlobStore
+	var reqMu sync.Mutex
+	var seenAuths []string
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		reqMu.Lock()
+		seenAuths = append(seenAuths, auth)
+		reqMu.Unlock()
+		if auth == "Bearer tok-old" {
+			// Simulate RefreshAuth rotating the lease token mid-flight while 401 is returned.
+			store.auth.RefreshLeaseAuth("lease-rot", &imageprovider.RegistryAuth{RegistryToken: "tok-rotated"})
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if auth == "Bearer tok-rotated" {
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(blobPayload)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer reg.Close()
+	host := strings.TrimPrefix(reg.URL, "http://")
+
+	store = newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		WindowSizeBytes:  4096,
+		UpstreamScheme:   "http",
+	})
+	store.auth.SetLeaseAuth("lease-rot", scopeKey, host, &imageprovider.RegistryAuth{RegistryToken: "tok-old"})
+
+	win, err := store.fetchWindow(context.Background(), scopeKey, host, "org/repo", blobID, uint64(len(blobPayload)), 0)
+	if err != nil {
+		t.Fatalf("fetchWindow(rotated mid-retry) failed: %v", err)
+	}
+	if !bytes.Equal(win, blobPayload) {
+		t.Fatalf("payload mismatch")
+	}
+	reqMu.Lock()
+	got := append([]string(nil), seenAuths...)
+	reqMu.Unlock()
+	if len(got) != 2 || got[0] != "Bearer tok-old" || got[1] != "Bearer tok-rotated" {
+		t.Fatalf("seenAuths = %v, want [Bearer tok-old Bearer tok-rotated]", got)
+	}
+}
+
+func TestTagRefRejectEvictsDigestAccessVerifyCacheAnd403Fallback(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	blobID := strings.Repeat("e", 64)
+	blobPayload := bytes.Repeat([]byte("T"), 4096)
+
+	var tokARevoked atomic.Bool
+	var manifestHeads atomic.Int64
+	var blobMu sync.Mutex
+	var blobAuths []string
+
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		allowed := (auth == "Bearer tok-a" && !tokARevoked.Load()) || auth == "Bearer tok-b"
+		if r.URL.Path == "/v2/"+imgData.repo+"/manifests/sha256:"+imgData.manifestHex || r.URL.Path == "/v2/"+imgData.repo+"/manifests/v1" {
+			if r.Method == http.MethodHead {
+				manifestHeads.Add(1)
+			}
+			if !allowed {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(imgData.manifestRaw)
+			}
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + blobID:
+			blobMu.Lock()
+			blobAuths = append(blobAuths, auth)
+			blobMu.Unlock()
+			if !allowed {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(blobPayload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg.Close()
+	imgData.host = strings.TrimPrefix(reg.URL, "http://")
+	digestRef := imgData.host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+	tagRef := imgData.host + "/" + imgData.repo + ":v1"
+	scopeKey := imageScopeKey(imgData.host, imgData.repo, imgData.manifestHex)
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		WindowSizeBytes:  4096,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+	srv.maxBootDiskBytes = 10 << 20
+	srv.accessVerifyTTL = 5 * time.Minute
+
+	ctx := context.Background()
+	authA := &imageprovider.RegistryAuth{RegistryToken: "tok-a"}
+	authB := &imageprovider.RegistryAuth{RegistryToken: "tok-b"}
+
+	// 1. Seed accessVerifyCache for digestRef with tok-a, then release.
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: digestRef, LeaseId: "lease-digest-a", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authA,
+	}); err != nil {
+		t.Fatalf("PrepareImage(digestRef): %v", err)
+	}
+	if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-digest-a"}); err != nil {
+		t.Fatalf("ReleaseImage(lease-digest-a): %v", err)
+	}
+
+	// 2. Prepare healthy tok-b lease, then prepare tag-ref lease with tok-a (newest verified).
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: digestRef, LeaseId: "lease-b", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authB,
+	}); err != nil {
+		t.Fatalf("PrepareImage(lease-b): %v", err)
+	}
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: tagRef, LeaseId: "lease-tag-a", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authA,
+	}); err != nil {
+		t.Fatalf("PrepareImage(tagRef): %v", err)
+	}
+
+	// 3. Revoke tok-a: cold window read tries tok-a first -> 403 Forbidden -> falls back to tok-b,
+	// succeeds, AND evicts the digestRef entry from accessVerifyCache via tag-ref lease's verifyKey.
+	tokARevoked.Store(true)
+	win, err := store.fetchWindow(ctx, scopeKey, imgData.host, imgData.repo, blobID, uint64(len(blobPayload)), 0)
+	if err != nil {
+		t.Fatalf("fetchWindow(403 fallback) failed: %v", err)
+	}
+	if !bytes.Equal(win, blobPayload) {
+		t.Fatalf("payload mismatch")
+	}
+	blobMu.Lock()
+	gotAuths := append([]string(nil), blobAuths...)
+	blobMu.Unlock()
+	if len(gotAuths) != 2 || gotAuths[0] != "Bearer tok-a" || gotAuths[1] != "Bearer tok-b" {
+		t.Fatalf("blobAuths (403 fallback) = %v, want [Bearer tok-a Bearer tok-b]", gotAuths)
+	}
+
+	// 4. Subsequent digestRef PrepareImage with tok-a MUST miss accessVerifyCache, send upstream HEAD, and fail.
+	headsBefore := manifestHeads.Load()
+	_, err = srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: digestRef, LeaseId: "lease-digest-a2", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authA,
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("PrepareImage(digestRef after tag-ref 403 eviction) err = %v, want PermissionDenied", err)
+	}
+	if manifestHeads.Load() != headsBefore+1 {
+		t.Fatalf("expected fresh upstream HEAD after tag-ref eviction of digest key, heads=%d want %d", manifestHeads.Load(), headsBefore+1)
+	}
+}
+
 func TestBootDiskCacheHitForTagRef(t *testing.T) {
 	imgData := newTestOCIImage(t)
 	var bootTarGets atomic.Int64
