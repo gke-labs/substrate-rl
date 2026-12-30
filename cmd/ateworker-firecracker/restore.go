@@ -130,13 +130,50 @@ func setGuestClock(ctx context.Context, ac guestClockSetter) error {
 }
 
 func checkFirecrackerSnapshot(restoreDir string) error {
-	for _, name := range []string{vmStateFile, memoryRangesFile} {
-		info, err := os.Stat(filepath.Join(restoreDir, name))
-		if err != nil || !info.Mode().IsRegular() {
-			return apierror.FailedPrecondition("snapshot in %q is not a Firecracker snapshot (missing %s): %v", restoreDir, name, err)
+	info, err := os.Lstat(filepath.Join(restoreDir, vmStateFile))
+	if err != nil || !info.Mode().IsRegular() {
+		return apierror.FailedPrecondition("snapshot in %q is not a Firecracker snapshot (missing %s): %v", restoreDir, vmStateFile, err)
+	}
+	for _, memName := range []string{memoryRangesFile, memoryRangesCompressedFile} {
+		if mi, merr := os.Lstat(filepath.Join(restoreDir, memName)); merr == nil && mi.Mode().IsRegular() {
+			return nil
 		}
 	}
-	return nil
+	return apierror.FailedPrecondition("snapshot in %q is not a Firecracker snapshot (missing %s or %s)", restoreDir, memoryRangesFile, memoryRangesCompressedFile)
+}
+
+func prepareRestoreMemory(ctx context.Context, actorDirs *ateworkerpb.ActorDirs, restoreDir string) (memBackendPath, decompressedDir string, err error) {
+	memDir := restoreMemDir(actorDirs.GetRootDir(), actorDirs.GetCheckpointDir())
+	rawPath := filepath.Join(restoreDir, memoryRangesFile)
+	if info, serr := os.Lstat(rawPath); serr == nil && info.Mode().IsRegular() {
+		if memDir != "" {
+			_ = os.RemoveAll(memDir)
+		}
+		return rawPath, "", nil
+	}
+	cmemPath := filepath.Join(restoreDir, memoryRangesCompressedFile)
+	cinfo, cerr := os.Lstat(cmemPath)
+	if cerr != nil {
+		return "", "", fmt.Errorf("stat %s: %w", memoryRangesCompressedFile, cerr)
+	}
+	if !cinfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("%s is not a regular file", memoryRangesCompressedFile)
+	}
+	if memDir == "" {
+		return "", "", fmt.Errorf("cannot resolve restore memory staging dir for compressed snapshot %q", cmemPath)
+	}
+	if err := os.RemoveAll(memDir); err != nil {
+		return "", "", fmt.Errorf("resetting restore memory dir %q: %w", memDir, err)
+	}
+	if err := os.MkdirAll(memDir, 0o700); err != nil {
+		return "", "", fmt.Errorf("creating restore memory dir %q: %w", memDir, err)
+	}
+	dstPath := filepath.Join(memDir, memoryRangesFile)
+	if _, err := fc.DecompressSparseMemory(ctx, cmemPath, dstPath); err != nil {
+		_ = os.RemoveAll(memDir)
+		return "", "", fmt.Errorf("decompressing %s: %w", memoryRangesCompressedFile, err)
+	}
+	return dstPath, memDir, nil
 }
 
 func (s *AteWorkerService) RestoreWorkload(
@@ -243,7 +280,16 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		return err
 	}
 	defer leaf.Close()
-	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), p.actorDirs.GetCheckpointDir(), rootfsUpperDir(p.actorDirs), p.assetPaths[assetKernel], image, restoreDir, disks.drivePaths())
+
+	memBackendPath, restoreMemDirPath, err := prepareRestoreMemory(ctx, p.actorDirs, restoreDir)
+	if err != nil {
+		return err
+	}
+	var decompressedMemPath string
+	if restoreMemDirPath != "" {
+		decompressedMemPath = memBackendPath
+	}
+	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), p.actorDirs.GetCheckpointDir(), rootfsUpperDir(p.actorDirs), p.assetPaths[assetKernel], image, restoreDir, restoreMemDirPath, disks.drivePaths())
 	if err != nil {
 		return err
 	}
@@ -265,7 +311,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 	tLaunch := time.Now()
 
 	vsockPath := kata.VsockSocketPath(p.actorUID)
-	tVMRestore, tResume, err := loadAndResumeSnapshot(ctx, client, restoreDir, vsockPath, image, disks)
+	tVMRestore, tResume, err := loadAndResumeSnapshot(ctx, client, restoreDir, memBackendPath, vsockPath, image, disks)
 	if err != nil {
 		return err
 	}
@@ -300,6 +346,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		layout:                layout,
 		memoryBytes:           p.bookedMemoryBytes,
 		restoreSourceDir:      restoreDir,
+		restoreMemPath:        decompressedMemPath,
 		preserveRestoreSource: preserveRestoreDir,
 		guestAgent:            guestAC,
 		workloadIDs:           workloadIDs(ctrs),
@@ -346,13 +393,16 @@ func (s *AteWorkerService) openRestoreActorLeafWith(
 func loadAndResumeSnapshot(
 	ctx context.Context,
 	client *fc.Client,
-	restoreDir, vsockPath, image string,
+	restoreDir, memBackendPath, vsockPath, image string,
 	disks *actorDisks,
 ) (tVMRestore, tResume time.Time, err error) {
+	if memBackendPath == "" {
+		memBackendPath = filepath.Join(restoreDir, memoryRangesFile)
+	}
 	// Load memory-ranges via MAP_PRIVATE; do not unlink or FADV_DONTNEED it while the VM runs.
 	if err := client.LoadSnapshot(ctx, fc.LoadSnapshotRequest{
 		SnapshotPath:     filepath.Join(restoreDir, vmStateFile),
-		MemBackend:       fc.MemBackend{BackendType: "File", BackendPath: filepath.Join(restoreDir, memoryRangesFile)},
+		MemBackend:       fc.MemBackend{BackendType: "File", BackendPath: memBackendPath},
 		TrackDirtyPages:  true,
 		ResumeVM:         false,
 		ClockRealtime:    runtime.GOARCH == "amd64",

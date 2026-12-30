@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/fc"
 	"go.ate.dev/substrate/internal/ateattr"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
@@ -30,8 +31,9 @@ import (
 )
 
 const (
-	snapshotWriteHeadroom = 16 << 20
-	snapshotWriteSlots    = 8
+	snapshotWriteHeadroom        = 16 << 20
+	snapshotWriteSlots           = 8
+	compressedSnapshotWriteSlots = 4
 	// Baseline Go worker memory reserve plus concurrent snapshot write headroom;
 	// per-actor Go/netns/VMM overhead scales via actorOverhead (4 MiB/actor).
 	workerBaseReserveBytes = 64 << 20
@@ -118,7 +120,11 @@ func restoreMemoryRangesSize(ctx context.Context, restoreDir string, fallbackByt
 		memPath := filepath.Join(restoreDir, memoryRangesFile)
 		if fi, err := os.Stat(memPath); err == nil && fi.Size() > 0 {
 			return min(fi.Size(), fallbackBytes)
-		} else if err != nil {
+		} else {
+			cmemPath := filepath.Join(restoreDir, memoryRangesCompressedFile)
+			if logicalSize, cerr := fc.ReadCompressedLogicalSize(cmemPath); cerr == nil && logicalSize > 0 {
+				return min(logicalSize, fallbackBytes)
+			}
 			slog.WarnContext(ctx, "Failed to stat restore memory-ranges; using guest RAM size for shmem allowance",
 				slog.String("path", memPath), slog.Any("err", err))
 		}

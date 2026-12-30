@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -91,6 +92,7 @@ var (
 	readinessListenAddress = pflag.String("readiness-listen-address", "0.0.0.0:8080", "Address for the HTTP /readyz and /healthz probes")
 	maxActors              = pflag.Int("max-actors", 4000, "How many actors this worker will host at once")
 	usageSampleInterval    = pflag.Duration("usage-sample-interval", time.Minute, "How often the ateworker samples actor resource usage.")
+	compressLocalSnapshots = pflag.String("compress-local-snapshots", "off", "Compress parked local Firecracker memory-ranges snapshots in userspace (off, zstd, or zstd-raw). Env ATE_FC_COMPRESS_SNAPSHOTS overrides when the flag is unset.")
 )
 
 func main() {
@@ -139,6 +141,14 @@ func do(ctx context.Context) error {
 	}
 	if *usageSampleInterval < minUsageSampleInterval {
 		return fmt.Errorf("--usage-sample-interval must be at least %v, got %v", minUsageSampleInterval, *usageSampleInterval)
+	}
+	compressCodec, err := resolveCompressLocalSnapshots(
+		*compressLocalSnapshots,
+		pflag.CommandLine.Changed("compress-local-snapshots"),
+		os.Getenv("ATE_FC_COMPRESS_SNAPSHOTS"),
+	)
+	if err != nil {
+		return fmt.Errorf("--compress-local-snapshots: %w", err)
 	}
 	bootID, err := bootid.Read(bootid.Path)
 	if err != nil {
@@ -218,8 +228,11 @@ func do(ctx context.Context) error {
 	}
 	disks := newDefaultDiskStore(*blockDiskBytes)
 	disks.prewarmUpperTemplate()
-	svc := NewService(*podUID, *fcBinary, *guestDebug, *maxActors, tunnel, actorLogger, bootID, disks)
+	svc := NewService(*podUID, *fcBinary, *guestDebug, *maxActors, tunnel, actorLogger, bootID, disks, WithCompressLocalSnapshots(compressCodec))
 	svc.snapshotStagingDir = *snapshotStagingDir
+	if compressCodec != fc.CodecNone {
+		slog.InfoContext(ctx, "Firecracker local snapshot compression enabled", slog.String("codec", compressCodec.String()))
+	}
 	svc.throttleMemory = cgroup.PSIEnabled(cgroup.Root)
 	_, cgroupKillErr := os.Stat(filepath.Join(cgroup.Root, "cgroup.kill"))
 	svc.cgroupKillAvailable = cgroupKillErr == nil
@@ -313,6 +326,7 @@ type AteWorkerService struct {
 	selfExe             string
 	fcBinary            string
 	snapshotStagingDir  string
+	compressSnapshots   fc.CompressCodec
 	guestDebug          bool
 	disks               *diskStore
 	snapshotWrites      chan struct{}
@@ -373,6 +387,26 @@ func NewService(
 	}
 	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory}
 	return s
+}
+
+// WithCompressLocalSnapshots configures userspace sparse compression for parked
+// local Firecracker memory snapshots and bounds concurrent snapshot writes when
+// compression is enabled.
+func WithCompressLocalSnapshots(codec fc.CompressCodec) ServiceOption {
+	return func(s *AteWorkerService) {
+		s.compressSnapshots = codec
+		if codec != fc.CodecNone {
+			s.snapshotWrites = make(chan struct{}, compressedSnapshotWriteSlots)
+		}
+	}
+}
+
+func resolveCompressLocalSnapshots(flagVal string, flagChanged bool, envVal string) (fc.CompressCodec, error) {
+	mode := flagVal
+	if !flagChanged && strings.TrimSpace(envVal) != "" {
+		mode = envVal
+	}
+	return fc.ParseCompressCodec(mode)
 }
 
 // beginRPC registers before checking the drain flag so shutdown cannot miss it.

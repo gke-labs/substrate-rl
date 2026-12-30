@@ -141,11 +141,11 @@ func TestParseMountsUnder(t *testing.T) {
 
 func TestNewJailLaunch(t *testing.T) {
 	useTempJailState(t, "000001ffffffffff")
-	if j, err := newJailLaunch("", "u", "/actors/u", "/snapshots/u/checkpoint-state", "/actors/u/rootfs-upper", "k", "i", "", nil); j != nil || err != nil {
+	if j, err := newJailLaunch("", "u", "/actors/u", "/snapshots/u/checkpoint-state", "/actors/u/rootfs-upper", "k", "i", "", "", nil); j != nil || err != nil {
 		t.Errorf("newJailLaunch without a jailer = %v, %v, want nil, nil", j, err)
 	}
 	j, err := newJailLaunch("/actors/u/sandbox-assets/jailer", "u", "/actors/u", "/snapshots/u/checkpoint-state", "/actors/u/rootfs-upper",
-		"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore",
+		"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore", "/snapshots/u/fc-restore-mem",
 		[]string{"/actors/u/rootfs-upper/upper.ext4", "/cache/vmdk/abc/image.vmdk", "/var/lib/ate/nydus-erofs/deadbeef.erofs"})
 	if err != nil {
 		t.Fatal(err)
@@ -174,10 +174,13 @@ func TestNewJailLaunch(t *testing.T) {
 			t.Errorf("snapshotStageDir(%q, %q) = %q, want %q", tc.root, tc.ckpt, got, tc.want)
 		}
 	}
-	for _, want := range []string{"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore", "/cache/vmdk/abc", "/var/lib/ate/nydus-erofs/deadbeef.erofs"} {
+	for _, want := range []string{"/actors/u/sandbox-assets/kata-kernel", "/actors/u/sandbox-assets/kata-image", "/actors/u/restore", "/snapshots/u/fc-restore-mem", "/cache/vmdk/abc", "/var/lib/ate/nydus-erofs/deadbeef.erofs"} {
 		if !slices.Contains(j.spec.ro, want) {
 			t.Errorf("ro = %v, want %s", j.spec.ro, want)
 		}
+	}
+	if slices.Contains(j.spec.rw, "/snapshots/u/fc-restore-mem") {
+		t.Errorf("rw = %v must not contain read-only restore memory dir", j.spec.rw)
 	}
 	if slices.Contains(j.spec.ro, "/var/lib/ate/nydus-erofs") {
 		t.Errorf("ro = %v binds the entire EROFS FUSE mount dir instead of the single image file", j.spec.ro)
@@ -189,7 +192,7 @@ func TestNewJailLaunch(t *testing.T) {
 		t.Errorf("owner = %d:%d, want the jail's", uid, gid)
 	}
 	readProcStatus = func() ([]byte, error) { return []byte("CapEff:\t00000000002000db\n"), nil }
-	if _, err := newJailLaunch("/actors/v/sandbox-assets/jailer", "v", "/actors/v", "/snapshots/v/checkpoint-state", "/actors/v/rootfs-upper", "k", "i", "", nil); err == nil {
+	if _, err := newJailLaunch("/actors/v/sandbox-assets/jailer", "v", "/actors/v", "/snapshots/v/checkpoint-state", "/actors/v/rootfs-upper", "k", "i", "", "", nil); err == nil {
 		t.Error("newJailLaunch without the jailer capabilities: want an error")
 	}
 }
@@ -232,7 +235,7 @@ func TestFinalizeSnapshotFilesSameFSRename(t *testing.T) {
 		srcMemIno := mustIno(t, srcMem)
 		beforeBlocks := mustStatBlocks(t, srcMem)
 
-		if err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false); err != nil {
+		if err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false, false); err != nil {
 			t.Fatalf("finalizeSnapshotFiles: %v", err)
 		}
 		dstState := filepath.Join(ckpt, vmStateFile)
@@ -274,7 +277,7 @@ func TestFinalizeSnapshotFilesSameFSRename(t *testing.T) {
 		srcMemIno := mustIno(t, srcMem)
 		beforeBlocks := mustStatBlocks(t, srcMem)
 
-		if err := finalizeSnapshotFiles(t.Context(), stage, ckpt, false, true); err != nil {
+		if err := finalizeSnapshotFiles(t.Context(), stage, ckpt, false, true, false); err != nil {
 			t.Fatalf("finalizeSnapshotFiles(merge=true): %v", err)
 		}
 		dstState := filepath.Join(ckpt, vmStateFile)
@@ -314,7 +317,7 @@ func TestFinalizeSnapshotFilesSameFSRename(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false)
+				err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false, false)
 				if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 					t.Fatalf("finalizeSnapshotFiles with symlink %s = %v, want non-regular error", badFile, err)
 				}
@@ -339,7 +342,7 @@ func TestFinalizeSnapshotFilesSameFSRename(t *testing.T) {
 		if err := syscall.Mkfifo(filepath.Join(stage, memoryRangesFile), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false)
+		err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false, false)
 		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("finalizeSnapshotFiles with FIFO = %v, want non-regular error", err)
 		}
@@ -356,7 +359,7 @@ func TestFinalizeSnapshotFilesSameFSRename(t *testing.T) {
 		if err := os.WriteFile(srcState, []byte("ok"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false); err == nil {
+		if err := finalizeSnapshotFiles(t.Context(), stage, ckpt, true, false, false); err == nil {
 			t.Fatal("expected error when memory-ranges is missing")
 		}
 		if _, err := os.Lstat(filepath.Join(ckpt, vmStateFile)); !os.IsNotExist(err) {

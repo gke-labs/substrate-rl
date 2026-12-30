@@ -186,7 +186,7 @@ func TestSnapshotFirecrackerVMDiffThenFullAndMerge(t *testing.T) {
 	staging := t.TempDir()
 
 	// Attempt 1: Diff + staged CopyExtents + merge preserving base.
-	if err := snapshotFirecrackerVM(context.Background(), client, ra, ckpt1, staging); err != nil {
+	if err := snapshotFirecrackerVM(context.Background(), client, ra, ckpt1, staging, fc.CodecNone); err != nil {
 		t.Fatalf("first snapshotFirecrackerVM: %v", err)
 	}
 	got1, err := os.ReadFile(filepath.Join(ckpt1, memoryRangesFile))
@@ -209,7 +209,7 @@ func TestSnapshotFirecrackerVMDiffThenFullAndMerge(t *testing.T) {
 
 	// Attempt 2 on the same runningActor must switch to Full (dirty bitmap cleared).
 	ckpt2 := t.TempDir()
-	if err := snapshotFirecrackerVM(context.Background(), client, ra, ckpt2, ""); err != nil {
+	if err := snapshotFirecrackerVM(context.Background(), client, ra, ckpt2, "", fc.CodecNone); err != nil {
 		t.Fatalf("second snapshotFirecrackerVM: %v", err)
 	}
 	got2, err := os.ReadFile(filepath.Join(ckpt2, memoryRangesFile))
@@ -842,7 +842,7 @@ func TestFinalizeSnapshotFilesSparsifiesFirstDiffInPlace(t *testing.T) {
 
 	// When merge=true, finalizeSnapshotFiles must leave explicit zero pages intact
 	// so mergeSnapshotDelta overwrites non-zero base pages before punching holes.
-	if err := finalizeSnapshotFiles(context.Background(), dir, dir, false, true); err != nil {
+	if err := finalizeSnapshotFiles(context.Background(), dir, dir, false, true, false); err != nil {
 		t.Fatalf("finalizeSnapshotFiles(merge=true): %v", err)
 	}
 	if got := mustStatBlocks(t, memPath); got != before {
@@ -850,7 +850,7 @@ func TestFinalizeSnapshotFilesSparsifiesFirstDiffInPlace(t *testing.T) {
 	}
 
 	// When merge=false (first Diff snapshot with no base), zero pages must be punched.
-	if err := finalizeSnapshotFiles(context.Background(), dir, dir, false, false); err != nil {
+	if err := finalizeSnapshotFiles(context.Background(), dir, dir, false, false, false); err != nil {
 		t.Fatalf("finalizeSnapshotFiles(merge=false): %v", err)
 	}
 	if after := mustStatBlocks(t, memPath); after >= before {
@@ -859,6 +859,102 @@ func TestFinalizeSnapshotFilesSparsifiesFirstDiffInPlace(t *testing.T) {
 	got, err := os.ReadFile(memPath)
 	if err != nil || !bytes.Equal(got, buf) {
 		t.Fatalf("memory-ranges content mismatch after sparsify: err=%v len=%d", err, len(got))
+	}
+}
+
+func TestCompressedSnapshotRoundTripAndDeltaMerge(t *testing.T) {
+	baseRoot := t.TempDir()
+	ckpt1 := filepath.Join(baseRoot, "snap1", "checkpoint-state")
+	ckpt2 := filepath.Join(baseRoot, "snap2", "checkpoint-state")
+	if err := os.MkdirAll(ckpt1, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ckpt2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate first snapshot (base memory-ranges + fc-vmstate) then compress it.
+	baseMem := make([]byte, 32*4096)
+	copy(baseMem[0:4096], bytes.Repeat([]byte("A"), 4096))
+	copy(baseMem[8*4096:9*4096], bytes.Repeat([]byte("B"), 4096))
+	if err := os.WriteFile(filepath.Join(ckpt1, vmStateFile), []byte("vmstate1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ckpt1, memoryRangesFile), baseMem, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := compressSnapshotMemory(context.Background(), ckpt1, fc.CodecZstd); err != nil {
+		t.Fatalf("compressSnapshotMemory(1): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ckpt1, memoryRangesFile)); !os.IsNotExist(err) {
+		t.Fatalf("uncompressed memory-ranges should be removed after compression")
+	}
+	if err := checkFirecrackerSnapshot(ckpt1); err != nil {
+		t.Fatalf("checkFirecrackerSnapshot(compressed): %v", err)
+	}
+	if got := restoreMemoryRangesSize(context.Background(), ckpt1, 1<<30); got != int64(len(baseMem)) {
+		t.Fatalf("restoreMemoryRangesSize(compressed) = %d, want %d", got, len(baseMem))
+	}
+
+	// Simulate RestoreWorkload decompressing ckpt1 into actor's private restoreMemDir.
+	actorDirs := &ateworkerpb.ActorDirs{
+		RootDir:       filepath.Join(baseRoot, "actor"),
+		CheckpointDir: ckpt2,
+		RestoreDir:    ckpt1,
+	}
+	memBackend, memDir, err := prepareRestoreMemory(context.Background(), actorDirs, ckpt1)
+	if err != nil {
+		t.Fatalf("prepareRestoreMemory: %v", err)
+	}
+	if memDir == "" || memBackend == "" {
+		t.Fatalf("expected non-empty decompressed restoreMemDir and memBackend")
+	}
+
+	// Simulate second Diff snapshot modifying page 8 to zeros and page 16 to 'C',
+	// merging onto decompressed base, then re-compressing.
+	delta := make([]byte, len(baseMem))
+	copy(delta[16*4096:17*4096], bytes.Repeat([]byte("C"), 4096))
+	// Make delta sparse except for page 8 (explicit zeros) and page 16 ('C').
+	df, err := os.Create(filepath.Join(ckpt2, memoryRangesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := df.Truncate(int64(len(baseMem))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := df.WriteAt(make([]byte, 4096), 8*4096); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := df.WriteAt(bytes.Repeat([]byte("C"), 4096), 16*4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := df.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ckpt2, vmStateFile), []byte("vmstate2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mergeSnapshotDelta(context.Background(), ckpt1, memBackend, ckpt2, true); err != nil {
+		t.Fatalf("mergeSnapshotDelta: %v", err)
+	}
+	if err := compressSnapshotMemory(context.Background(), ckpt2, fc.CodecZstd); err != nil {
+		t.Fatalf("compressSnapshotMemory(2): %v", err)
+	}
+
+	// Decompress ckpt2 and verify page 0='A', page 8=zeros (overwritten!), page 16='C'!
+	outPath := filepath.Join(baseRoot, "final.mem")
+	if _, err := fc.DecompressSparseMemory(context.Background(), filepath.Join(ckpt2, memoryRangesCompressedFile), outPath); err != nil {
+		t.Fatalf("DecompressSparseMemory(2): %v", err)
+	}
+	got2, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want2 := make([]byte, len(baseMem))
+	copy(want2[0:4096], bytes.Repeat([]byte("A"), 4096))
+	copy(want2[16*4096:17*4096], bytes.Repeat([]byte("C"), 4096))
+	if !bytes.Equal(got2, want2) {
+		t.Fatalf("merged compressed round-trip bytes mismatch")
 	}
 }
 
