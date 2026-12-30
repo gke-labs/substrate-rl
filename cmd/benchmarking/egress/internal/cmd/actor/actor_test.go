@@ -1301,6 +1301,15 @@ func TestCollectDuringStopIsNever500(t *testing.T) {
 	var wg sync.WaitGroup
 	var ok, gone, other atomic.Int64
 	stopped := make(chan struct{})
+	stopWorkers := sync.OnceFunc(func() { close(stopped) })
+	defer func() {
+		stopWorkers()
+		wg.Wait()
+	}()
+	seenCollectOK := make(chan struct{})
+	seenStatsOK := make(chan struct{})
+	markCollectOK := sync.OnceFunc(func() { close(seenCollectOK) })
+	markStatsOK := sync.OnceFunc(func() { close(seenStatsOK) })
 	for i := range 16 {
 		wg.Go(func() {
 			var window int64
@@ -1315,6 +1324,11 @@ func TestCollectDuringStopIsNever500(t *testing.T) {
 				switch {
 				case rec.Code == http.StatusOK:
 					ok.Add(1)
+					if i == 0 {
+						markCollectOK()
+					} else {
+						markStatsOK()
+					}
 				case rec.Code == http.StatusNotFound && strings.TrimSpace(rec.Body.String()) == NoLoopMessage:
 					gone.Add(1)
 				default:
@@ -1329,9 +1343,26 @@ func TestCollectDuringStopIsNever500(t *testing.T) {
 			}
 		})
 	}
-	time.Sleep(20 * time.Millisecond)
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for _, wait := range []struct {
+		name string
+		ch   <-chan struct{}
+	}{
+		{"POST /collect", seenCollectOK},
+		{"GET /stats", seenStatsOK},
+	} {
+		select {
+		case <-wait.ch:
+		case <-timer.C:
+			stopWorkers()
+			wg.Wait()
+			post(t, h, stopPath, nil)
+			t.Fatalf("timed out waiting for %s 200 before stop (%d 200, %d 404, %d other)", wait.name, ok.Load(), gone.Load(), other.Load())
+		}
+	}
 	stopLoop(t, h)
-	close(stopped)
+	stopWorkers()
 	wg.Wait()
 	if rec := post(t, h, collectPath(1, false), nil); rec.Code != http.StatusNotFound {
 		t.Errorf("POST /collect after stop = %d, want 404", rec.Code)
