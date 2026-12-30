@@ -219,6 +219,23 @@ func TestSnapshotFirecrackerVMDiffThenFullAndMerge(t *testing.T) {
 	if len(snapTypes) != 2 || snapTypes[0] != "Diff" || snapTypes[1] != "Full" {
 		t.Fatalf("snapshot types = %v, want [Diff Full]", snapTypes)
 	}
+
+	// Attempt 3 with CodecZstd exercises Full snapshot compression end-to-end.
+	ckpt3 := t.TempDir()
+	if err := snapshotFirecrackerVM(context.Background(), client, ra, ckpt3, "", fc.CodecZstd); err != nil {
+		t.Fatalf("third snapshotFirecrackerVM(CodecZstd): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ckpt3, memoryRangesFile)); !os.IsNotExist(err) {
+		t.Fatalf("expected uncompressed %s to be removed after compression, stat err=%v", memoryRangesFile, err)
+	}
+	out3 := filepath.Join(t.TempDir(), "out3.raw")
+	if _, err := fc.DecompressSparseMemory(context.Background(), filepath.Join(ckpt3, memoryRangesCompressedFile), out3, 0); err != nil {
+		t.Fatalf("DecompressSparseMemory(ckpt3): %v", err)
+	}
+	got3, err := os.ReadFile(out3)
+	if err != nil || !bytes.Equal(got3[0:page], bytes.Repeat([]byte("F"), page)) {
+		t.Fatalf("compressed full snapshot memory mismatch: err=%v", err)
+	}
 }
 
 func TestDialAgentRetryFailsFastOnStopped(t *testing.T) {
@@ -902,7 +919,7 @@ func TestCompressedSnapshotRoundTripAndDeltaMerge(t *testing.T) {
 		CheckpointDir: ckpt2,
 		RestoreDir:    ckpt1,
 	}
-	memBackend, memDir, err := prepareRestoreMemory(context.Background(), actorDirs, ckpt1)
+	memBackend, memDir, err := prepareRestoreMemory(context.Background(), actorDirs, ckpt1, int64(len(baseMem)))
 	if err != nil {
 		t.Fatalf("prepareRestoreMemory: %v", err)
 	}
@@ -912,8 +929,6 @@ func TestCompressedSnapshotRoundTripAndDeltaMerge(t *testing.T) {
 
 	// Simulate second Diff snapshot modifying page 8 to zeros and page 16 to 'C',
 	// merging onto decompressed base, then re-compressing.
-	delta := make([]byte, len(baseMem))
-	copy(delta[16*4096:17*4096], bytes.Repeat([]byte("C"), 4096))
 	// Make delta sparse except for page 8 (explicit zeros) and page 16 ('C').
 	df, err := os.Create(filepath.Join(ckpt2, memoryRangesFile))
 	if err != nil {
@@ -943,7 +958,7 @@ func TestCompressedSnapshotRoundTripAndDeltaMerge(t *testing.T) {
 
 	// Decompress ckpt2 and verify page 0='A', page 8=zeros (overwritten!), page 16='C'!
 	outPath := filepath.Join(baseRoot, "final.mem")
-	if _, err := fc.DecompressSparseMemory(context.Background(), filepath.Join(ckpt2, memoryRangesCompressedFile), outPath); err != nil {
+	if _, err := fc.DecompressSparseMemory(context.Background(), filepath.Join(ckpt2, memoryRangesCompressedFile), outPath, int64(len(baseMem))); err != nil {
 		t.Fatalf("DecompressSparseMemory(2): %v", err)
 	}
 	got2, err := os.ReadFile(outPath)

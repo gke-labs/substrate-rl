@@ -285,6 +285,11 @@ func (s *AteWorkerService) recordCompletedCheckpoint(
 		SnapshotFiles:     snapshotFiles,
 		DataSnapshotFiles: durableFiles,
 	}
+	if slices.Contains(snapshotFiles, memoryRangesCompressedFile) {
+		resp.Capabilities = &ateworkerpb.SnapshotCapabilities{
+			Required: []string{capFirecrackerCompressedMemory},
+		}
+	}
 	if err := ateworker.RecordCheckpoint(checkpointDir, s.bootID, scope, resp); err != nil {
 		slog.WarnContext(ctx, "Failed to record checkpoint completion marker", slog.String("actorUID", attr.UID), slog.Any("err", err))
 	}

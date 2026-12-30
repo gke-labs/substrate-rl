@@ -19,16 +19,20 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/fc"
+	"go.ate.dev/substrate/internal/actorlog"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/resources"
 )
 
-func TestResolveCompressLocalSnapshots(t *testing.T) {
+func TestResolveCompressMemorySnapshots(t *testing.T) {
 	tests := []struct {
 		name        string
 		flagVal     string
@@ -43,10 +47,22 @@ func TestResolveCompressLocalSnapshots(t *testing.T) {
 			want:    fc.CodecNone,
 		},
 		{
+			name:    "none_alias_accepted",
+			flagVal: "none",
+			want:    fc.CodecNone,
+		},
+		{
 			name:    "env_overrides_unset_flag",
 			flagVal: "off",
 			envVal:  " zstd-raw ",
 			want:    fc.CodecZstdRaw,
+		},
+		{
+			name:        "explicit_off_overrides_env_zstd",
+			flagVal:     "off",
+			flagChanged: true,
+			envVal:      "zstd",
+			want:        fc.CodecNone,
 		},
 		{
 			name:    "whitespace_only_env_keeps_default",
@@ -76,23 +92,23 @@ func TestResolveCompressLocalSnapshots(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := resolveCompressLocalSnapshots(tc.flagVal, tc.flagChanged, tc.envVal)
+			got, err := resolveCompressMemorySnapshots(tc.flagVal, tc.flagChanged, tc.envVal)
 			if (err != nil) != tc.wantErr {
-				t.Fatalf("resolveCompressLocalSnapshots() err=%v, wantErr=%v", err, tc.wantErr)
+				t.Fatalf("resolveCompressMemorySnapshots() err=%v, wantErr=%v", err, tc.wantErr)
 			}
 			if got != tc.want {
-				t.Fatalf("resolveCompressLocalSnapshots() = %v, want %v", got, tc.want)
+				t.Fatalf("resolveCompressMemorySnapshots() = %v, want %v", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestWithCompressLocalSnapshotsWriteSlots(t *testing.T) {
-	svcOff := NewService("pod", "/bin/fc", false, 100, nil, nil, "boot", nil, WithCompressLocalSnapshots(fc.CodecNone))
+func TestWithCompressMemorySnapshotsWriteSlots(t *testing.T) {
+	svcOff := NewService("pod", "/bin/fc", false, 100, nil, nil, "boot", nil, WithCompressMemorySnapshots(fc.CodecNone))
 	if cap(svcOff.snapshotWrites) != snapshotWriteSlots {
 		t.Fatalf("uncompressed snapshotWrites cap = %d, want %d", cap(svcOff.snapshotWrites), snapshotWriteSlots)
 	}
-	svcOn := NewService("pod", "/bin/fc", false, 100, nil, nil, "boot", nil, WithCompressLocalSnapshots(fc.CodecZstdRaw))
+	svcOn := NewService("pod", "/bin/fc", false, 100, nil, nil, "boot", nil, WithCompressMemorySnapshots(fc.CodecZstdRaw))
 	if cap(svcOn.snapshotWrites) != compressedSnapshotWriteSlots {
 		t.Fatalf("compressed snapshotWrites cap = %d, want %d", cap(svcOn.snapshotWrites), compressedSnapshotWriteSlots)
 	}
@@ -113,7 +129,7 @@ func TestPrepareRestoreMemoryCleanupAndSymlinkRejection(t *testing.T) {
 			RootDir:       filepath.Join(root, "actor"),
 			CheckpointDir: checkpointDir,
 		}
-		if _, _, err := prepareRestoreMemory(context.Background(), dirs, restoreDir); err == nil {
+		if _, _, err := prepareRestoreMemory(context.Background(), dirs, restoreDir, 0); err == nil {
 			t.Fatal("expected error decompressing corrupt snapshot")
 		}
 		memDir := restoreMemDir(dirs.GetRootDir(), dirs.GetCheckpointDir())
@@ -150,8 +166,37 @@ func TestPrepareRestoreMemoryCleanupAndSymlinkRejection(t *testing.T) {
 			RootDir:       filepath.Join(root, "actor"),
 			CheckpointDir: filepath.Join(root, "actor", "checkpoint"),
 		}
-		if _, _, err := prepareRestoreMemory(context.Background(), dirs, restoreDir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		if _, _, err := prepareRestoreMemory(context.Background(), dirs, restoreDir, 0); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("prepareRestoreMemory = %v, want non-regular file error", err)
+		}
+		// restoreMemoryRangesSize must also ignore symlinked memory-ranges and fall back safely.
+		if err := os.Symlink(rawSrc, filepath.Join(restoreDir, memoryRangesFile)); err != nil {
+			t.Fatal(err)
+		}
+		if got := restoreMemoryRangesSize(context.Background(), restoreDir, 64<<20); got != 64<<20 {
+			t.Fatalf("restoreMemoryRangesSize(symlink) = %d, want fallback %d", got, 64<<20)
+		}
+	})
+
+	t.Run("rejects_cmem_exceeding_actor_memory_limit", func(t *testing.T) {
+		root := t.TempDir()
+		restoreDir := filepath.Join(root, "restore")
+		if err := os.MkdirAll(restoreDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rawSrc := filepath.Join(root, "big.raw")
+		if err := os.WriteFile(rawSrc, bytes.Repeat([]byte{0x44}, 64*1024), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fc.CompressSparseMemory(context.Background(), rawSrc, filepath.Join(restoreDir, memoryRangesCompressedFile), fc.CodecZstd); err != nil {
+			t.Fatal(err)
+		}
+		dirs := &ateworkerpb.ActorDirs{
+			RootDir:       filepath.Join(root, "actor"),
+			CheckpointDir: filepath.Join(root, "actor", "checkpoint"),
+		}
+		if _, _, err := prepareRestoreMemory(context.Background(), dirs, restoreDir, 16*1024); err == nil || !strings.Contains(err.Error(), "exceeds actor limit") {
+			t.Fatalf("prepareRestoreMemory(over limit) = %v, want actor limit error", err)
 		}
 	})
 
@@ -176,7 +221,7 @@ func TestPrepareRestoreMemoryCleanupAndSymlinkRejection(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(staleDir, memoryRangesFile), []byte("stale"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		gotPath, gotDir, err := prepareRestoreMemory(context.Background(), dirs, restoreDir)
+		gotPath, gotDir, err := prepareRestoreMemory(context.Background(), dirs, restoreDir, 0)
 		if err != nil || gotPath != rawPath || gotDir != "" {
 			t.Fatalf("prepareRestoreMemory = (%q, %q, %v), want (%q, \"\", nil)", gotPath, gotDir, err, rawPath)
 		}
@@ -184,4 +229,44 @@ func TestPrepareRestoreMemoryCleanupAndSymlinkRejection(t *testing.T) {
 			t.Fatalf("expected stale %q to be removed on uncompressed restore, stat err=%v", staleDir, err)
 		}
 	})
+
+	t.Run("compress_snapshot_memory_cleans_raw_on_error", func(t *testing.T) {
+		dir := t.TempDir()
+		rawPath := filepath.Join(dir, memoryRangesFile)
+		if err := os.WriteFile(rawPath, bytes.Repeat([]byte{0x55}, 4096), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := compressSnapshotMemory(context.Background(), dir, fc.CompressCodec(99)); err == nil {
+			t.Fatal("expected error for unknown codec")
+		}
+		if _, err := os.Stat(rawPath); !os.IsNotExist(err) {
+			t.Fatalf("expected raw %q to be removed on compression error, stat err=%v", rawPath, err)
+		}
+	})
+}
+
+func TestRecordCompletedCheckpointCompressedCapability(t *testing.T) {
+	svc := NewService("pod", "/bin/fc", false, 100, nil, actorlog.NewActorLogger(io.Discard, false), "boot", nil, WithCompressMemorySnapshots(fc.CodecZstd))
+	attr := resources.ActorAttribution{UID: "actor-1"}
+
+	ckptRaw := t.TempDir()
+	respRaw := svc.recordCompletedCheckpoint(
+		context.Background(), attr, nil, ckptRaw,
+		ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		[]string{vmStateFile, memoryRangesFile}, nil,
+	)
+	if len(respRaw.GetCapabilities().GetRequired()) != 0 {
+		t.Fatalf("uncompressed checkpoint capabilities = %v, want empty", respRaw.GetCapabilities().GetRequired())
+	}
+
+	ckptComp := t.TempDir()
+	respComp := svc.recordCompletedCheckpoint(
+		context.Background(), attr, nil, ckptComp,
+		ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		[]string{vmStateFile, memoryRangesCompressedFile}, nil,
+	)
+	gotCaps := respComp.GetCapabilities().GetRequired()
+	if !slices.Contains(gotCaps, capFirecrackerCompressedMemory) {
+		t.Fatalf("compressed checkpoint capabilities = %v, want %q", gotCaps, capFirecrackerCompressedMemory)
+	}
 }

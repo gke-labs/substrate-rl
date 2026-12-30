@@ -109,7 +109,7 @@ func TestCompressDecompressSparseMemory(t *testing.T) {
 				t.Fatalf("ReadCompressedLogicalSize = %d, %v; want %d", gotLogical, err, totalSize)
 			}
 
-			decSize, err := DecompressSparseMemory(context.Background(), cmem, dst)
+			decSize, err := DecompressSparseMemory(context.Background(), cmem, dst, totalSize)
 			if err != nil {
 				t.Fatalf("DecompressSparseMemory: %v", err)
 			}
@@ -165,7 +165,7 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		if _, err := ReadCompressedLogicalSize(cmemLink); err == nil {
 			t.Fatal("expected symlink error from ReadCompressedLogicalSize")
 		}
-		if _, err := DecompressSparseMemory(context.Background(), cmemLink, filepath.Join(dir, "out.raw")); err == nil {
+		if _, err := DecompressSparseMemory(context.Background(), cmemLink, filepath.Join(dir, "out.raw"), 0); err == nil {
 			t.Fatal("expected symlink error from DecompressSparseMemory")
 		}
 	})
@@ -182,7 +182,7 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 			{name: "excessive_logical_size", mutate: func(h *[sparseMemHeaderBytesV2]byte) {
 				binary.LittleEndian.PutUint64(h[16:24], uint64(maxCompressedLogicalSize)+1)
 			}},
-			{name: "excessive_chunks", mutate: func(h *[sparseMemHeaderBytesV2]byte) { binary.LittleEndian.PutUint32(h[24:28], 65) }},
+			{name: "excessive_chunks", mutate: func(h *[sparseMemHeaderBytesV2]byte) { binary.LittleEndian.PutUint32(h[24:28], maxCompressedChunks+1) }},
 			{name: "chunks_with_zero_size", mutate: func(h *[sparseMemHeaderBytesV2]byte) {
 				binary.LittleEndian.PutUint64(h[16:24], 0)
 				binary.LittleEndian.PutUint32(h[24:28], 1)
@@ -248,7 +248,7 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		if err := os.WriteFile(cmem, file.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), cmem, dst); err == nil {
+		if _, err := DecompressSparseMemory(context.Background(), cmem, dst, 0); err == nil {
 			t.Fatal("expected decompression bomb error when total written bytes exceed logical size")
 		}
 		if _, err := os.Stat(dst); !os.IsNotExist(err) {
@@ -302,7 +302,7 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		if err := os.WriteFile(overlapPath, overlap.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), overlapPath, filepath.Join(dir, "overlap.out")); err == nil {
+		if _, err := DecompressSparseMemory(context.Background(), overlapPath, filepath.Join(dir, "overlap.out"), 0); err == nil {
 			t.Fatal("expected error on overlapping chunk offsets")
 		}
 
@@ -324,7 +324,7 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		if err := os.WriteFile(crossPath, crossBomb.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), crossPath, filepath.Join(dir, "cross.out")); err == nil {
+		if _, err := DecompressSparseMemory(context.Background(), crossPath, filepath.Join(dir, "cross.out"), 0); err == nil {
 			t.Fatal("expected error on cross-chunk decompression bomb")
 		}
 
@@ -342,8 +342,183 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		if err := os.WriteFile(trailPath, trailFile.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), trailPath, filepath.Join(dir, "trail.out")); err == nil {
+		if _, err := DecompressSparseMemory(context.Background(), trailPath, filepath.Join(dir, "trail.out"), 0); err == nil {
 			t.Fatal("expected error on trailing data after sentinel")
+		}
+
+		// 4. Flipped zstd CRC byte at end of valid compressed chunk.
+		cCRC := append([]byte(nil), c1...)
+		cCRC[len(cCRC)-1] ^= 0xff
+		var crcFile bytes.Buffer
+		binary.LittleEndian.PutUint64(hdr[16:24], 8192)
+		binary.LittleEndian.PutUint32(hdr[24:28], 1)
+		crcFile.Write(hdr[:])
+		binary.LittleEndian.PutUint64(tbl[0:8], uint64(sparseMemHeaderBytesV2+16))
+		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(cCRC)))
+		crcFile.Write(tbl[:])
+		crcFile.Write(cCRC)
+		crcPath := filepath.Join(dir, "badcrc.cmem")
+		if err := os.WriteFile(crcPath, crcFile.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecompressSparseMemory(context.Background(), crcPath, filepath.Join(dir, "badcrc.out"), 0); err == nil {
+			t.Fatal("expected error on flipped zstd CRC byte")
+		}
+
+		// 5. Gap between chunks and trailing bytes after last chunk.
+		var gapFile bytes.Buffer
+		binary.LittleEndian.PutUint64(hdr[16:24], 8192)
+		binary.LittleEndian.PutUint32(hdr[24:28], 1)
+		gapFile.Write(hdr[:])
+		binary.LittleEndian.PutUint64(tbl[0:8], uint64(sparseMemHeaderBytesV2+16+4))
+		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(c1)))
+		gapFile.Write(tbl[:])
+		gapFile.Write([]byte{0, 0, 0, 0})
+		gapFile.Write(c1)
+		gapPath := filepath.Join(dir, "gap.cmem")
+		if err := os.WriteFile(gapPath, gapFile.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecompressSparseMemory(context.Background(), gapPath, filepath.Join(dir, "gap.out"), 0); err == nil {
+			t.Fatal("expected error on gap before first chunk")
+		}
+
+		var tailFile bytes.Buffer
+		tailFile.Write(hdr[:])
+		binary.LittleEndian.PutUint64(tbl[0:8], uint64(sparseMemHeaderBytesV2+16))
+		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(c1)))
+		tailFile.Write(tbl[:])
+		tailFile.Write(c1)
+		tailFile.Write([]byte("junk"))
+		tailPath := filepath.Join(dir, "tail.cmem")
+		if err := os.WriteFile(tailPath, tailFile.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecompressSparseMemory(context.Background(), tailPath, filepath.Join(dir, "tail.out"), 0); err == nil {
+			t.Fatal("expected error on trailing bytes after last chunk")
+		}
+
+		// 6. Overlapping decoded extents within a single chunk.
+		var ovChunkBuf bytes.Buffer
+		zwOv, err := zstd.NewWriter(&ovChunkBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var eh [16]byte
+		for _, off := range []uint64{0, 2048} {
+			binary.LittleEndian.PutUint64(eh[0:8], off)
+			binary.LittleEndian.PutUint64(eh[8:16], 4096)
+			_, _ = zwOv.Write(eh[:])
+			_, _ = zwOv.Write(bytes.Repeat([]byte{0xcc}, 4096))
+		}
+		binary.LittleEndian.PutUint64(eh[0:8], sparseMemEndSentinel)
+		_, _ = zwOv.Write(eh[0:8])
+		if err := zwOv.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var ovFile bytes.Buffer
+		binary.LittleEndian.PutUint64(hdr[16:24], 16384)
+		binary.LittleEndian.PutUint32(hdr[24:28], 1)
+		ovFile.Write(hdr[:])
+		binary.LittleEndian.PutUint64(tbl[0:8], uint64(sparseMemHeaderBytesV2+16))
+		binary.LittleEndian.PutUint64(tbl[8:16], uint64(ovChunkBuf.Len()))
+		ovFile.Write(tbl[:])
+		ovFile.Write(ovChunkBuf.Bytes())
+		ovPath := filepath.Join(dir, "ovext.cmem")
+		if err := os.WriteFile(ovPath, ovFile.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecompressSparseMemory(context.Background(), ovPath, filepath.Join(dir, "ovext.out"), 0); err == nil {
+			t.Fatal("expected error on overlapping decoded extents")
+		}
+	})
+
+	t.Run("zero_chunk_empty_and_all_zero_roundtrip", func(t *testing.T) {
+		for _, sz := range []int64{0, 64 * 1024} {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "zero.raw")
+			f, err := os.Create(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Truncate(sz); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cmem := filepath.Join(dir, "zero.cmem")
+			stats, err := CompressSparseMemory(context.Background(), src, cmem, CodecZstd)
+			if err != nil {
+				t.Fatalf("CompressSparseMemory(size=%d): %v", sz, err)
+			}
+			if stats.LogicalBytes != sz || stats.PopulatedBytes != 0 {
+				t.Fatalf("stats(size=%d) = %+v", sz, stats)
+			}
+			dst := filepath.Join(dir, "zero.out")
+			gotSize, err := DecompressSparseMemory(context.Background(), cmem, dst, sz)
+			if err != nil || gotSize != sz {
+				t.Fatalf("DecompressSparseMemory(size=%d) = (%d, %v)", sz, gotSize, err)
+			}
+		}
+	})
+
+	t.Run("multi_chunk_streaming_exceeds_8MiB_and_respects_maxLogicalBytes", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "multi.raw")
+		const total = int64(20 << 20) // 20 MiB -> 3 fixed 8 MiB chunks
+		data := make([]byte, total)
+		for i := range data {
+			data[i] = byte((i*31 + i/4096) & 0xff)
+		}
+		if err := os.WriteFile(src, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmem := filepath.Join(dir, "multi.cmem")
+		stats, err := CompressSparseMemory(context.Background(), src, cmem, CodecZstdRaw)
+		if err != nil {
+			t.Fatalf("CompressSparseMemory(20MiB): %v", err)
+		}
+		if stats.LogicalBytes != total {
+			t.Fatalf("LogicalBytes = %d, want %d", stats.LogicalBytes, total)
+		}
+		if _, err := DecompressSparseMemory(context.Background(), cmem, filepath.Join(dir, "small.out"), 1<<20); err == nil {
+			t.Fatal("expected maxLogicalBytes rejection")
+		}
+		dst := filepath.Join(dir, "multi.out")
+		if _, err := DecompressSparseMemory(context.Background(), cmem, dst, total); err != nil {
+			t.Fatalf("DecompressSparseMemory(20MiB): %v", err)
+		}
+		got, err := os.ReadFile(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, data) {
+			t.Fatal("20 MiB multi-chunk round-trip mismatch")
+		}
+	})
+
+	t.Run("rejects_unknown_codec_and_fifo", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "src.raw")
+		if err := os.WriteFile(src, bytes.Repeat([]byte{1}, 4096), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CompressSparseMemory(context.Background(), src, filepath.Join(dir, "u.cmem"), CompressCodec(99)); err == nil {
+			t.Fatal("expected error for unknown codec")
+		}
+		fifo := filepath.Join(dir, "pipe")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Skipf("mkfifo unavailable: %v", err)
+		}
+		if _, err := ReadCompressedLogicalSize(fifo); err == nil {
+			t.Fatal("expected FIFO error from ReadCompressedLogicalSize")
+		}
+		if _, err := CompressSparseMemory(context.Background(), fifo, filepath.Join(dir, "f.cmem"), CodecZstd); err == nil {
+			t.Fatal("expected FIFO error from CompressSparseMemory")
+		}
+		if _, err := DecompressSparseMemory(context.Background(), fifo, filepath.Join(dir, "f.out"), 0); err == nil {
+			t.Fatal("expected FIFO error from DecompressSparseMemory")
 		}
 	})
 
@@ -353,10 +528,17 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		if err := os.WriteFile(src, bytes.Repeat([]byte{1}, 8192), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		cmem := filepath.Join(dir, "valid.cmem")
+		if _, err := CompressSparseMemory(context.Background(), src, cmem, CodecZstdRaw); err != nil {
+			t.Fatal(err)
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		if _, err := CompressSparseMemory(ctx, src, filepath.Join(dir, "out.cmem"), CodecZstdRaw); err == nil {
-			t.Fatal("expected context cancellation error")
+			t.Fatal("expected compress context cancellation error")
+		}
+		if _, err := DecompressSparseMemory(ctx, cmem, filepath.Join(dir, "out.raw"), 0); err == nil {
+			t.Fatal("expected decompress context cancellation error")
 		}
 	})
 }

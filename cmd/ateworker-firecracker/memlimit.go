@@ -118,15 +118,22 @@ func restoreMemoryRangesSize(ctx context.Context, restoreDir string, fallbackByt
 	}
 	if restoreDir != "" {
 		memPath := filepath.Join(restoreDir, memoryRangesFile)
-		if fi, err := os.Stat(memPath); err == nil && fi.Size() > 0 {
+		fi, err := os.Lstat(memPath)
+		if err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
 			return min(fi.Size(), fallbackBytes)
+		}
+		cmemPath := filepath.Join(restoreDir, memoryRangesCompressedFile)
+		logicalSize, cerr := fc.ReadCompressedLogicalSize(cmemPath)
+		if cerr == nil && logicalSize > 0 {
+			return min(logicalSize, fallbackBytes)
+		}
+		if err == nil {
+			slog.WarnContext(ctx, "Restore memory-ranges is non-regular or empty; using guest RAM size for shmem allowance",
+				slog.String("path", memPath), slog.String("mode", fi.Mode().String()), slog.Int64("size", fi.Size()))
 		} else {
-			cmemPath := filepath.Join(restoreDir, memoryRangesCompressedFile)
-			if logicalSize, cerr := fc.ReadCompressedLogicalSize(cmemPath); cerr == nil && logicalSize > 0 {
-				return min(logicalSize, fallbackBytes)
-			}
-			slog.WarnContext(ctx, "Failed to stat restore memory-ranges; using guest RAM size for shmem allowance",
-				slog.String("path", memPath), slog.Any("err", err))
+			slog.WarnContext(ctx, "Failed to read restore memory-ranges or compressed snapshot header; using guest RAM size for shmem allowance",
+				slog.String("memPath", memPath), slog.Any("memErr", err),
+				slog.String("cmemPath", cmemPath), slog.Any("cmemErr", cerr))
 		}
 	}
 	return fallbackBytes

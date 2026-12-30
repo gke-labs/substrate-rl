@@ -267,6 +267,7 @@ func compressSnapshotMemory(ctx context.Context, checkpointDir string, codec fc.
 	rawPath := filepath.Join(checkpointDir, memoryRangesFile)
 	cmemPath := filepath.Join(checkpointDir, memoryRangesCompressedFile)
 	if _, err := fc.CompressSparseMemory(ctx, rawPath, cmemPath, codec); err != nil {
+		_ = os.Remove(rawPath)
 		return fmt.Errorf("compressing %s: %w", memoryRangesFile, err)
 	}
 	if err := os.Remove(rawPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -331,9 +332,10 @@ func finalizeSnapshotFiles(ctx context.Context, stage, checkpointDir string, ful
 			return nil
 		}
 	}
-	// When userspace compression follows, CompressSparseMemory skips all-zero 4 KiB
-	// pages on the fly so an extra PunchZeroPages pass is unnecessary.
-	if !willCompress && (full || !merge) {
+	// Keep sparsifyInPlace on full snapshots (SnapshotFull retries) to release
+	// all-zero tmpfs pages before compression; for non-full non-merge snapshots
+	// that will be compressed, CompressSparseMemory skips all-zero pages on the fly.
+	if full || (!willCompress && !merge) {
 		return sparsifyInPlace(ctx, filepath.Join(checkpointDir, memoryRangesFile))
 	}
 	return nil

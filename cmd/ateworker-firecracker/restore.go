@@ -142,7 +142,7 @@ func checkFirecrackerSnapshot(restoreDir string) error {
 	return apierror.FailedPrecondition("snapshot in %q is not a Firecracker snapshot (missing %s or %s)", restoreDir, memoryRangesFile, memoryRangesCompressedFile)
 }
 
-func prepareRestoreMemory(ctx context.Context, actorDirs *ateworkerpb.ActorDirs, restoreDir string) (memBackendPath, decompressedDir string, err error) {
+func prepareRestoreMemory(ctx context.Context, actorDirs *ateworkerpb.ActorDirs, restoreDir string, maxLogicalBytes int64) (memBackendPath, decompressedDir string, err error) {
 	memDir := restoreMemDir(actorDirs.GetRootDir(), actorDirs.GetCheckpointDir())
 	rawPath := filepath.Join(restoreDir, memoryRangesFile)
 	if info, serr := os.Lstat(rawPath); serr == nil && info.Mode().IsRegular() {
@@ -169,7 +169,7 @@ func prepareRestoreMemory(ctx context.Context, actorDirs *ateworkerpb.ActorDirs,
 		return "", "", fmt.Errorf("creating restore memory dir %q: %w", memDir, err)
 	}
 	dstPath := filepath.Join(memDir, memoryRangesFile)
-	if _, err := fc.DecompressSparseMemory(ctx, cmemPath, dstPath); err != nil {
+	if _, err := fc.DecompressSparseMemory(ctx, cmemPath, dstPath, maxLogicalBytes); err != nil {
 		_ = os.RemoveAll(memDir)
 		return "", "", fmt.Errorf("decompressing %s: %w", memoryRangesCompressedFile, err)
 	}
@@ -281,10 +281,12 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 	}
 	defer leaf.Close()
 
-	memBackendPath, restoreMemDirPath, err := prepareRestoreMemory(ctx, p.actorDirs, restoreDir)
+	tMemStart := time.Now()
+	memBackendPath, restoreMemDirPath, err := prepareRestoreMemory(ctx, p.actorDirs, restoreDir, p.size.MemoryBytes)
 	if err != nil {
 		return err
 	}
+	tMem := time.Now()
 	var decompressedMemPath string
 	if restoreMemDirPath != "" {
 		decompressedMemPath = memBackendPath
@@ -328,7 +330,8 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 			{Name: phasePrep, D: tPrep.Sub(tStart)},
 			{Name: phaseBundles, D: tBundles.Sub(tPrep)},
 			{Name: phaseUpperJoin, D: tDisks.Sub(tBundles)},
-			{Name: phaseTap, D: tTap.Sub(tDisks)},
+			{Name: phaseDecompress, D: tMem.Sub(tMemStart)},
+			{Name: phaseTap, D: tTap.Sub(tMem)},
 			{Name: phaseVMMLaunch, D: tLaunch.Sub(tTap)},
 			{Name: phaseVMRestore, D: tVMRestore.Sub(tLaunch)},
 			{Name: phaseResume, D: tResume.Sub(tVMRestore)},
