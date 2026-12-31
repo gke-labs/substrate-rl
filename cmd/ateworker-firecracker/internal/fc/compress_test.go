@@ -20,13 +20,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
 )
+
+func stampHeaderV2(hdr *[sparseMemHeaderBytesV2]byte, table []byte) {
+	binary.LittleEndian.PutUint32(hdr[28:32], crc32.Checksum(hdr[0:sparseMemHeaderBodyBytes], crc32cTable))
+	if len(table) > 0 {
+		binary.LittleEndian.PutUint32(hdr[32:36], crc32.Checksum(table, crc32cTable))
+	} else {
+		binary.LittleEndian.PutUint32(hdr[32:36], 0)
+	}
+}
 
 func TestParseCompressCodec(t *testing.T) {
 	tests := []struct {
@@ -197,7 +210,8 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 				binary.LittleEndian.PutUint64(hdr[16:24], 4096)
 				binary.LittleEndian.PutUint32(hdr[24:28], 0)
 				tc.mutate(&hdr)
-				if _, _, _, err := parseCompressedHeaderV2(bytes.NewReader(hdr[:])); err == nil {
+				stampHeaderV2(&hdr, nil)
+				if _, _, _, _, err := parseCompressedHeaderV2(bytes.NewReader(hdr[:])); err == nil {
 					t.Fatalf("expected error for %s", tc.name)
 				}
 			})
@@ -237,19 +251,20 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		hdr[12] = uint8(CodecZstd)
 		binary.LittleEndian.PutUint64(hdr[16:24], totalSize)
 		binary.LittleEndian.PutUint32(hdr[24:28], 1)
-		file.Write(hdr[:])
 
 		var tbl [16]byte
 		binary.LittleEndian.PutUint64(tbl[0:8], sparseMemHeaderBytesV2+16)
 		binary.LittleEndian.PutUint64(tbl[8:16], uint64(chunkBuf.Len()))
+		stampHeaderV2(&hdr, tbl[:])
+		file.Write(hdr[:])
 		file.Write(tbl[:])
 		file.Write(chunkBuf.Bytes())
 
 		if err := os.WriteFile(cmem, file.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), cmem, dst, 0); err == nil {
-			t.Fatal("expected decompression bomb error when total written bytes exceed logical size")
+		if _, err := DecompressSparseMemory(context.Background(), cmem, dst, 0); err == nil || strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("expected decompression bomb error (not checksum), got %v", err)
 		}
 		if _, err := os.Stat(dst); !os.IsNotExist(err) {
 			t.Fatalf("expected no output file after failed decompression, stat err=%v", err)
@@ -289,21 +304,24 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		hdr[12] = uint8(CodecZstd)
 		binary.LittleEndian.PutUint64(hdr[16:24], 8192)
 		binary.LittleEndian.PutUint32(hdr[24:28], 2)
-		overlap.Write(hdr[:])
 		var tbl [16]byte
+		var tblAll bytes.Buffer
 		dataStart := uint64(sparseMemHeaderBytesV2 + 2*16)
 		for range 2 {
 			binary.LittleEndian.PutUint64(tbl[0:8], dataStart)
 			binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(c1)))
-			overlap.Write(tbl[:])
+			tblAll.Write(tbl[:])
 		}
+		stampHeaderV2(&hdr, tblAll.Bytes())
+		overlap.Write(hdr[:])
+		overlap.Write(tblAll.Bytes())
 		overlap.Write(c1)
 		overlapPath := filepath.Join(dir, "overlap.cmem")
 		if err := os.WriteFile(overlapPath, overlap.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), overlapPath, filepath.Join(dir, "overlap.out"), 0); err == nil {
-			t.Fatal("expected error on overlapping chunk offsets")
+		if _, err := DecompressSparseMemory(context.Background(), overlapPath, filepath.Join(dir, "overlap.out"), 0); err == nil || strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("expected overlapping chunk offset error, got %v", err)
 		}
 
 		// 2. Non-overlapping chunks whose combined written bytes exceed totalSize (4096+4096 > 6144).
@@ -311,21 +329,24 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		var crossBomb bytes.Buffer
 		binary.LittleEndian.PutUint64(hdr[16:24], 6144)
 		binary.LittleEndian.PutUint32(hdr[24:28], 2)
-		crossBomb.Write(hdr[:])
+		tblAll.Reset()
 		binary.LittleEndian.PutUint64(tbl[0:8], dataStart)
 		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(c1)))
-		crossBomb.Write(tbl[:])
+		tblAll.Write(tbl[:])
 		binary.LittleEndian.PutUint64(tbl[0:8], dataStart+uint64(len(c1)))
 		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(c2)))
-		crossBomb.Write(tbl[:])
+		tblAll.Write(tbl[:])
+		stampHeaderV2(&hdr, tblAll.Bytes())
+		crossBomb.Write(hdr[:])
+		crossBomb.Write(tblAll.Bytes())
 		crossBomb.Write(c1)
 		crossBomb.Write(c2)
 		crossPath := filepath.Join(dir, "cross.cmem")
 		if err := os.WriteFile(crossPath, crossBomb.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), crossPath, filepath.Join(dir, "cross.out"), 0); err == nil {
-			t.Fatal("expected error on cross-chunk decompression bomb")
+		if _, err := DecompressSparseMemory(context.Background(), crossPath, filepath.Join(dir, "cross.out"), 0); err == nil || strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("expected cross-chunk decompression bomb error, got %v", err)
 		}
 
 		// 3. Trailing payload after end sentinel.
@@ -333,17 +354,18 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		var trailFile bytes.Buffer
 		binary.LittleEndian.PutUint64(hdr[16:24], 8192)
 		binary.LittleEndian.PutUint32(hdr[24:28], 1)
-		trailFile.Write(hdr[:])
 		binary.LittleEndian.PutUint64(tbl[0:8], uint64(sparseMemHeaderBytesV2+16))
 		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(cTrail)))
+		stampHeaderV2(&hdr, tbl[:])
+		trailFile.Write(hdr[:])
 		trailFile.Write(tbl[:])
 		trailFile.Write(cTrail)
 		trailPath := filepath.Join(dir, "trail.cmem")
 		if err := os.WriteFile(trailPath, trailFile.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), trailPath, filepath.Join(dir, "trail.out"), 0); err == nil {
-			t.Fatal("expected error on trailing data after sentinel")
+		if _, err := DecompressSparseMemory(context.Background(), trailPath, filepath.Join(dir, "trail.out"), 0); err == nil || strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("expected trailing data after sentinel error, got %v", err)
 		}
 
 		// 4. Flipped zstd CRC byte at end of valid compressed chunk.
@@ -352,26 +374,28 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		var crcFile bytes.Buffer
 		binary.LittleEndian.PutUint64(hdr[16:24], 8192)
 		binary.LittleEndian.PutUint32(hdr[24:28], 1)
-		crcFile.Write(hdr[:])
 		binary.LittleEndian.PutUint64(tbl[0:8], uint64(sparseMemHeaderBytesV2+16))
 		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(cCRC)))
+		stampHeaderV2(&hdr, tbl[:])
+		crcFile.Write(hdr[:])
 		crcFile.Write(tbl[:])
 		crcFile.Write(cCRC)
 		crcPath := filepath.Join(dir, "badcrc.cmem")
 		if err := os.WriteFile(crcPath, crcFile.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), crcPath, filepath.Join(dir, "badcrc.out"), 0); err == nil {
-			t.Fatal("expected error on flipped zstd CRC byte")
+		if _, err := DecompressSparseMemory(context.Background(), crcPath, filepath.Join(dir, "badcrc.out"), 0); err == nil || strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("expected flipped zstd CRC byte error, got %v", err)
 		}
 
 		// 5. Gap between chunks and trailing bytes after last chunk.
 		var gapFile bytes.Buffer
 		binary.LittleEndian.PutUint64(hdr[16:24], 8192)
 		binary.LittleEndian.PutUint32(hdr[24:28], 1)
-		gapFile.Write(hdr[:])
 		binary.LittleEndian.PutUint64(tbl[0:8], uint64(sparseMemHeaderBytesV2+16+4))
 		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(c1)))
+		stampHeaderV2(&hdr, tbl[:])
+		gapFile.Write(hdr[:])
 		gapFile.Write(tbl[:])
 		gapFile.Write([]byte{0, 0, 0, 0})
 		gapFile.Write(c1)
@@ -379,14 +403,15 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		if err := os.WriteFile(gapPath, gapFile.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), gapPath, filepath.Join(dir, "gap.out"), 0); err == nil {
-			t.Fatal("expected error on gap before first chunk")
+		if _, err := DecompressSparseMemory(context.Background(), gapPath, filepath.Join(dir, "gap.out"), 0); err == nil || strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("expected gap before first chunk error, got %v", err)
 		}
 
 		var tailFile bytes.Buffer
-		tailFile.Write(hdr[:])
 		binary.LittleEndian.PutUint64(tbl[0:8], uint64(sparseMemHeaderBytesV2+16))
 		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(c1)))
+		stampHeaderV2(&hdr, tbl[:])
+		tailFile.Write(hdr[:])
 		tailFile.Write(tbl[:])
 		tailFile.Write(c1)
 		tailFile.Write([]byte("junk"))
@@ -394,8 +419,8 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		if err := os.WriteFile(tailPath, tailFile.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), tailPath, filepath.Join(dir, "tail.out"), 0); err == nil {
-			t.Fatal("expected error on trailing bytes after last chunk")
+		if _, err := DecompressSparseMemory(context.Background(), tailPath, filepath.Join(dir, "tail.out"), 0); err == nil || strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("expected trailing bytes after last chunk error, got %v", err)
 		}
 
 		// 6. Overlapping decoded extents within a single chunk.
@@ -419,31 +444,35 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		var ovFile bytes.Buffer
 		binary.LittleEndian.PutUint64(hdr[16:24], 16384)
 		binary.LittleEndian.PutUint32(hdr[24:28], 1)
-		ovFile.Write(hdr[:])
 		binary.LittleEndian.PutUint64(tbl[0:8], uint64(sparseMemHeaderBytesV2+16))
 		binary.LittleEndian.PutUint64(tbl[8:16], uint64(ovChunkBuf.Len()))
+		stampHeaderV2(&hdr, tbl[:])
+		ovFile.Write(hdr[:])
 		ovFile.Write(tbl[:])
 		ovFile.Write(ovChunkBuf.Bytes())
 		ovPath := filepath.Join(dir, "ovext.cmem")
 		if err := os.WriteFile(ovPath, ovFile.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecompressSparseMemory(context.Background(), ovPath, filepath.Join(dir, "ovext.out"), 0); err == nil {
-			t.Fatal("expected error on overlapping decoded extents")
+		if _, err := DecompressSparseMemory(context.Background(), ovPath, filepath.Join(dir, "ovext.out"), 0); err == nil || strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("expected overlapping decoded extents error, got %v", err)
 		}
 
 		// 7. Cross-chunk overlapping logical ranges where combined bytes <= totalSize.
 		var crossOvFile bytes.Buffer
 		binary.LittleEndian.PutUint64(hdr[16:24], 16384)
 		binary.LittleEndian.PutUint32(hdr[24:28], 2)
-		crossOvFile.Write(hdr[:])
+		tblAll.Reset()
 		cStart := uint64(sparseMemHeaderBytesV2 + 2*16)
 		binary.LittleEndian.PutUint64(tbl[0:8], cStart)
 		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(c1)))
-		crossOvFile.Write(tbl[:])
+		tblAll.Write(tbl[:])
 		binary.LittleEndian.PutUint64(tbl[0:8], cStart+uint64(len(c1)))
 		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(c2)))
-		crossOvFile.Write(tbl[:])
+		tblAll.Write(tbl[:])
+		stampHeaderV2(&hdr, tblAll.Bytes())
+		crossOvFile.Write(hdr[:])
+		crossOvFile.Write(tblAll.Bytes())
 		crossOvFile.Write(c1)
 		crossOvFile.Write(c2)
 		crossOvPath := filepath.Join(dir, "cross_ov.cmem")
@@ -451,8 +480,8 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 		crossOvOut := filepath.Join(dir, "cross_ov.out")
-		if _, err := DecompressSparseMemory(context.Background(), crossOvPath, crossOvOut, 0); err == nil {
-			t.Fatal("expected error on overlapping logical ranges across chunks")
+		if _, err := DecompressSparseMemory(context.Background(), crossOvPath, crossOvOut, 0); err == nil || !strings.Contains(err.Error(), "overlapping or out-of-order logical ranges") {
+			t.Fatalf("expected cross-chunk overlap error, got %v", err)
 		}
 		if _, err := os.Stat(crossOvOut); !os.IsNotExist(err) {
 			t.Fatalf("expected no output file after cross-chunk overlap error, stat err=%v", err)
@@ -583,6 +612,135 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		}
 		if _, err := DecompressSparseMemory(ctx, cmem, filepath.Join(dir, "out.raw"), 0); err == nil {
 			t.Fatal("expected decompress context cancellation error")
+		}
+	})
+
+	t.Run("header_and_table_crc32c_rejects_bit_flips", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "src.raw")
+		if err := os.WriteFile(src, bytes.Repeat([]byte{0x42}, 16*1024), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmem := filepath.Join(dir, "valid.cmem")
+		if _, err := CompressSparseMemory(context.Background(), src, cmem, CodecZstd); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(cmem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flipCases := []struct {
+			name   string
+			offset int
+			checkL bool // ReadCompressedLogicalSize catches header flips
+		}{
+			{name: "codec", offset: 12, checkL: true},
+			{name: "totalSize_lsb", offset: 16, checkL: true},
+			{name: "totalSize_msb", offset: 23, checkL: true},
+			{name: "numChunks", offset: 24, checkL: true},
+			{name: "headerCRC", offset: 28, checkL: true},
+			{name: "tableCRC", offset: 32, checkL: false},
+			{name: "chunkTable_offset", offset: sparseMemHeaderBytesV2, checkL: false},
+			{name: "chunkTable_length", offset: sparseMemHeaderBytesV2 + 8, checkL: false},
+		}
+		for _, tc := range flipCases {
+			t.Run(tc.name, func(t *testing.T) {
+				mut := append([]byte(nil), raw...)
+				mut[tc.offset] ^= 0x01
+				p := filepath.Join(dir, tc.name+".cmem")
+				if err := os.WriteFile(p, mut, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if tc.checkL {
+					if _, err := ReadCompressedLogicalSize(p); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+						t.Fatalf("ReadCompressedLogicalSize(%s) = %v, want checksum mismatch", tc.name, err)
+					}
+				}
+				if _, err := DecompressSparseMemory(context.Background(), p, filepath.Join(dir, tc.name+".out"), 0); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+					t.Fatalf("DecompressSparseMemory(%s) = %v, want checksum mismatch", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("coalesces_extents_past_cap_and_preserves_exact_bytes", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "frag.raw")
+		const pages = 32 // 16 non-zero pages alternating with 16 hole pages
+		f, err := os.Create(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(pages * sparseBlock); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < pages; i += 2 {
+			page := bytes.Repeat([]byte{byte(i + 1)}, sparseBlock)
+			if _, err := f.WriteAt(page, int64(i*sparseBlock)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		cmem := filepath.Join(dir, "frag.cmem")
+		stats, err := compressSparseMemoryInternal(context.Background(), src, cmem, CodecZstd, 4, nil)
+		if err != nil {
+			t.Fatalf("compressSparseMemoryInternal(maxExtents=4): %v", err)
+		}
+		if stats.PopulatedBytes != (pages/2)*sparseBlock {
+			t.Fatalf("PopulatedBytes = %d, want %d", stats.PopulatedBytes, (pages/2)*sparseBlock)
+		}
+		dst := filepath.Join(dir, "frag.out")
+		if _, err := DecompressSparseMemory(context.Background(), cmem, dst, pages*sparseBlock); err != nil {
+			t.Fatalf("DecompressSparseMemory: %v", err)
+		}
+		want, _ := os.ReadFile(src)
+		got, _ := os.ReadFile(dst)
+		if !bytes.Equal(got, want) {
+			t.Fatal("coalesced extent round-trip mismatch")
+		}
+	})
+
+	t.Run("write_error_not_masked_by_context_canceled_and_midflight_cancel", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "big.raw")
+		const total = int64(20 << 20) // 3 chunks
+		data := make([]byte, total)
+		for i := range data {
+			data[i] = byte((i*17 + i/4096) & 0xff)
+		}
+		if err := os.WriteFile(src, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dstErr := filepath.Join(dir, "enospc.cmem")
+		_, err := compressSparseMemoryInternal(context.Background(), src, dstErr, CodecZstdRaw, maxCompressedExtents, func(w io.Writer, idx int, p []byte) error {
+			if idx == 1 {
+				return syscall.ENOSPC
+			}
+			_, werr := w.Write(p)
+			return werr
+		})
+		if err == nil || !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("expected ENOSPC write error (not context.Canceled), got %v", err)
+		}
+		if matches, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(matches) != 0 {
+			t.Fatalf("leaked temp files after write error: %v", matches)
+		}
+
+		// Mid-flight cancellation during chunk write leaves zero temp files.
+		mctx, mcancel := context.WithCancel(context.Background())
+		dstCancel := filepath.Join(dir, "midcancel.cmem")
+		_, err = compressSparseMemoryInternal(mctx, src, dstCancel, CodecZstdRaw, maxCompressedExtents, func(w io.Writer, idx int, p []byte) error {
+			mcancel()
+			_, werr := w.Write(p)
+			return werr
+		})
+		if err == nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on mid-flight cancel, got %v", err)
+		}
+		if matches, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(matches) != 0 {
+			t.Fatalf("leaked temp files after mid-flight cancel: %v", matches)
 		}
 	})
 }

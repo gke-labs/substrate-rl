@@ -245,17 +245,40 @@ func TestPrepareRestoreMemoryCleanupAndSymlinkRejection(t *testing.T) {
 		}
 	})
 
-	t.Run("compress_snapshot_memory_cleans_raw_on_error", func(t *testing.T) {
+	t.Run("compress_snapshot_memory_keeps_raw_on_error_and_fails_on_cancel_or_missing_raw", func(t *testing.T) {
+		// 1. Non-canceled compression error keeps valid raw memory-ranges and removes any stale .cmem.
 		dir := t.TempDir()
 		rawPath := filepath.Join(dir, memoryRangesFile)
-		if err := os.WriteFile(rawPath, bytes.Repeat([]byte{0x55}, 4096), 0o600); err != nil {
+		cmemPath := filepath.Join(dir, memoryRangesCompressedFile)
+		rawData := bytes.Repeat([]byte{0x55}, 4096)
+		if err := os.WriteFile(rawPath, rawData, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := compressSnapshotMemory(context.Background(), dir, fc.CompressCodec(99)); err == nil {
-			t.Fatal("expected error for unknown codec")
+		if err := os.WriteFile(cmemPath, []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		if _, err := os.Stat(rawPath); !os.IsNotExist(err) {
-			t.Fatalf("expected raw %q to be removed on compression error, stat err=%v", rawPath, err)
+		if err := compressSnapshotMemory(context.Background(), dir, fc.CompressCodec(99)); err != nil {
+			t.Fatalf("expected nil fallback error with valid raw file, got %v", err)
+		}
+		gotRaw, err := os.ReadFile(rawPath)
+		if err != nil || !bytes.Equal(gotRaw, rawData) {
+			t.Fatalf("expected raw %q to remain intact, err=%v", rawPath, err)
+		}
+		if _, err := os.Stat(cmemPath); !os.IsNotExist(err) {
+			t.Fatalf("expected stale %q to be removed on fallback, stat err=%v", cmemPath, err)
+		}
+
+		// 2. Missing raw file returns an error (never falls back to success).
+		emptyDir := t.TempDir()
+		if err := compressSnapshotMemory(context.Background(), emptyDir, fc.CodecZstd); err == nil {
+			t.Fatal("expected error when raw memory-ranges is missing")
+		}
+
+		// 3. Canceled context returns context.Canceled.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := compressSnapshotMemory(ctx, dir, fc.CodecZstd); err != context.Canceled {
+			t.Fatalf("compressSnapshotMemory(canceled) = %v, want context.Canceled", err)
 		}
 	})
 }

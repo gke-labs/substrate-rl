@@ -267,8 +267,18 @@ func compressSnapshotMemory(ctx context.Context, checkpointDir string, codec fc.
 	rawPath := filepath.Join(checkpointDir, memoryRangesFile)
 	cmemPath := filepath.Join(checkpointDir, memoryRangesCompressedFile)
 	if _, err := fc.CompressSparseMemory(ctx, rawPath, cmemPath, codec); err != nil {
-		_ = os.Remove(rawPath)
-		return fmt.Errorf("compressing %s: %w", memoryRangesFile, err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Never report success if the raw memory-ranges file is absent or non-regular.
+		if fi, serr := os.Lstat(rawPath); serr != nil || !fi.Mode().IsRegular() {
+			return fmt.Errorf("compressing %s: %w", memoryRangesFile, err)
+		}
+		// Remove any stale .cmem so only the complete uncompressed memory-ranges remains.
+		_ = os.Remove(cmemPath)
+		slog.WarnContext(ctx, "Snapshot memory compression failed; keeping uncompressed memory-ranges",
+			slog.String("path", rawPath), slog.String("codec", codec.String()), slog.Any("err", err))
+		return nil
 	}
 	if err := os.Remove(rawPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("removing uncompressed %s: %w", memoryRangesFile, err)

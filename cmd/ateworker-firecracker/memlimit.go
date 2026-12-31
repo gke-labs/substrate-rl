@@ -34,11 +34,12 @@ const (
 	snapshotWriteHeadroom = 16 << 20
 	snapshotWriteSlots    = 8
 	// When compression is enabled, cap concurrent compressed writes to 2 and
-	// budget worst-case per-op heap (3 in-flight ~11 MiB chunk buffers + ~9 MiB
-	// extent/partition slices + read buffers + 2 zstd encoders <= 64 MiB/op)
-	// plus up to 4 concurrent decompressions (2 decoders * ~8.5 MiB <= 96 MiB).
+	// budget measured worst-case Go HeapInuse per write (96 MiB/op for 3 reused
+	// chunk buffers, extent/partition slices, read buffers, and 2 zstd encoders;
+	// measured 78-90 MiB/op on 1 GiB incompressible data) plus up to 4 concurrent
+	// decompressions (96 MiB total), on top of the 64 MiB worker base (352 MiB).
 	compressedSnapshotWriteSlots    = 2
-	compressedSnapshotWriteHeadroom = 64 << 20
+	compressedSnapshotWriteHeadroom = 96 << 20
 	compressedDecompressHeadroom    = 96 << 20
 	// Baseline Go worker memory reserve plus concurrent snapshot write headroom;
 	// per-actor Go/netns/VMM overhead scales via actorOverhead (4 MiB/actor).

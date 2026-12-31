@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -49,22 +50,25 @@ const (
 	sparseMemMagic = "ATEFCMEM"
 	// sparseMemVersionV2 is the initial in-repo parallel-chunked format version
 	// (numbered v2 to match ATESPRSE v2; there is no v1 in this repo).
-	sparseMemVersionV2       = uint32(2)
-	sparseMemHeaderBytesV2   = 28 // 8 magic + 4 ver + 1 codec + 3 reserved + 8 totalSize + 4 numChunks
+	sparseMemVersionV2 = uint32(2)
+	// 8 magic + 4 ver + 1 codec + 3 reserved + 8 totalSize + 4 numChunks + 4 headerCRC32C + 4 tableCRC32C.
+	sparseMemHeaderBytesV2   = 36
+	sparseMemHeaderBodyBytes = 28
 	sparseMemEndSentinel     = ^uint64(0)
 	maxCompressedLogicalSize = int64(1) << 40 // 1 TiB upper bound on restored logical file size
 	compressChunkBytes       = 8 << 20        // 8 MiB uncompressed input per chunk (matches parZstdChunk)
 	maxCompressedChunks      = 1 << 17        // 131,072 chunks (covers 1 TiB at 8 MiB/chunk)
-	maxCompressedExtents     = 1 << 18        // 262,144 SEEK_DATA extents cap (~9 MiB exts+partitions worst case)
+	maxCompressedExtents     = 1 << 18        // 262,144 SEEK_DATA extents before coalescing adjacent extents
 	compressReadChunkBytes   = 1 << 20        // 1 MiB read buffer per worker
 	compressIOBufBytes       = 256 << 10      // 256 KiB stream buffer
 	parallelWorkers          = 2              // 2-way parallel frame encode/decode
-	maxInFlightChunks        = 3              // 2 encoding + 1 awaiting flush (~32 MiB encoded chunk buffers alone)
+	maxInFlightChunks        = 3              // 2 encoding + 1 awaiting flush (fixed reusable buffer set)
 	maxConcurrentOps         = 4              // per-pod decompression concurrency cap
 	decoderMaxWindowBytes    = 8 << 20        // 8 MiB max decoder window (encoder uses 512 KiB)
 )
 
 var (
+	crc32cTable     = crc32.MakeTable(crc32.Castagnoli)
 	decompressOpSem = make(chan struct{}, maxConcurrentOps)
 )
 
@@ -157,6 +161,18 @@ type CompressStats struct {
 	CompressedBytes int64
 }
 
+// appendExtentCoalesced appends [ds, de) to exts, or extends the last extent
+// once len(exts) reaches maxExtents so extent metadata stays bounded even on
+// highly fragmented guests. emitNonZeroRuns still skips any zero 4 KiB pages
+// inside the coalesced span.
+func appendExtentCoalesced(exts []dataExtent, ds, de int64, maxExtents int) []dataExtent {
+	if maxExtents > 0 && len(exts) >= maxExtents {
+		exts[len(exts)-1].end = de
+		return exts
+	}
+	return append(exts, dataExtent{start: ds, end: de})
+}
+
 // partitionExtentsFixed splits sorted SEEK_DATA extents into fixed-size chunks
 // (each at most chunkSize bytes, aligned to sparseBlock) so per-chunk heap
 // buffering stays bounded regardless of guest RAM size or compressibility.
@@ -210,9 +226,19 @@ func partitionExtentsFixed(exts []dataExtent, chunkSize int64) [][]dataExtent {
 
 // CompressSparseMemory encodes only the non-zero 4 KiB-aligned runs inside
 // SEEK_DATA extents of srcPath into dstPath atomically (via temp file + rename),
-// streaming fixed-size chunks through a bounded in-memory queue and patching
-// the chunk offset table via WriteAt.
+// streaming fixed-size chunks through a bounded set of reusable buffers and
+// patching the chunk offset table and table checksum via WriteAt.
 func CompressSparseMemory(ctx context.Context, srcPath, dstPath string, codec CompressCodec) (CompressStats, error) {
+	return compressSparseMemoryInternal(ctx, srcPath, dstPath, codec, maxCompressedExtents, nil)
+}
+
+func compressSparseMemoryInternal(
+	ctx context.Context,
+	srcPath, dstPath string,
+	codec CompressCodec,
+	maxExtents int,
+	writeChunk func(w io.Writer, idx int, p []byte) error,
+) (CompressStats, error) {
 	var stats CompressStats
 	if err := ctx.Err(); err != nil {
 		return stats, err
@@ -255,10 +281,7 @@ func CompressSparseMemory(ctx context.Context, srcPath, dstPath string, codec Co
 		if ds < off || de <= ds || de > totalSize {
 			return stats, fmt.Errorf("invalid or concurrently modified data extent [%d, %d) at offset %d (size %d)", ds, de, off, totalSize)
 		}
-		if len(exts) >= maxCompressedExtents {
-			return stats, fmt.Errorf("data extent count exceeds maximum %d", maxCompressedExtents)
-		}
-		exts = append(exts, dataExtent{start: ds, end: de})
+		exts = appendExtentCoalesced(exts, ds, de, maxExtents)
 		off = de
 	}
 
@@ -291,11 +314,13 @@ func CompressSparseMemory(ctx context.Context, srcPath, dstPath string, codec Co
 	hdr[12] = uint8(codec)
 	binary.LittleEndian.PutUint64(hdr[16:24], uint64(totalSize))
 	binary.LittleEndian.PutUint32(hdr[24:28], uint32(numChunks))
+	binary.LittleEndian.PutUint32(hdr[28:32], crc32.Checksum(hdr[0:sparseMemHeaderBodyBytes], crc32cTable))
+	// hdr[32:36] holds tableCRC32C; zero for numChunks == 0, patched via WriteAt below when numChunks > 0.
 	if _, err := bw.Write(hdr[:]); err != nil {
 		return stats, fmt.Errorf("writing header: %w", err)
 	}
 
-	// Reserve space for the chunk table; patched via WriteAt once all chunks flush.
+	// Reserve space for the chunk table; patched via WriteAt along with tableCRC32C once all chunks flush.
 	tableBytes := make([]byte, numChunks*16)
 	if len(tableBytes) > 0 {
 		if _, err := bw.Write(tableBytes); err != nil {
@@ -308,35 +333,42 @@ func CompressSparseMemory(ctx context.Context, srcPath, dstPath string, codec Co
 		type chunkJob struct {
 			idx  int
 			part []dataExtent
+			buf  *bytes.Buffer
 		}
 		type chunkResult struct {
-			idx  int
-			data []byte
-			pop  int64
+			idx int
+			buf *bytes.Buffer
+			pop int64
 		}
 
 		workers := min(parallelWorkers, numChunks)
 		jobs := make(chan chunkJob)
 		results := make(chan chunkResult, maxInFlightChunks)
-		inFlight := make(chan struct{}, maxInFlightChunks)
+		// Fixed reusable buffer set: doubles as the in-flight concurrency bound
+		// and avoids per-chunk bytes.Buffer heap churn on large snapshots.
+		bufPool := make(chan *bytes.Buffer, maxInFlightChunks)
+		for range maxInFlightChunks {
+			bufPool <- new(bytes.Buffer)
+		}
 
 		wctx, writeCancel := context.WithCancel(ctx)
 		defer writeCancel()
 		g, gctx := errgroup.WithContext(wctx)
 
-		// Producer: feeds chunks while respecting the bounded in-flight window.
+		// Producer: acquires a reusable buffer before dispatching each chunk.
 		g.Go(func() error {
 			defer close(jobs)
 			for i, part := range partitions {
+				var buf *bytes.Buffer
 				select {
-				case inFlight <- struct{}{}:
+				case buf = <-bufPool:
 				case <-gctx.Done():
 					return gctx.Err()
 				}
 				select {
-				case jobs <- chunkJob{idx: i, part: part}:
+				case jobs <- chunkJob{idx: i, part: part, buf: buf}:
 				case <-gctx.Done():
-					<-inFlight
+					bufPool <- buf
 					return gctx.Err()
 				}
 			}
@@ -355,15 +387,15 @@ func CompressSparseMemory(ctx context.Context, srcPath, dstPath string, codec Co
 				}
 				defer func() { _ = zw.Close() }()
 				for job := range jobs {
-					data, pop, err := encodeChunkWith(gctx, src, job.part, zw)
+					pop, err := encodeChunkWith(gctx, src, job.part, zw, job.buf)
 					if err != nil {
-						<-inFlight
+						bufPool <- job.buf
 						return err
 					}
 					select {
-					case results <- chunkResult{idx: job.idx, data: data, pop: pop}:
+					case results <- chunkResult{idx: job.idx, buf: job.buf, pop: pop}:
 					case <-gctx.Done():
-						<-inFlight
+						bufPool <- job.buf
 						return gctx.Err()
 					}
 				}
@@ -376,14 +408,14 @@ func CompressSparseMemory(ctx context.Context, srcPath, dstPath string, codec Co
 			close(results)
 		}()
 
-		// Ordered writer: flushes each chunk as soon as it is next in sequence
-		// and releases its in-flight slot immediately.
+		// Ordered writer: flushes each chunk in order and returns its buffer
+		// immediately for reuse.
 		pending := make(map[int]chunkResult, maxInFlightChunks)
 		nextIdx := 0
 		var writeErr error
 		for res := range results {
 			if writeErr != nil {
-				<-inFlight
+				bufPool <- res.buf
 				continue
 			}
 			pending[res.idx] = res
@@ -393,25 +425,33 @@ func CompressSparseMemory(ctx context.Context, srcPath, dstPath string, codec Co
 					break
 				}
 				delete(pending, nextIdx)
+				data := cur.buf.Bytes()
 				binary.LittleEndian.PutUint64(tableBytes[nextIdx*16:nextIdx*16+8], uint64(curOff))
-				binary.LittleEndian.PutUint64(tableBytes[nextIdx*16+8:nextIdx*16+16], uint64(len(cur.data)))
-				if _, err := bw.Write(cur.data); err != nil {
+				binary.LittleEndian.PutUint64(tableBytes[nextIdx*16+8:nextIdx*16+16], uint64(len(data)))
+				var err error
+				if writeChunk != nil {
+					err = writeChunk(bw, nextIdx, data)
+				} else {
+					_, err = bw.Write(data)
+				}
+				if err != nil {
 					writeErr = fmt.Errorf("writing compressed chunk %d: %w", nextIdx, err)
 					writeCancel()
-					<-inFlight
+					bufPool <- cur.buf
 					break
 				}
-				curOff += int64(len(cur.data))
+				curOff += int64(len(data))
 				stats.PopulatedBytes += cur.pop
 				nextIdx++
-				<-inFlight
+				bufPool <- cur.buf
 			}
 		}
-		if err := g.Wait(); err != nil {
-			return stats, err
-		}
+		waitErr := g.Wait()
 		if writeErr != nil {
 			return stats, writeErr
+		}
+		if waitErr != nil {
+			return stats, waitErr
 		}
 		if nextIdx != numChunks {
 			return stats, fmt.Errorf("compressed chunk write incomplete: wrote %d of %d chunks", nextIdx, numChunks)
@@ -422,6 +462,11 @@ func CompressSparseMemory(ctx context.Context, srcPath, dstPath string, codec Co
 		return stats, fmt.Errorf("flushing compressed snapshot: %w", err)
 	}
 	if len(tableBytes) > 0 {
+		var tableCRC [4]byte
+		binary.LittleEndian.PutUint32(tableCRC[:], crc32.Checksum(tableBytes, crc32cTable))
+		if _, err := dst.WriteAt(tableCRC[:], sparseMemHeaderBodyBytes+4); err != nil {
+			return stats, fmt.Errorf("patching chunk table checksum: %w", err)
+		}
 		if _, err := dst.WriteAt(tableBytes, sparseMemHeaderBytesV2); err != nil {
 			return stats, fmt.Errorf("patching chunk table: %w", err)
 		}
@@ -438,17 +483,17 @@ func CompressSparseMemory(ctx context.Context, srcPath, dstPath string, codec Co
 	return stats, nil
 }
 
-func encodeChunkWith(ctx context.Context, src *os.File, part []dataExtent, zw *zstd.Encoder) ([]byte, int64, error) {
-	var out bytes.Buffer
+func encodeChunkWith(ctx context.Context, src *os.File, part []dataExtent, zw *zstd.Encoder, out *bytes.Buffer) (int64, error) {
+	out.Reset()
 	var est int64
 	for _, e := range part {
 		est += e.end - e.start
 	}
-	if est > 0 {
+	if est > 0 && out.Cap() == 0 {
 		prealloc := min(est/3+4096, int64(compressChunkBytes))
 		out.Grow(int(prealloc))
 	}
-	zw.Reset(&out)
+	zw.Reset(out)
 
 	bufPtr := readBufPool.Get().(*[]byte)
 	buf := *bufPtr
@@ -473,16 +518,16 @@ func encodeChunkWith(ctx context.Context, src *os.File, part []dataExtent, zw *z
 		for pos := e.start; pos < e.end; {
 			if err := ctx.Err(); err != nil {
 				zw.Reset(nil)
-				return nil, 0, err
+				return 0, err
 			}
 			n := min(int64(len(buf)), e.end-pos)
 			if _, err := src.ReadAt(buf[:n], pos); err != nil {
 				zw.Reset(nil)
-				return nil, 0, fmt.Errorf("reading extent @%d+%d: %w", pos, n, err)
+				return 0, fmt.Errorf("reading extent @%d+%d: %w", pos, n, err)
 			}
 			if err := emitNonZeroRuns(pos, buf[:n], writeRun); err != nil {
 				zw.Reset(nil)
-				return nil, 0, fmt.Errorf("compressing extent @%d+%d: %w", pos, n, err)
+				return 0, fmt.Errorf("compressing extent @%d+%d: %w", pos, n, err)
 			}
 			pos += n
 		}
@@ -491,14 +536,14 @@ func encodeChunkWith(ctx context.Context, src *os.File, part []dataExtent, zw *z
 	binary.LittleEndian.PutUint64(extHdr[0:8], sparseMemEndSentinel)
 	if _, err := zw.Write(extHdr[0:8]); err != nil {
 		zw.Reset(nil)
-		return nil, 0, fmt.Errorf("writing sentinel: %w", err)
+		return 0, fmt.Errorf("writing sentinel: %w", err)
 	}
 	if err := zw.Close(); err != nil {
 		zw.Reset(nil)
-		return nil, 0, fmt.Errorf("closing compressed chunk: %w", err)
+		return 0, fmt.Errorf("closing compressed chunk: %w", err)
 	}
 	zw.Reset(nil)
-	return out.Bytes(), pop, nil
+	return pop, nil
 }
 
 // emitNonZeroRuns splits p (located at baseOff) into maximal non-zero runs by
@@ -528,42 +573,52 @@ func emitNonZeroRuns(baseOff int64, p []byte, emit func(off int64, data []byte) 
 	return nil
 }
 
-func parseCompressedHeaderV2(r io.Reader) (codec CompressCodec, totalSize int64, numChunks uint32, err error) {
+func parseCompressedHeaderV2(r io.Reader) (codec CompressCodec, totalSize int64, numChunks uint32, tableCRC uint32, err error) {
 	var hdr [sparseMemHeaderBytesV2]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return CodecNone, 0, 0, fmt.Errorf("reading compressed snapshot header: %w", err)
+		return CodecNone, 0, 0, 0, fmt.Errorf("reading compressed snapshot header: %w", err)
 	}
 	if string(hdr[0:8]) != sparseMemMagic {
-		return CodecNone, 0, 0, fmt.Errorf("invalid compressed snapshot magic %q", hdr[0:8])
+		return CodecNone, 0, 0, 0, fmt.Errorf("invalid compressed snapshot magic %q", hdr[0:8])
+	}
+	wantCRC := binary.LittleEndian.Uint32(hdr[28:32])
+	gotCRC := crc32.Checksum(hdr[0:sparseMemHeaderBodyBytes], crc32cTable)
+	if gotCRC != wantCRC {
+		return CodecNone, 0, 0, 0, fmt.Errorf("compressed snapshot header checksum mismatch (got %08x, want %08x)", gotCRC, wantCRC)
 	}
 	ver := binary.LittleEndian.Uint32(hdr[8:12])
 	if ver != sparseMemVersionV2 {
-		return CodecNone, 0, 0, fmt.Errorf("unsupported compressed snapshot version %d", ver)
+		return CodecNone, 0, 0, 0, fmt.Errorf("unsupported compressed snapshot version %d", ver)
 	}
 	codec = CompressCodec(hdr[12])
 	if codec != CodecZstd && codec != CodecZstdRaw {
-		return CodecNone, 0, 0, fmt.Errorf("unsupported compressed snapshot codec %d", codec)
+		return CodecNone, 0, 0, 0, fmt.Errorf("unsupported compressed snapshot codec %d", codec)
 	}
 	if hdr[13] != 0 || hdr[14] != 0 || hdr[15] != 0 {
-		return CodecNone, 0, 0, fmt.Errorf("non-zero reserved header bytes %x", hdr[13:16])
+		return CodecNone, 0, 0, 0, fmt.Errorf("non-zero reserved header bytes %x", hdr[13:16])
 	}
 	rawTotalSize := binary.LittleEndian.Uint64(hdr[16:24])
 	if rawTotalSize > uint64(maxCompressedLogicalSize) {
-		return CodecNone, 0, 0, fmt.Errorf("logical size %d exceeds maximum %d", rawTotalSize, maxCompressedLogicalSize)
+		return CodecNone, 0, 0, 0, fmt.Errorf("logical size %d exceeds maximum %d", rawTotalSize, maxCompressedLogicalSize)
 	}
 	totalSize = int64(rawTotalSize)
 	numChunks = binary.LittleEndian.Uint32(hdr[24:28])
 	if numChunks > maxCompressedChunks {
-		return CodecNone, 0, 0, fmt.Errorf("excessive compressed chunk count %d", numChunks)
+		return CodecNone, 0, 0, 0, fmt.Errorf("excessive compressed chunk count %d", numChunks)
 	}
 	if numChunks > 0 && totalSize == 0 {
-		return CodecNone, 0, 0, fmt.Errorf("compressed snapshot has %d chunks with zero logical size", numChunks)
+		return CodecNone, 0, 0, 0, fmt.Errorf("compressed snapshot has %d chunks with zero logical size", numChunks)
 	}
-	return codec, totalSize, numChunks, nil
+	tableCRC = binary.LittleEndian.Uint32(hdr[32:36])
+	if numChunks == 0 && tableCRC != 0 {
+		return CodecNone, 0, 0, 0, fmt.Errorf("non-zero chunk table checksum %08x for zero-chunk snapshot", tableCRC)
+	}
+	return codec, totalSize, numChunks, tableCRC, nil
 }
 
-// ReadCompressedLogicalSize reads only the 28-byte header of a compressed
-// memory snapshot and returns its uncompressed logical size in bytes.
+// ReadCompressedLogicalSize reads only the 36-byte header of a compressed
+// memory snapshot (verifying its CRC-32C checksum) and returns its uncompressed
+// logical size in bytes.
 func ReadCompressedLogicalSize(srcPath string) (int64, error) {
 	f, err := os.OpenFile(srcPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -577,7 +632,7 @@ func ReadCompressedLogicalSize(srcPath string) (int64, error) {
 	if !fi.Mode().IsRegular() {
 		return 0, fmt.Errorf("compressed snapshot %q is not a regular file", srcPath)
 	}
-	_, totalSize, _, err := parseCompressedHeaderV2(f)
+	_, totalSize, _, _, err := parseCompressedHeaderV2(f)
 	return totalSize, err
 }
 
@@ -607,7 +662,7 @@ func DecompressSparseMemory(ctx context.Context, srcPath, dstPath string, maxLog
 	}
 	fileSize := si.Size()
 
-	_, totalSize, numChunks, err := parseCompressedHeaderV2(src)
+	_, totalSize, numChunks, wantTableCRC, err := parseCompressedHeaderV2(src)
 	if err != nil {
 		return 0, err
 	}
@@ -623,18 +678,24 @@ func DecompressSparseMemory(ctx context.Context, srcPath, dstPath string, maxLog
 	entries := make([]chunkEntry, numChunks)
 	dataStart := int64(sparseMemHeaderBytesV2) + int64(numChunks)*16
 	prevEnd := dataStart
-	var tblBuf [16]byte
-	for i := uint32(0); i < numChunks; i++ {
-		if _, err := io.ReadFull(src, tblBuf[:]); err != nil {
-			return 0, fmt.Errorf("reading chunk table entry %d: %w", i, err)
+	if numChunks > 0 {
+		tableBuf := make([]byte, int(numChunks)*16)
+		if _, err := io.ReadFull(src, tableBuf); err != nil {
+			return 0, fmt.Errorf("reading chunk table: %w", err)
 		}
-		co := int64(binary.LittleEndian.Uint64(tblBuf[0:8]))
-		cl := int64(binary.LittleEndian.Uint64(tblBuf[8:16]))
-		if co != prevEnd || cl <= 0 || co > fileSize || cl > fileSize-co {
-			return 0, fmt.Errorf("invalid, gapped, or overlapping chunk %d range [%d, +%d) in file size %d (want offset %d)", i, co, cl, fileSize, prevEnd)
+		if gotTableCRC := crc32.Checksum(tableBuf, crc32cTable); gotTableCRC != wantTableCRC {
+			return 0, fmt.Errorf("compressed snapshot chunk table checksum mismatch (got %08x, want %08x)", gotTableCRC, wantTableCRC)
 		}
-		entries[i] = chunkEntry{idx: int(i), off: co, len: cl}
-		prevEnd = co + cl
+		for i := uint32(0); i < numChunks; i++ {
+			off := int(i) * 16
+			co := int64(binary.LittleEndian.Uint64(tableBuf[off : off+8]))
+			cl := int64(binary.LittleEndian.Uint64(tableBuf[off+8 : off+16]))
+			if co != prevEnd || cl <= 0 || co > fileSize || cl > fileSize-co {
+				return 0, fmt.Errorf("invalid, gapped, or overlapping chunk %d range [%d, +%d) in file size %d (want offset %d)", i, co, cl, fileSize, prevEnd)
+			}
+			entries[i] = chunkEntry{idx: int(i), off: co, len: cl}
+			prevEnd = co + cl
+		}
 	}
 	if prevEnd != fileSize {
 		return 0, fmt.Errorf("compressed snapshot has %d trailing bytes after last chunk (expected size %d, got %d)", fileSize-prevEnd, prevEnd, fileSize)
