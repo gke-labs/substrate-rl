@@ -48,6 +48,7 @@ import (
 	"go.ate.dev/substrate/internal/ateworker/memborrow"
 	"go.ate.dev/substrate/internal/ateworker/pid1"
 	"go.ate.dev/substrate/internal/ateworker/register"
+	"go.ate.dev/substrate/internal/ateworker/suspend" // FORK-ONLY(substrate-rl)
 	"go.ate.dev/substrate/internal/atunnel"
 	"go.ate.dev/substrate/internal/bootid"
 	"go.ate.dev/substrate/internal/hardware"
@@ -80,8 +81,9 @@ var (
 	otlpRelaySocket = pflag.String("otlp-relay-socket", nodepath.AteletOTLPSocketPath(),
 		"Unix socket of atelet's OTLP relay to export telemetry through, keeping it off the pod network. Empty, or absent at startup, exports directly to OTEL_EXPORTER_OTLP_ENDPOINT instead.")
 
-	tunnelConfig = atunnel.RegisterFlags(pflag.CommandLine)
-	pprofCfg     = pprofserver.RegisterFlags(pflag.CommandLine)
+	tunnelConfig       = atunnel.RegisterFlags(pflag.CommandLine)
+	shutdownSuspendCfg = suspend.RegisterShutdownFlags(pflag.CommandLine) // FORK-ONLY(substrate-rl)
+	pprofCfg           = pprofserver.RegisterFlags(pflag.CommandLine)
 
 	readinessListenAddress = pflag.String("readiness-listen-address", "0.0.0.0:8080", "Address for the HTTP /readyz and /healthz probes")
 	maxActors              = pflag.Int("max-actors", 1000, "How many actors this worker will host at once")
@@ -132,6 +134,10 @@ func do(ctx context.Context) error {
 	}
 	if *usageSampleInterval < minUsageSampleInterval {
 		return fmt.Errorf("--usage-sample-interval must be at least %v, got %v", minUsageSampleInterval, *usageSampleInterval)
+	}
+	// FORK-ONLY(substrate-rl): validate shutdown auto-suspend flags at startup.
+	if err := shutdownSuspendCfg.Validate(workloadGracePeriod); err != nil {
+		return err
 	}
 	bootID, err := bootid.Read(bootid.Path)
 	if err != nil {
@@ -288,6 +294,11 @@ func do(ctx context.Context) error {
 	// serving throughout gracefulShutdown: new workload RPCs are rejected with
 	// codes.Unavailable (see rejectIfDraining) while a suspend arriving mid-drain
 	// is still honored, which is what lets an actor checkpoint itself on eviction.
+	// FORK-ONLY(substrate-rl): initialize requester before trapping SIGTERM.
+	if err := ateworkerService.initShutdownSuspend(*shutdownSuspendCfg, nodepath.WorkerSupportSocket, tunnelConfig.CredentialBundle, tunnelConfig.TrustBundle, tunnelConfig.BrokerIdentity); err != nil {
+		return fmt.Errorf("while configuring shutdown suspend: %w", err)
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM)
 	go func() {
@@ -427,6 +438,9 @@ type AteWorkerService struct {
 	tunnel      *atunnel.Tunnel
 	// usage writes the usage records. Nil writes none.
 	usage *workerstats.UsageEmitter
+	// FORK-ONLY(substrate-rl): opt-in shutdown auto-suspend.
+	shutdownSuspendCfg suspend.ShutdownConfig
+	suspendRequester   suspend.SuspendRequester
 
 	// Guards actors, draining, and mutable hostedActor fields.
 	actorsMu sync.RWMutex

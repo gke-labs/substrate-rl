@@ -50,7 +50,8 @@ type guestSignaler interface {
 func (s *AteWorkerService) gracefulShutdown(ctx context.Context) {
 	s.shuttingDown.Store(true)
 
-	deadline := time.Now().Add(workloadGracePeriod)
+	shutdownStart := time.Now() // FORK-ONLY(substrate-rl)
+	deadline := shutdownStart.Add(workloadGracePeriod)
 	// Let in-flight boots, restores, and checkpoints finish before signaling guests.
 	waitCtx, waitCancel := context.WithDeadline(ctx, deadline)
 	defer waitCancel()
@@ -65,11 +66,16 @@ func (s *AteWorkerService) gracefulShutdown(ctx context.Context) {
 		return
 	}
 
+	sem := s.shutdownSuspendSem() // FORK-ONLY(substrate-rl)
 	var wg sync.WaitGroup
 	for _, t := range targets {
 		wg.Add(1)
 		go func(t drainTarget) {
 			defer wg.Done()
+			// FORK-ONLY(substrate-rl): opt-in shutdown auto-suspend; fall back to SIGTERM on error.
+			if s.tryShutdownSuspend(ctx, shutdownStart, deadline, t.hosted.attribution, sem) || !s.isHosted(t.id) {
+				return
+			}
 			s.readFinal(ctx, t.hosted)
 			gracefullyStopActor(ctx, t, deadline)
 			s.recordFinal(ctx, t.hosted)

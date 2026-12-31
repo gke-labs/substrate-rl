@@ -52,6 +52,10 @@ type Server struct {
 	actorIDJWTPool localjwtauthority.Pool
 
 	gates *preview.Gates
+
+	// FORK-ONLY(substrate-rl): upgrade RequestActorSuspend on DRAINING workers
+	// to DURABILITY_MODE_SYNCHRONOUS (MEMORY-only) until upstream PR #4164 lands.
+	syncSuspendOnDrainingWorker bool
 }
 
 // actorControl is the in-process slice of the Control service this package

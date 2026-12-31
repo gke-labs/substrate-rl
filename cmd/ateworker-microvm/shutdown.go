@@ -77,7 +77,8 @@ func (s *AteWorkerService) gracefulShutdown(ctx context.Context) {
 	// period rather than each getting one: an RPC that burns most of the budget
 	// leaves the workloads only the remainder, and the total stays bounded by
 	// workloadGracePeriod however the time falls between them.
-	deadline := time.Now().Add(workloadGracePeriod)
+	shutdownStart := time.Now() // FORK-ONLY(substrate-rl)
+	deadline := shutdownStart.Add(workloadGracePeriod)
 
 	// Let in-flight boots, restores and checkpoints finish before stopping
 	// guests. Canceling a boot or restore would crash an actor that has not
@@ -108,11 +109,16 @@ func (s *AteWorkerService) gracefulShutdown(ctx context.Context) {
 	// drained concurrently below: they share one deadline, so in series the first
 	// actor's wait would come out of every later one's allowance and the last
 	// would be SIGKILLed with no grace at all.
+	sem := s.shutdownSuspendSem() // FORK-ONLY(substrate-rl)
 	var wg sync.WaitGroup
 	for _, t := range targets {
 		wg.Add(1)
 		go func(t drainTarget) {
 			defer wg.Done()
+			// FORK-ONLY(substrate-rl): opt-in shutdown auto-suspend; fall back to SIGTERM on error.
+			if s.tryShutdownSuspend(ctx, shutdownStart, deadline, t.hosted.attribution, sem) || !s.isHosted(t.id) {
+				return
+			}
 			// The drain ends the activation: read it while the guest answers,
 			// and write its final record once the workloads are down.
 			s.readFinal(ctx, t.hosted)
