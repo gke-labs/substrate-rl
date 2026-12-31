@@ -289,3 +289,34 @@ func TestReadChildPIDsBothPaths(t *testing.T) {
 		}
 	})
 }
+
+func TestReadOptionalDirNamesFilter(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"rl-a-1", "rl-b-2", "other-pkg"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	all, err := readOptionalDirNames(dir, false, nil)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("unfiltered = (%v, %v), want 3 entries", all, err)
+	}
+
+	var cfg config
+	WithNetNSPrefixes("rl-a-", "", "rl-b-")(&cfg)
+	WithNetIfacePrefixes()(&cfg)
+
+	filtered, err := readOptionalDirNames(dir, cfg.filterNetNS, cfg.netNSPrefixes)
+	if err != nil {
+		t.Fatalf("filtered: %v", err)
+	}
+	if _, ok := filtered["other-pkg"]; ok || len(filtered) != 2 {
+		t.Fatalf("filtered = %v, want {rl-a-1, rl-b-2}", filtered)
+	}
+
+	disabled, err := readOptionalDirNames(dir, cfg.filterNetIfaces, cfg.netIfacePrefixes)
+	if err != nil || len(disabled) != 0 {
+		t.Fatalf("disabled = (%v, %v), want empty", disabled, err)
+	}
+}

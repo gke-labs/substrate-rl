@@ -84,6 +84,8 @@ func TestRootPrepareAndTeardownJailNoLeaks(t *testing.T) {
 
 	check := leakcheck.Check(t,
 		leakcheck.WithMountPrefix(jailBaseDir),
+		leakcheck.WithNetNSPrefixes(),
+		leakcheck.WithNetIfacePrefixes(),
 		leakcheck.WithWatchDirs(
 			execDir,
 			filepath.Join(jailUIDDir, "uids"),
@@ -256,10 +258,13 @@ func TestRootReclaimFromJailSpecialEntries(t *testing.T) {
 func TestRootSetupActorTapNoLeaks(t *testing.T) {
 	roottest.Require(t, "create named netns and configure /dev/net/tun tap")
 
-	check := leakcheck.Check(t, leakcheck.WithMountPrefix("/run/netns"))
-	defer check()
-
 	nsName := fmt.Sprintf("rl-fc-tap-%d", os.Getpid())
+	check := leakcheck.Check(t,
+		leakcheck.WithMountPrefix(filepath.Join("/run/netns", nsName)),
+		leakcheck.WithNetNSPrefixes(nsName),
+		leakcheck.WithNetIfacePrefixes(actorTapName),
+	)
+	defer check()
 	ns, err := netns.CreateNamed(nsName)
 	if err != nil {
 		t.Fatalf("CreateNamed: %v", err)

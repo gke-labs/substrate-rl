@@ -67,10 +67,10 @@ func capture(cfg config) (*State, error) {
 	if st.cgroups, err = readCgroupSubdirs(cfg.cgroupRoots); err != nil {
 		return nil, err
 	}
-	if st.netIfaces, err = readOptionalDirNames("/sys/class/net"); err != nil {
+	if st.netIfaces, err = readOptionalDirNames("/sys/class/net", cfg.filterNetIfaces, cfg.netIfacePrefixes); err != nil {
 		return nil, err
 	}
-	if st.netns, err = readOptionalDirNames("/run/netns"); err != nil {
+	if st.netns, err = readOptionalDirNames("/run/netns", cfg.filterNetNS, cfg.netNSPrefixes); err != nil {
 		return nil, err
 	}
 	if st.children, err = readChildPIDs("/proc", os.Getpid()); err != nil {
@@ -211,7 +211,10 @@ func readCgroupSubdirs(roots []string) (map[string]struct{}, error) {
 	return out, nil
 }
 
-func readOptionalDirNames(dir string) (map[string]struct{}, error) {
+func readOptionalDirNames(dir string, filter bool, prefixes []string) (map[string]struct{}, error) {
+	if filter && len(prefixes) == 0 {
+		return nil, nil
+	}
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -221,9 +224,22 @@ func readOptionalDirNames(dir string) (map[string]struct{}, error) {
 	}
 	out := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
-		out[e.Name()] = struct{}{}
+		name := e.Name()
+		if filter && !hasAnyPrefix(name, prefixes) {
+			continue
+		}
+		out[name] = struct{}{}
 	}
 	return out, nil
+}
+
+func hasAnyPrefix(s string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // readChildPIDs reads /proc/self/task/*/children when the kernel enables

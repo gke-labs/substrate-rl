@@ -82,10 +82,13 @@ func TestRootNetNSExecIsolationAndNoLeaks(t *testing.T) {
 	}
 	t.Setenv("SECRET_WORKER_TOKEN", "must-not-leak")
 
-	check := leakcheck.Check(t, leakcheck.WithMountPrefix("/run/netns"))
-	defer check()
-
 	nsName := fmt.Sprintf("rl-fc-netns-%d", os.Getpid())
+	check := leakcheck.Check(t,
+		leakcheck.WithMountPrefix("/run/netns/"+nsName),
+		leakcheck.WithNetNSPrefixes(nsName),
+		leakcheck.WithNetIfacePrefixes(),
+	)
+	defer check()
 	ns, err := netns.CreateNamed(nsName)
 	if err != nil {
 		t.Fatalf("CreateNamed(%q): %v", nsName, err)

@@ -42,10 +42,14 @@ import (
 type Option func(*config)
 
 type config struct {
-	mountPrefixes []string
-	cgroupRoots   []string
-	watchDirs     []string
-	fdsOnly       bool
+	mountPrefixes    []string
+	cgroupRoots      []string
+	watchDirs        []string
+	filterNetNS      bool
+	netNSPrefixes    []string
+	filterNetIfaces  bool
+	netIfacePrefixes []string
+	fdsOnly          bool
 }
 
 // WithMountPrefix restricts mount tracking to mount points at or below prefix.
@@ -54,6 +58,36 @@ func WithMountPrefix(prefix string) Option {
 	return func(c *config) {
 		if prefix != "" {
 			c.mountPrefixes = append(c.mountPrefixes, filepath.Clean(prefix))
+		}
+	}
+}
+
+// WithNetNSPrefixes restricts /run/netns tracking to names starting with any
+// given non-empty prefix, so root tests do not report namespaces created by
+// concurrently running test packages. Calling it with no prefixes disables
+// /run/netns tracking.
+func WithNetNSPrefixes(prefixes ...string) Option {
+	return func(c *config) {
+		c.filterNetNS = true
+		for _, p := range prefixes {
+			if p != "" {
+				c.netNSPrefixes = append(c.netNSPrefixes, p)
+			}
+		}
+	}
+}
+
+// WithNetIfacePrefixes restricts /sys/class/net tracking to interface names
+// starting with any given non-empty prefix, so root tests do not report
+// interfaces created by concurrently running test packages. Calling it with no
+// prefixes disables /sys/class/net tracking.
+func WithNetIfacePrefixes(prefixes ...string) Option {
+	return func(c *config) {
+		c.filterNetIfaces = true
+		for _, p := range prefixes {
+			if p != "" {
+				c.netIfacePrefixes = append(c.netIfacePrefixes, p)
+			}
 		}
 	}
 }
