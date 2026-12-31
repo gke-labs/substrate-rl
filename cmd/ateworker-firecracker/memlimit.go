@@ -34,10 +34,11 @@ const (
 	snapshotWriteHeadroom = 16 << 20
 	snapshotWriteSlots    = 8
 	// When compression is enabled, cap concurrent compressed writes to 2 and
-	// budget measured worst-case Go HeapInuse per write (96 MiB/op for 3 reused
-	// chunk buffers, extent/partition slices, read buffers, and 2 zstd encoders;
-	// measured 78-90 MiB/op on 1 GiB incompressible data) plus up to 4 concurrent
-	// decompressions (96 MiB total), on top of the 64 MiB worker base (352 MiB).
+	// budget 96 MiB/op for compressed writes (78-90 MiB/op HeapInuse was measured
+	// on 1 GiB incompressible data before switching to the 3-buffer reusable pool;
+	// 2x128 MiB incompressible writes + 4 restores measured ~140 MiB HeapInuse delta)
+	// plus 96 MiB for up to 4 concurrent decompressions on top of the 64 MiB worker
+	// base (352 MiB budgeted reserve, not a hard RSS guarantee).
 	compressedSnapshotWriteSlots    = 2
 	compressedSnapshotWriteHeadroom = 96 << 20
 	compressedDecompressHeadroom    = 96 << 20

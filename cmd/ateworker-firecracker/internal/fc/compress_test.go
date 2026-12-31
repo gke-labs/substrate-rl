@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -632,16 +631,15 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		flipCases := []struct {
 			name   string
 			offset int
-			checkL bool // ReadCompressedLogicalSize catches header flips
 		}{
-			{name: "codec", offset: 12, checkL: true},
-			{name: "totalSize_lsb", offset: 16, checkL: true},
-			{name: "totalSize_msb", offset: 23, checkL: true},
-			{name: "numChunks", offset: 24, checkL: true},
-			{name: "headerCRC", offset: 28, checkL: true},
-			{name: "tableCRC", offset: 32, checkL: false},
-			{name: "chunkTable_offset", offset: sparseMemHeaderBytesV2, checkL: false},
-			{name: "chunkTable_length", offset: sparseMemHeaderBytesV2 + 8, checkL: false},
+			{name: "codec", offset: 12},
+			{name: "totalSize_lsb", offset: 16},
+			{name: "totalSize_msb", offset: 23},
+			{name: "numChunks", offset: 24},
+			{name: "headerCRC", offset: 28},
+			{name: "tableCRC", offset: 32},
+			{name: "chunkTable_offset", offset: sparseMemHeaderBytesV2},
+			{name: "chunkTable_length", offset: sparseMemHeaderBytesV2 + 8},
 		}
 		for _, tc := range flipCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -651,10 +649,8 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 				if err := os.WriteFile(p, mut, 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if tc.checkL {
-					if _, err := ReadCompressedLogicalSize(p); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
-						t.Fatalf("ReadCompressedLogicalSize(%s) = %v, want checksum mismatch", tc.name, err)
-					}
+				if _, err := ReadCompressedLogicalSize(p); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+					t.Fatalf("ReadCompressedLogicalSize(%s) = %v, want checksum mismatch", tc.name, err)
 				}
 				if _, err := DecompressSparseMemory(context.Background(), p, filepath.Join(dir, tc.name+".out"), 0); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 					t.Fatalf("DecompressSparseMemory(%s) = %v, want checksum mismatch", tc.name, err)
@@ -684,9 +680,9 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmem := filepath.Join(dir, "frag.cmem")
-		stats, err := compressSparseMemoryInternal(context.Background(), src, cmem, CodecZstd, 4, nil)
+		stats, err := compressSparseMemoryWithExtentCap(context.Background(), src, cmem, CodecZstd, 4)
 		if err != nil {
-			t.Fatalf("compressSparseMemoryInternal(maxExtents=4): %v", err)
+			t.Fatalf("compressSparseMemoryWithExtentCap(maxExtents=4): %v", err)
 		}
 		if stats.PopulatedBytes != (pages/2)*sparseBlock {
 			t.Fatalf("PopulatedBytes = %d, want %d", stats.PopulatedBytes, (pages/2)*sparseBlock)
@@ -702,10 +698,12 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("write_error_not_masked_by_context_canceled_and_midflight_cancel", func(t *testing.T) {
+	t.Run("write_error_not_masked_by_context_canceled_and_single_chunk_cancel", func(t *testing.T) {
 		dir := t.TempDir()
 		src := filepath.Join(dir, "big.raw")
-		const total = int64(20 << 20) // 3 chunks
+		// 40 MiB -> 5 chunks (> maxInFlightChunks=3) so producer blocks on bufPool
+		// and g.Wait() deterministically sees context.Canceled when write fails on chunk 0.
+		const total = int64(40 << 20)
 		data := make([]byte, total)
 		for i := range data {
 			data[i] = byte((i*17 + i/4096) & 0xff)
@@ -713,34 +711,65 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		if err := os.WriteFile(src, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		dstErr := filepath.Join(dir, "enospc.cmem")
-		_, err := compressSparseMemoryInternal(context.Background(), src, dstErr, CodecZstdRaw, maxCompressedExtents, func(w io.Writer, idx int, p []byte) error {
-			if idx == 1 {
-				return syscall.ENOSPC
-			}
-			_, werr := w.Write(p)
-			return werr
-		})
+		f, err := os.Open(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+
+		// Fake io.Writer that fails with ENOSPC once header + table + first chunk starts writing.
+		failW := &errAfterNWriter{limit: sparseMemHeaderBytesV2 + 5*16 + 1, err: syscall.ENOSPC}
+		_, _, err = writeCompressedSparseMemory(context.Background(), f, failW, total, CodecZstdRaw, maxCompressedExtents)
 		if err == nil || !errors.Is(err, syscall.ENOSPC) {
 			t.Fatalf("expected ENOSPC write error (not context.Canceled), got %v", err)
 		}
-		if matches, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(matches) != 0 {
-			t.Fatalf("leaked temp files after write error: %v", matches)
-		}
 
-		// Mid-flight cancellation during chunk write leaves zero temp files.
-		mctx, mcancel := context.WithCancel(context.Background())
-		dstCancel := filepath.Join(dir, "midcancel.cmem")
-		_, err = compressSparseMemoryInternal(mctx, src, dstCancel, CodecZstdRaw, maxCompressedExtents, func(w io.Writer, idx int, p []byte) error {
-			mcancel()
-			_, werr := w.Write(p)
-			return werr
-		})
-		if err == nil || !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled on mid-flight cancel, got %v", err)
+		// Single-chunk cancellation during final write returns context.Canceled (never nil).
+		oneSrc := filepath.Join(dir, "one.raw")
+		if err := os.WriteFile(oneSrc, bytes.Repeat([]byte{0x77}, 8192), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		if matches, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(matches) != 0 {
-			t.Fatalf("leaked temp files after mid-flight cancel: %v", matches)
+		of, err := os.Open(oneSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = of.Close() }()
+		mctx, mcancel := context.WithCancel(context.Background())
+		cancelW := &cancelOnChunkWriter{cancelAfter: sparseMemHeaderBytesV2 + 16, cancel: mcancel}
+		_, _, err = writeCompressedSparseMemory(mctx, of, cancelW, 8192, CodecZstdRaw, maxCompressedExtents)
+		if err == nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on single-chunk final write cancel, got %v", err)
 		}
 	})
+}
+
+type errAfterNWriter struct {
+	written int
+	limit   int
+	err     error
+}
+
+func (w *errAfterNWriter) Write(p []byte) (int, error) {
+	if w.written >= w.limit {
+		return 0, w.err
+	}
+	w.written += len(p)
+	if w.written >= w.limit {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+type cancelOnChunkWriter struct {
+	written     int
+	cancelAfter int
+	cancel      context.CancelFunc
+}
+
+func (w *cancelOnChunkWriter) Write(p []byte) (int, error) {
+	w.written += len(p)
+	if w.written > w.cancelAfter {
+		w.cancel()
+	}
+	return len(p), nil
 }

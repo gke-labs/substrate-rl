@@ -275,7 +275,9 @@ func compressSnapshotMemory(ctx context.Context, checkpointDir string, codec fc.
 			return fmt.Errorf("compressing %s: %w", memoryRangesFile, err)
 		}
 		// Remove any stale .cmem so only the complete uncompressed memory-ranges remains.
-		_ = os.Remove(cmemPath)
+		if rerr := os.Remove(cmemPath); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			return fmt.Errorf("compressing %s (%w); also failed to remove stale %s: %w", memoryRangesFile, err, memoryRangesCompressedFile, rerr)
+		}
 		slog.WarnContext(ctx, "Snapshot memory compression failed; keeping uncompressed memory-ranges",
 			slog.String("path", rawPath), slog.String("codec", codec.String()), slog.Any("err", err))
 		return nil
