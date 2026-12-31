@@ -48,6 +48,7 @@ import (
 	"go.ate.dev/substrate/internal/ateworker/phaselog"
 	"go.ate.dev/substrate/internal/ateworker/pid1"
 	"go.ate.dev/substrate/internal/ateworker/register"
+	"go.ate.dev/substrate/internal/ateworker/suspend" // FORK-ONLY(substrate-rl)
 	"go.ate.dev/substrate/internal/ateworkervalidation"
 	"go.ate.dev/substrate/internal/atunnel"
 	"go.ate.dev/substrate/internal/bootid"
@@ -106,8 +107,9 @@ var (
 	podUID = pflag.String("pod-uid", "", "The UID of the current pod")
 	podIPs = pflag.String("pod-ips", "", "The comma-separated IPs of the current pod")
 
-	tunnelConfig = atunnel.RegisterFlags(pflag.CommandLine)
-	pprofCfg     = pprofserver.RegisterFlags(pflag.CommandLine)
+	tunnelConfig       = atunnel.RegisterFlags(pflag.CommandLine)
+	shutdownSuspendCfg = suspend.RegisterShutdownFlags(pflag.CommandLine) // FORK-ONLY(substrate-rl)
+	pprofCfg           = pprofserver.RegisterFlags(pflag.CommandLine)
 
 	readinessListenAddress = pflag.String("readiness-listen-address", "0.0.0.0:8080", "Address for the HTTP /readyz and /healthz probes")
 	maxActors              = pflag.Int("max-actors", 1000, "How many actors this worker will host at once")
@@ -178,6 +180,10 @@ func do(ctx context.Context) error {
 	}
 	if *usageSampleInterval < minUsageSampleInterval {
 		return fmt.Errorf("--usage-sample-interval must be at least %v, got %v", minUsageSampleInterval, *usageSampleInterval)
+	}
+	// FORK-ONLY(substrate-rl): validate shutdown auto-suspend flags at startup.
+	if err := shutdownSuspendCfg.Validate(workloadGracePeriod); err != nil {
+		return err
 	}
 	bootID, err := bootid.Read(bootid.Path)
 	if err != nil {
@@ -332,6 +338,11 @@ func do(ctx context.Context) error {
 	// Trap SIGTERM (sent by the kubelet at the start of the pod's termination
 	// grace period) and propagate it into the sandbox so the actor can save its
 	// state and exit cleanly before the grace period expires.
+	// FORK-ONLY(substrate-rl): initialize requester before trapping SIGTERM.
+	if err := ateworkerService.initShutdownSuspend(*shutdownSuspendCfg, nodepath.WorkerSupportSocket, tunnelConfig.CredentialBundle, tunnelConfig.TrustBundle, tunnelConfig.BrokerIdentity); err != nil {
+		return fmt.Errorf("while configuring shutdown suspend: %w", err)
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM)
 	go func() {
@@ -427,6 +438,9 @@ type AteWorkerService struct {
 	tunnel      *atunnel.Tunnel
 	// usage writes the usage records. Nil writes none.
 	usage *workerstats.UsageEmitter
+	// FORK-ONLY(substrate-rl): opt-in shutdown auto-suspend.
+	shutdownSuspendCfg suspend.ShutdownConfig
+	suspendRequester   suspend.SuspendRequester
 
 	// shuttingDown is set once SIGTERM has been received. While true, new
 	// workload RPCs are rejected with codes.Unavailable.
@@ -535,7 +549,8 @@ func (s *AteWorkerService) gracefulShutdown(ctx context.Context) {
 	// period rather than each getting one: an RPC that burns most of the budget
 	// leaves the containers only the remainder, and the total stays bounded by
 	// workloadGracePeriod however the time falls between them.
-	deadline := time.Now().Add(workloadGracePeriod)
+	shutdownStart := time.Now() // FORK-ONLY(substrate-rl)
+	deadline := shutdownStart.Add(workloadGracePeriod)
 
 	// Let in-flight boots, restores and checkpoints finish before stopping
 	// containers. Canceling a boot or restore would crash an actor that has
@@ -545,6 +560,11 @@ func (s *AteWorkerService) gracefulShutdown(ctx context.Context) {
 	if !s.inFlight.WaitIdle(waitCtx) {
 		slog.ErrorContext(ctx, "Giving up waiting for in-flight RPCs during graceful shutdown",
 			slog.Any("rpcs", s.inFlight.Names()))
+	}
+	// FORK-ONLY(substrate-rl): opt-in shutdown auto-suspend; fall back to SIGTERM per actor on error.
+	if s.shutdownSuspendCfg.Enabled && s.suspendRequester != nil {
+		s.gracefulShutdownWithSuspend(ctx, shutdownStart, deadline)
+		return
 	}
 	sessions := s.hostedSessions()
 

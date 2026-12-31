@@ -93,6 +93,8 @@ type Config struct {
 	TemplateReconcilerWorkers   int
 	IncludeErrorDebugInfo       bool
 	PreviewGates                *preview.Gates
+	// FORK-ONLY(substrate-rl): temporary sync-suspend bridge for draining workers.
+	SyncSuspendOnDrainingWorker bool
 
 	Meter metric.Meter
 }
@@ -207,7 +209,9 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 	)
 	reflection.Register(mux)
 	ateapi.RegisterControlServer(mux, controlSrv)
-	ateapi.RegisterWorkerServiceServer(mux, workerservice.New(cfg.Store, controlSrv, cfg.AteletSPIFFEID, cfg.ActorIDCAs, cfg.ActorJWTIssuer, cfg.ActorJWTAuthorities, cfg.PreviewGates))
+	workerSrv := workerservice.New(cfg.Store, controlSrv, cfg.AteletSPIFFEID, cfg.ActorIDCAs, cfg.ActorJWTIssuer, cfg.ActorJWTAuthorities, cfg.PreviewGates)
+	workerSrv.SetSyncSuspendOnDrainingWorker(cfg.SyncSuspendOnDrainingWorker) // FORK-ONLY(substrate-rl)
+	ateapi.RegisterWorkerServiceServer(mux, workerSrv)
 
 	// Drive stored ActorTemplates through the golden actor flow.
 	templateReconciler, err := controlapi.NewActorTemplateReconciler(controlImpl, controlSrv, cfg.TemplateResyncInterval, cfg.TemplateReconcilerWorkers)

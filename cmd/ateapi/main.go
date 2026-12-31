@@ -107,6 +107,8 @@ var (
 
 	showVersion  = pflag.Bool("version", false, "Print version and exit.")
 	previewFlags = pflag.StringSlice("preview", nil, "Preview gates to enable.")
+	// FORK-ONLY(substrate-rl): temporary bridge until upstream PR #4164 merges.
+	syncSuspendOnDrainingWorker = pflag.Bool("sync-suspend-on-draining-worker", false, "When true, RequestActorSuspend from a WORKER_STATE_DRAINING worker runs with DURABILITY_MODE_SYNCHRONOUS and rejects non-MEMORY actors with FailedPrecondition.")
 )
 
 func main() {
@@ -333,6 +335,7 @@ func main() {
 		TemplateReconcilerWorkers:   *templateReconcilerWorkers,
 		IncludeErrorDebugInfo:       config.GetIncludeErrorDebugInfo(),
 		PreviewGates:                previewGates,
+		SyncSuspendOnDrainingWorker: *syncSuspendOnDrainingWorker, // FORK-ONLY(substrate-rl)
 		Meter:                       otel.Meter("ateapi"),
 	})
 	if err != nil {

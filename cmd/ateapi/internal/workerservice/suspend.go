@@ -43,7 +43,12 @@ func (s *Server) RequestActorSuspend(ctx context.Context, req *ateapi.RequestAct
 
 	workerName := req.GetWorker().GetName()
 	actorRef := resources.ActorRefFromObjectRef(req.GetActor())
-	actor, err := s.authorizeHostedActor(ctx, caller, workerName, actorRef, req.GetActorUid())
+	worker, actor, err := s.authorizeHostedActor(ctx, caller, workerName, actorRef, req.GetActorUid())
+	if err != nil {
+		return nil, err
+	}
+	// FORK-ONLY(substrate-rl): bridge to sync durability (MEMORY-only) on DRAINING workers.
+	mode, err := s.resolveDrainingSuspendMode(ctx, worker, actor)
 	if err != nil {
 		return nil, err
 	}
@@ -59,6 +64,7 @@ func (s *Server) RequestActorSuspend(ctx context.Context, req *ateapi.RequestAct
 	resp, err := s.control.SuspendActor(ctx, &ateapi.SuspendActorRequest{
 		Actor: req.GetActor(),
 		Options: &ateapi.SuspendOptions{
+			Mode:    mode, // FORK-ONLY(substrate-rl)
 			Uid:     actor.GetMetadata().GetUid(),
 			Version: actor.GetMetadata().GetVersion(),
 		},
@@ -68,7 +74,7 @@ func (s *Server) RequestActorSuspend(ctx context.Context, req *ateapi.RequestAct
 		// Check again so an Actor the caller no longer hosts is NotFound, as
 		// above. If the caller still hosts it, the ABORTED stands, and the
 		// worker retries against the Actor's new version.
-		if _, authErr := s.authorizeHostedActor(ctx, caller, workerName, actorRef, req.GetActorUid()); apierror.Code(authErr) == codes.NotFound {
+		if _, _, authErr := s.authorizeHostedActor(ctx, caller, workerName, actorRef, req.GetActorUid()); apierror.Code(authErr) == codes.NotFound {
 			return nil, authErr
 		}
 	}
@@ -79,22 +85,24 @@ func (s *Server) RequestActorSuspend(ctx context.Context, req *ateapi.RequestAct
 		slog.String("worker", workerName),
 		slog.String("actor", actorRef.String()),
 		slog.String("actor_uid", req.GetActorUid()),
-		slog.String("node", caller.NodeName))
+		slog.String("node", caller.NodeName),
+		slog.String("worker_state", worker.GetStatus().GetState().String()), // FORK-ONLY(substrate-rl)
+		slog.String("durability_mode", mode.String()))                       // FORK-ONLY(substrate-rl)
 	return &ateapi.RequestActorSuspendResponse{Actor: resp.GetActor()}, nil
 }
 
 // authorizeHostedActor checks that the calling atelet may speak for actorRef:
 // workerName must be on the caller's node, and the actor must be assigned to it.
 // It returns the actor it checked.
-func (s *Server) authorizeHostedActor(ctx context.Context, caller *ateletauth.Caller, workerName string, actorRef resources.ActorRef, actorUID string) (*ateapi.Actor, error) {
+func (s *Server) authorizeHostedActor(ctx context.Context, caller *ateletauth.Caller, workerName string, actorRef resources.ActorRef, actorUID string) (*ateapi.Worker, *ateapi.Actor, error) {
 	// Use authoritative state to authorize the request, never the request
 	// itself: the caller proves which node it is on, and nothing else.
 	worker, err := s.store.GetWorker(ctx, workerName)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, apierror.NotFound("Worker %s not found", workerName).WithCause(err)
+			return nil, nil, apierror.NotFound("Worker %s not found", workerName).WithCause(err)
 		}
-		return nil, fmt.Errorf("while fetching worker %s: %w", workerName, err)
+		return nil, nil, fmt.Errorf("while fetching worker %s: %w", workerName, err)
 	}
 	if worker.GetNodeName() != caller.NodeName {
 		// Do not disclose Workers on other nodes.
@@ -103,20 +111,20 @@ func (s *Server) authorizeHostedActor(ctx context.Context, caller *ateletauth.Ca
 			slog.String("worker_node", worker.GetNodeName()),
 			slog.String("caller_node", caller.NodeName),
 			slog.String("caller_pod", caller.PodName))
-		return nil, apierror.NotFound("Worker %s not found", workerName)
+		return nil, nil, apierror.NotFound("Worker %s not found", workerName)
 	}
 
 	actor, err := s.store.GetActor(ctx, actorRef)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, apierror.NotFound("Actor %s not found", actorRef).WithCause(err)
+			return nil, nil, apierror.NotFound("Actor %s not found", actorRef).WithCause(err)
 		}
-		return nil, fmt.Errorf("while fetching actor %s: %w", actorRef, err)
+		return nil, nil, fmt.Errorf("while fetching actor %s: %w", actorRef, err)
 	}
 	if err := checkActorHostedBy(ctx, actor, workerName, actorUID); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return actor, nil
+	return worker, actor, nil
 }
 
 // checkActorHostedBy reports whether the Worker may speak for this Actor: the

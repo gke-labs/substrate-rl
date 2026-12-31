@@ -71,6 +71,12 @@ type activation struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+
+	// FORK-ONLY(substrate-rl): track open egress connections separately from wg
+	// (which also tracks certificate renewal) for shutdown drain.
+	openConns int
+	draining  bool
+	idleCh    chan struct{}
 }
 
 // Option customizes a Proxy.
@@ -305,6 +311,14 @@ func (e *Proxy) handle(downstream net.Conn, active *activation) {
 		_ = downstream.Close()
 		return
 	}
+	// FORK-ONLY(substrate-rl): reject new egress dials while shutdown suspend is in flight.
+	if active.draining {
+		e.mu.Unlock()
+		slog.DebugContext(active.ctx, "atunnel dropped an egress connection: actor egress is draining",
+			slog.String("actorUID", active.actorUID))
+		_ = downstream.Close()
+		return
+	}
 	if active.dialer == nil {
 		e.mu.Unlock()
 		// The actor sees this as a connection that closes right away, like a
@@ -325,11 +339,13 @@ func (e *Proxy) handle(downstream net.Conn, active *activation) {
 		_ = downstream.Close()
 		return
 	}
+	active.openConns++ // FORK-ONLY(substrate-rl)
 	active.wg.Add(1)
 	e.mu.Unlock()
 
 	go func() {
 		defer active.wg.Done()
+		defer e.connDone(active) // FORK-ONLY(substrate-rl)
 		defer downstream.Close()
 
 		if err := e.configureAcceptedSock(downstream); err != nil {

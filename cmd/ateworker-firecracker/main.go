@@ -45,6 +45,7 @@ import (
 	"go.ate.dev/substrate/internal/ateworker/memborrow"
 	"go.ate.dev/substrate/internal/ateworker/pid1"
 	"go.ate.dev/substrate/internal/ateworker/register"
+	"go.ate.dev/substrate/internal/ateworker/suspend" // FORK-ONLY(substrate-rl)
 	"go.ate.dev/substrate/internal/atunnel"
 	"go.ate.dev/substrate/internal/bootid"
 	"go.ate.dev/substrate/internal/hardware"
@@ -86,7 +87,8 @@ var (
 	otlpRelaySocket = pflag.String("otlp-relay-socket", nodepath.AteletOTLPSocketPath(),
 		"Unix socket of atelet's OTLP relay to export telemetry through.")
 
-	tunnelConfig = atunnel.RegisterFlags(pflag.CommandLine)
+	tunnelConfig       = atunnel.RegisterFlags(pflag.CommandLine)
+	shutdownSuspendCfg = suspend.RegisterShutdownFlags(pflag.CommandLine) // FORK-ONLY(substrate-rl)
 
 	readinessListenAddress = pflag.String("readiness-listen-address", "0.0.0.0:8080", "Address for the HTTP /readyz and /healthz probes")
 	maxActors              = pflag.Int("max-actors", 4000, "How many actors this worker will host at once")
@@ -139,6 +141,10 @@ func do(ctx context.Context) error {
 	}
 	if *usageSampleInterval < minUsageSampleInterval {
 		return fmt.Errorf("--usage-sample-interval must be at least %v, got %v", minUsageSampleInterval, *usageSampleInterval)
+	}
+	// FORK-ONLY(substrate-rl): validate shutdown auto-suspend flags at startup.
+	if err := shutdownSuspendCfg.Validate(workloadGracePeriod); err != nil {
+		return err
 	}
 	bootID, err := bootid.Read(bootid.Path)
 	if err != nil {
@@ -251,6 +257,11 @@ func do(ctx context.Context) error {
 	readiness.AddCheck("registered", svc.epoch.Registered)
 	readiness.AddCheck("sandbox-runtimes", sandboxRuntimes.Reported)
 
+	// FORK-ONLY(substrate-rl): initialize requester before trapping SIGTERM.
+	if err := svc.initShutdownSuspend(*shutdownSuspendCfg, nodepath.WorkerSupportSocket, tunnelConfig.CredentialBundle, tunnelConfig.TrustBundle, tunnelConfig.BrokerIdentity); err != nil {
+		return fmt.Errorf("while configuring shutdown suspend: %w", err)
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM)
 	go func() {
@@ -322,6 +333,9 @@ type AteWorkerService struct {
 	actorLogger         *actorlog.ActorLogger
 	tunnel              *atunnel.Tunnel
 	usage               *workerstats.UsageEmitter
+	// FORK-ONLY(substrate-rl): opt-in shutdown auto-suspend.
+	shutdownSuspendCfg suspend.ShutdownConfig
+	suspendRequester   suspend.SuspendRequester
 
 	actorsMu   sync.RWMutex
 	guestSlots chan struct{}

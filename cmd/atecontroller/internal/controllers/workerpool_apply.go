@@ -172,6 +172,8 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, p
 	args = append(args, "--preview="+strings.Join(slices.Sorted(slices.Values(previewGates)), ","))
 	// FORK-ONLY(substrate-rl): per-pool Firecracker disk size.
 	args = append(args, blockDiskBytesArgs(wp)...)
+	// FORK-ONLY(substrate-rl): per-pool opt-in for worker shutdown auto-suspend.
+	args = append(args, shutdownSuspendArgs(wp)...)
 
 	containerAC := corev1ac.Container().
 		WithName("worker").
