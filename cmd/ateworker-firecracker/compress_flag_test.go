@@ -108,9 +108,21 @@ func TestWithCompressMemorySnapshotsWriteSlots(t *testing.T) {
 	if cap(svcOff.snapshotWrites) != snapshotWriteSlots {
 		t.Fatalf("uncompressed snapshotWrites cap = %d, want %d", cap(svcOff.snapshotWrites), snapshotWriteSlots)
 	}
+	if got := workerMemoryReservedBytes(fc.CodecNone); got != memoryReservedBytes {
+		t.Fatalf("workerMemoryReservedBytes(off) = %d, want %d", got, memoryReservedBytes)
+	}
+	if got := svcOff.unbookedMemory(1 << 30); got != (1<<30)-memoryReservedBytes {
+		t.Fatalf("unbookedMemory(off) = %d, want %d", got, (1<<30)-memoryReservedBytes)
+	}
 	svcOn := NewService("pod", "/bin/fc", false, 100, nil, nil, "boot", nil, WithCompressMemorySnapshots(fc.CodecZstdRaw))
 	if cap(svcOn.snapshotWrites) != compressedSnapshotWriteSlots {
 		t.Fatalf("compressed snapshotWrites cap = %d, want %d", cap(svcOn.snapshotWrites), compressedSnapshotWriteSlots)
+	}
+	if got := workerMemoryReservedBytes(fc.CodecZstdRaw); got != compressedMemoryReservedBytes {
+		t.Fatalf("workerMemoryReservedBytes(on) = %d, want %d", got, compressedMemoryReservedBytes)
+	}
+	if got := svcOn.unbookedMemory(1 << 30); got != (1<<30)-compressedMemoryReservedBytes {
+		t.Fatalf("unbookedMemory(on) = %d, want %d", got, (1<<30)-compressedMemoryReservedBytes)
 	}
 }
 

@@ -293,7 +293,7 @@ func do(ctx context.Context) error {
 		AteletSPIFFEID:       tunnelConfig.BrokerIdentity,
 		Actors:               *maxActors,
 		PodIPs:               register.ParsePodIPs(*podIPs),
-		MemoryReservedBytes:  memoryReservedBytes,
+		MemoryReservedBytes:  workerMemoryReservedBytes(compressCodec),
 		ActorOverhead:        actorOverhead,
 		RuntimeAttributes:    kvmTSCAttrs,
 		Capabilities:         []string{hardware.CapFirecrackerCPUTemplate, capFirecrackerCompressedMemory},

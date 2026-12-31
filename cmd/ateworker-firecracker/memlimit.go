@@ -31,14 +31,28 @@ import (
 )
 
 const (
-	snapshotWriteHeadroom        = 16 << 20
-	snapshotWriteSlots           = 8
-	compressedSnapshotWriteSlots = 4
+	snapshotWriteHeadroom = 16 << 20
+	snapshotWriteSlots    = 8
+	// When compression is enabled, cap concurrent compressed writes to 2 and
+	// budget worst-case per-op heap (3 in-flight ~11 MiB chunk buffers + ~9 MiB
+	// extent/partition slices + read buffers + 2 zstd encoders <= 64 MiB/op)
+	// plus up to 4 concurrent decompressions (2 decoders * ~8.5 MiB <= 96 MiB).
+	compressedSnapshotWriteSlots    = 2
+	compressedSnapshotWriteHeadroom = 64 << 20
+	compressedDecompressHeadroom    = 96 << 20
 	// Baseline Go worker memory reserve plus concurrent snapshot write headroom;
 	// per-actor Go/netns/VMM overhead scales via actorOverhead (4 MiB/actor).
-	workerBaseReserveBytes = 64 << 20
-	memoryReservedBytes    = workerBaseReserveBytes + snapshotWriteSlots*snapshotWriteHeadroom
+	workerBaseReserveBytes        = 64 << 20
+	memoryReservedBytes           = workerBaseReserveBytes + snapshotWriteSlots*snapshotWriteHeadroom
+	compressedMemoryReservedBytes = workerBaseReserveBytes + compressedSnapshotWriteSlots*compressedSnapshotWriteHeadroom + compressedDecompressHeadroom
 )
+
+func workerMemoryReservedBytes(codec fc.CompressCodec) int64 {
+	if codec != fc.CodecNone {
+		return compressedMemoryReservedBytes
+	}
+	return memoryReservedBytes
+}
 
 var (
 	actorOverhead = &ateletpb.RuntimeOverhead{MemoryBytes: 4 << 20, MemoryBytesPerGib: 8 << 20}
@@ -57,7 +71,7 @@ func actorBooking(memoryBytes, limitMemoryBytes int64) int64 {
 }
 
 func (s *AteWorkerService) unbookedMemory(podLimit int64) int64 {
-	unbooked := podLimit - memoryReservedBytes
+	unbooked := podLimit - workerMemoryReservedBytes(s.compressSnapshots)
 	s.actorsMu.RLock()
 	defer s.actorsMu.RUnlock()
 	for _, h := range s.actors {

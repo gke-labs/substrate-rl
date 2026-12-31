@@ -55,11 +55,11 @@ const (
 	maxCompressedLogicalSize = int64(1) << 40 // 1 TiB upper bound on restored logical file size
 	compressChunkBytes       = 8 << 20        // 8 MiB uncompressed input per chunk (matches parZstdChunk)
 	maxCompressedChunks      = 1 << 17        // 131,072 chunks (covers 1 TiB at 8 MiB/chunk)
-	maxCompressedExtents     = 1 << 20        // 1M SEEK_DATA extents cap (~16 MiB metadata worst case)
+	maxCompressedExtents     = 1 << 18        // 262,144 SEEK_DATA extents cap (~9 MiB exts+partitions worst case)
 	compressReadChunkBytes   = 1 << 20        // 1 MiB read buffer per worker
 	compressIOBufBytes       = 256 << 10      // 256 KiB stream buffer
 	parallelWorkers          = 2              // 2-way parallel frame encode/decode
-	maxInFlightChunks        = 3              // 2 encoding + 1 awaiting flush (~32.4 MiB worst case per snapshot)
+	maxInFlightChunks        = 3              // 2 encoding + 1 awaiting flush (~32 MiB encoded chunk buffers alone)
 	maxConcurrentOps         = 4              // per-pod decompression concurrency cap
 	decoderMaxWindowBytes    = 8 << 20        // 8 MiB max decoder window (encoder uses 512 KiB)
 )
