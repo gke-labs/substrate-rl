@@ -9,8 +9,11 @@ require (
 	github.com/hanwen/go-fuse/v2 v2.7.2
 	github.com/klauspost/compress v1.18.7
 	github.com/pierrec/lz4/v4 v4.1.22
+	github.com/zeebo/blake3 v0.3.0
+	go.uber.org/goleak v1.3.0
 	golang.org/x/sync v0.22.0
 	google.golang.org/grpc v1.83.2
+	pgregory.net/rapid v1.3.0
 )
 
 require (
