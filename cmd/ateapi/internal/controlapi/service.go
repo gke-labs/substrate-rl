@@ -115,6 +115,12 @@ func NewRPCService(
 	return s, impl
 }
 
+// SetImageAffinityScheduling enables or disables rendezvous image-affinity
+// placement in the actor scheduler.
+func (s *RPCService) SetImageAffinityScheduling(enabled bool) {
+	s.actorWorkflow.imageAffinityScheduling = enabled
+}
+
 // serviceStore enumerates the exact storage methods needed by
 // the control API and nothing more.
 type serviceStore interface {

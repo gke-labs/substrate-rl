@@ -116,6 +116,7 @@ type ActorWorkflow struct {
 	objectStorePlugin       objectstore.ControlProviderClient
 	clusterSnapshotLocation string
 	gates                   *preview.Gates
+	imageAffinityScheduling bool
 }
 
 // NewActorWorkflow creates a new ActorWorkflow. instruments may be nil.

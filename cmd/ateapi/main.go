@@ -105,8 +105,9 @@ var (
 	templateResyncInterval    = pflag.Duration("template-resync-interval", 20*time.Second, fmt.Sprintf("Interval between actor template resyncs. Must be at least %s.", minResyncInterval))
 	templateReconcilerWorkers = pflag.Int("template-reconciler-workers", controlapi.DefaultTemplateReconcilerWorkers, "Number of concurrent workers on the elected leader reconciling actor templates. Must be at least 1.")
 
-	showVersion  = pflag.Bool("version", false, "Print version and exit.")
-	previewFlags = pflag.StringSlice("preview", nil, "Preview gates to enable.")
+	showVersion             = pflag.Bool("version", false, "Print version and exit.")
+	previewFlags            = pflag.StringSlice("preview", nil, "Preview gates to enable.")
+	imageAffinityScheduling = pflag.Bool("image-affinity-scheduling", false, "Co-locate actors sharing a primary container image onto the same worker node via rendezvous hashing.")
 )
 
 func main() {
@@ -332,6 +333,7 @@ func main() {
 		TemplateResyncInterval:      *templateResyncInterval,
 		TemplateReconcilerWorkers:   *templateReconcilerWorkers,
 		IncludeErrorDebugInfo:       config.GetIncludeErrorDebugInfo(),
+		ImageAffinityScheduling:     *imageAffinityScheduling,
 		PreviewGates:                previewGates,
 		Meter:                       otel.Meter("ateapi"),
 	})
@@ -458,6 +460,7 @@ func logFlagValues(ctx context.Context) {
 		slog.Duration("drain-delay", *drainDelay),
 		slog.Duration("drain-timeout", *drainTimeout),
 		slog.String("snapshot-location", *snapshotLocation),
+		slog.Bool("image-affinity-scheduling", *imageAffinityScheduling),
 		slog.Any("preview", *previewFlags),
 	)
 }
