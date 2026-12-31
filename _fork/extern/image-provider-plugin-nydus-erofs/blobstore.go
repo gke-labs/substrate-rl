@@ -400,7 +400,7 @@ func (a *authManager) SetLeaseAuthVerified(leaseID, digestHex, host string, auth
 	set[leaseID] = struct{}{}
 }
 
-func (a *authManager) RefreshLeaseAuth(leaseID string, auth *imageprovider.RegistryAuth) bool {
+func (a *authManager) RefreshLeaseAuth(leaseID string, auth *imageprovider.RegistryAuth, verifyKey string) bool {
 	if leaseID == "" {
 		return false
 	}
@@ -420,6 +420,10 @@ func (a *authManager) RefreshLeaseAuth(leaseID string, auth *imageprovider.Regis
 	// Preserve updatedAt, verified/rejected state, and verifyKey when neither
 	// credential nor host changed (e.g., periodic no-op RefreshAuth ticks).
 	if hdr == rec.header && newHost == rec.host {
+		if rec.verifyKey == "" && verifyKey != "" {
+			rec.verifyKey = verifyKey
+			a.leaseHeaders[leaseID] = rec
+		}
 		return true
 	}
 	rec.host = newHost
@@ -427,7 +431,7 @@ func (a *authManager) RefreshLeaseAuth(leaseID string, auth *imageprovider.Regis
 	rec.updatedAt = a.seq.Add(1)
 	rec.verified = true
 	rec.rejected = false
-	rec.verifyKey = ""
+	rec.verifyKey = verifyKey
 	a.leaseHeaders[leaseID] = rec
 	return true
 }
@@ -540,12 +544,12 @@ func leaseAuthRank(verified, rejected bool) int {
 	return 1
 }
 
-// ExplicitAuthHeadersForDigest returns distinct explicit credentials bound to
-// active leases for digestHex on host, ordered strictly across three tiers:
-// upstream-verified (newest first) -> TTL-cached (newest first) -> rejected (newest first).
-func (a *authManager) ExplicitAuthHeadersForDigest(digestHex, host string) []string {
+// explicitAuthHeadersPartitioned returns distinct explicit credentials bound to
+// active leases for digestHex on host, split into non-rejected (upstream-verified
+// newest-first, then TTL-cached newest-first) and rejected (newest-first).
+func (a *authManager) explicitAuthHeadersPartitioned(digestHex, host string) (nonRejected, rejected []string) {
 	if digestHex == "" {
-		return nil
+		return nil, nil
 	}
 	type authCandidate struct {
 		header    string
@@ -556,7 +560,7 @@ func (a *authManager) ExplicitAuthHeadersForDigest(digestHex, host string) []str
 	leaseSet := a.digestLeases[digestHex]
 	if len(leaseSet) == 0 {
 		a.mu.RUnlock()
-		return nil
+		return nil, nil
 	}
 	cands := make([]authCandidate, 0, len(leaseSet))
 	for leaseID := range leaseSet {
@@ -575,7 +579,7 @@ func (a *authManager) ExplicitAuthHeadersForDigest(digestHex, host string) []str
 	}
 	a.mu.RUnlock()
 	if len(cands) == 0 {
-		return nil
+		return nil, nil
 	}
 	slices.SortFunc(cands, func(a, b authCandidate) int {
 		if a.rank != b.rank {
@@ -593,14 +597,31 @@ func (a *authManager) ExplicitAuthHeadersForDigest(digestHex, host string) []str
 		return 0
 	})
 	seen := make(map[string]struct{}, len(cands))
-	out := make([]string, 0, len(cands))
 	for _, c := range cands {
 		if _, dup := seen[c.header]; dup {
 			continue
 		}
 		seen[c.header] = struct{}{}
-		out = append(out, c.header)
+		if c.rank == 2 {
+			rejected = append(rejected, c.header)
+		} else {
+			nonRejected = append(nonRejected, c.header)
+		}
 	}
+	return nonRejected, rejected
+}
+
+// ExplicitAuthHeadersForDigest returns distinct explicit credentials bound to
+// active leases for digestHex on host, ordered strictly across three tiers:
+// upstream-verified (newest first) -> TTL-cached (newest first) -> rejected (newest first).
+func (a *authManager) ExplicitAuthHeadersForDigest(digestHex, host string) []string {
+	nonRejected, rejected := a.explicitAuthHeadersPartitioned(digestHex, host)
+	if len(nonRejected) == 0 && len(rejected) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(nonRejected)+len(rejected))
+	out = append(out, nonRejected...)
+	out = append(out, rejected...)
 	return out
 }
 
@@ -666,14 +687,47 @@ func (a *authManager) MarkAuthRejected(digestHex, host, header string) {
 	}
 }
 
+// MarkAuthAccepted promotes active leases for digestHex on host carrying header
+// out of the rejected tier after a successful read so transient 401/403 errors
+// do not permanently demote a valid credential.
+func (a *authManager) MarkAuthAccepted(digestHex, host, header string) {
+	if digestHex == "" {
+		return
+	}
+	a.mu.Lock()
+	for leaseID := range a.digestLeases[digestHex] {
+		rec, ok := a.leaseHeaders[leaseID]
+		if !ok || rec.header != header {
+			continue
+		}
+		if rec.host != "" && rec.host != host {
+			continue
+		}
+		if rec.rejected || !rec.verified {
+			rec.rejected = false
+			rec.verified = true
+			a.leaseHeaders[leaseID] = rec
+		}
+	}
+	a.mu.Unlock()
+}
+
 // AuthHeaderForDigest returns the highest-priority explicit credential bound to
 // an active lease for digestHex on host (upstream-verified leases outrank
-// TTL-cached leases). Only when no lease for digestHex carries explicit
-// credentials (and allowAmbientGCE is enabled) does it fall back to the
-// ambient GCE metadata token.
+// TTL-cached leases). When every explicit credential has been rejected and an
+// ambient/anonymous lease exists for (digestHex, host), it prefers the ambient
+// or anonymous credential instead of returning a rejected explicit credential.
+// Explicit-only digests never fall back to ambient GCE.
 func (a *authManager) AuthHeaderForDigest(ctx context.Context, digestHex, host string, forceRefresh bool) string {
-	if hdrs := a.ExplicitAuthHeadersForDigest(digestHex, host); len(hdrs) > 0 {
-		return hdrs[0]
+	nonRejected, rejected := a.explicitAuthHeadersPartitioned(digestHex, host)
+	if len(nonRejected) > 0 {
+		return nonRejected[0]
+	}
+	if a.HasAmbientLeaseForDigest(digestHex, host) {
+		return a.ResolveAuth(ctx, host, "", forceRefresh)
+	}
+	if len(rejected) > 0 {
+		return rejected[0]
 	}
 	return a.ResolveAuth(ctx, host, "", forceRefresh)
 }
@@ -932,47 +986,97 @@ func (s *BlobStore) doAuthRequestForDigest(ctx context.Context, digestHex, host,
 	tried := make(map[string]struct{})
 	var lastAuthResp *http.Response
 
-	for len(tried) < maxExplicitAuthAttempts {
-		candidates := s.auth.ExplicitAuthHeadersForDigest(digestHex, host)
-		nextHdr := ""
-		for _, hdr := range candidates {
-			if _, seen := tried[hdr]; !seen {
-				nextHdr = hdr
-				break
-			}
-		}
-		if nextHdr == "" {
-			break
-		}
+	closeLastAuthResp := func() {
 		if lastAuthResp != nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(lastAuthResp.Body, 512))
 			_ = lastAuthResp.Body.Close()
 			lastAuthResp = nil
 		}
-		tried[nextHdr] = struct{}{}
-		resp, err := s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, true, func(bool) string {
-			return nextHdr
+	}
+
+	tryExplicit := func(pick func() []string) (*http.Response, error) {
+		for len(tried) < maxExplicitAuthAttempts {
+			candidates := pick()
+			nextHdr := ""
+			for _, hdr := range candidates {
+				if _, seen := tried[hdr]; !seen {
+					nextHdr = hdr
+					break
+				}
+			}
+			if nextHdr == "" {
+				return nil, nil
+			}
+			closeLastAuthResp()
+			tried[nextHdr] = struct{}{}
+			resp, err := s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, true, func(bool) string {
+				return nextHdr
+			})
+			if err != nil {
+				return nil, err
+			}
+			if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+				if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+					s.auth.MarkAuthAccepted(digestHex, host, nextHdr)
+				}
+				return resp, nil
+			}
+			s.auth.MarkAuthRejected(digestHex, host, nextHdr)
+			lastAuthResp = resp
+		}
+		return nil, nil
+	}
+
+	// 1. Try non-rejected explicit credentials first (verified -> TTL-cached).
+	if resp, err := tryExplicit(func() []string {
+		nonRejected, _ := s.auth.explicitAuthHeadersPartitioned(digestHex, host)
+		return nonRejected
+	}); err != nil || resp != nil {
+		return resp, err
+	}
+
+	// 2. When no non-rejected explicit credential remains and an ambient/anonymous
+	// lease exists for (digestHex, host), try ambient/anonymous BEFORE retrying
+	// already-rejected explicit credentials.
+	triedAmbient := false
+	if s.auth.HasAmbientLeaseForDigest(digestHex, host) {
+		triedAmbient = true
+		resp, err := s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, false, func(forceRefresh bool) string {
+			return s.auth.ResolveAuth(ctx, host, "", forceRefresh)
 		})
 		if err != nil {
+			closeLastAuthResp()
 			return nil, err
 		}
 		if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+			closeLastAuthResp()
+			if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+				s.auth.MarkAuthAccepted(digestHex, host, "")
+			}
 			return resp, nil
 		}
-		s.auth.MarkAuthRejected(digestHex, host, nextHdr)
+		s.auth.MarkAuthRejected(digestHex, host, "")
+		closeLastAuthResp()
 		lastAuthResp = resp
 	}
 
-	if lastAuthResp != nil {
-		// Explicit-only digests never fall back to ambient GCE; only fall back
-		// when another active lease for (digestHex, host) has header == "".
-		if !s.auth.HasAmbientLeaseForDigest(digestHex, host) {
-			return lastAuthResp, nil
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(lastAuthResp.Body, 512))
-		_ = lastAuthResp.Body.Close()
+	// 3. Fall back to previously rejected explicit credentials (in case a transient
+	// upstream 401/403 recovered), still capped by maxExplicitAuthAttempts.
+	if resp, err := tryExplicit(func() []string {
+		_, rejected := s.auth.explicitAuthHeadersPartitioned(digestHex, host)
+		return rejected
+	}); err != nil || resp != nil {
+		return resp, err
 	}
 
+	if lastAuthResp != nil {
+		return lastAuthResp, nil
+	}
+	if triedAmbient {
+		return nil, errors.New("ambient auth request failed without response")
+	}
+
+	// 4. Unleased digest (no explicit or ambient lease recorded): use ambient/anonymous resolver.
 	resp, err := s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, false, func(forceRefresh bool) string {
 		return s.auth.ResolveAuth(ctx, host, "", forceRefresh)
 	})
@@ -981,6 +1085,8 @@ func (s *BlobStore) doAuthRequestForDigest(ctx context.Context, digestHex, host,
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		s.auth.MarkAuthRejected(digestHex, host, "")
+	} else if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		s.auth.MarkAuthAccepted(digestHex, host, "")
 	}
 	return resp, nil
 }

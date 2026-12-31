@@ -28,7 +28,8 @@ type ttlCacheEntry struct {
 // ttlSetCache is a concurrency-safe, O(1) bounded TTL set backed by a map and
 // doubly-linked list. Because callers use a fixed TTL per cache instance and
 // the clock is read under the write lock, the list stays ordered from newest
-// (front) to oldest (back), allowing O(1) amortized expiry and LRU eviction.
+// (front) to oldest (back), allowing O(1) amortized expiry and oldest-first
+// eviction.
 type ttlSetCache struct {
 	mu         sync.RWMutex
 	maxEntries int
@@ -42,22 +43,12 @@ func newTTLSetCache(maxEntries int) *ttlSetCache {
 }
 
 func newTTLSetCacheWithClock(maxEntries int, now func() time.Time) *ttlSetCache {
-	if now == nil {
-		now = time.Now
-	}
 	return &ttlSetCache{
 		maxEntries: maxEntries,
 		entries:    make(map[string]*list.Element),
 		order:      list.New(),
 		now:        now,
 	}
-}
-
-func (c *ttlSetCache) nowTime() time.Time {
-	if c.now != nil {
-		return c.now()
-	}
-	return time.Now()
 }
 
 func (c *ttlSetCache) Has(key string) bool {
@@ -70,7 +61,7 @@ func (c *ttlSetCache) Has(key string) bool {
 	if ok {
 		exp = el.Value.(*ttlCacheEntry).exp
 	}
-	now := c.nowTime()
+	now := c.now()
 	c.mu.RUnlock()
 	return ok && now.Before(exp)
 }
@@ -81,7 +72,7 @@ func (c *ttlSetCache) Add(key string, ttl time.Duration) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.nowTime()
+	now := c.now()
 	exp := now.Add(ttl)
 	if el, ok := c.entries[key]; ok {
 		el.Value.(*ttlCacheEntry).exp = exp
@@ -99,7 +90,7 @@ func (c *ttlSetCache) Add(key string, ttl time.Duration) {
 		c.order.Remove(back)
 		back = prev
 	}
-	// Hard-cap active entries at maxEntries via LRU eviction.
+	// Hard-cap active entries at maxEntries by evicting the oldest-expiry tail.
 	for len(c.entries) >= c.maxEntries {
 		back := c.order.Back()
 		if back == nil {

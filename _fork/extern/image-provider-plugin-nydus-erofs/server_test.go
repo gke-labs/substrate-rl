@@ -1601,7 +1601,7 @@ func TestRefreshLeaseAuthUnchangedPreservesState(t *testing.T) {
 	am.mu.RUnlock()
 
 	// Unchanged RefreshLeaseAuth must preserve updatedAt, verified, rejected, and verifyKey.
-	if !am.RefreshLeaseAuth("lease-1", authA) {
+	if !am.RefreshLeaseAuth("lease-1", authA, "vk-a") {
 		t.Fatalf("RefreshLeaseAuth(unchanged) = false, want true")
 	}
 	am.mu.RLock()
@@ -1619,7 +1619,7 @@ func TestRefreshLeaseAuthUnchangedPreservesState(t *testing.T) {
 	if !rejBefore.rejected || rejBefore.verified || rejBefore.verifyKey != "vk-a" {
 		t.Fatalf("unexpected state after MarkAuthRejected: %+v", rejBefore)
 	}
-	if !am.RefreshLeaseAuth("lease-1", authA) {
+	if !am.RefreshLeaseAuth("lease-1", authA, "vk-a") {
 		t.Fatalf("RefreshLeaseAuth(unchanged rejected) = false, want true")
 	}
 	am.mu.RLock()
@@ -1629,16 +1629,16 @@ func TestRefreshLeaseAuthUnchangedPreservesState(t *testing.T) {
 		t.Fatalf("unchanged RefreshLeaseAuth cleared rejected/verifyKey: got %+v, want %+v", rejAfter, rejBefore)
 	}
 
-	// Actual token rotation must reset verified=true, rejected=false, verifyKey="", and bump updatedAt.
+	// Actual token rotation must reset verified=true, rejected=false, store new verifyKey, and bump updatedAt.
 	authRotated := &imageprovider.RegistryAuth{RegistryToken: "tok-rotated", ServerAddress: host}
-	if !am.RefreshLeaseAuth("lease-1", authRotated) {
+	if !am.RefreshLeaseAuth("lease-1", authRotated, "vk-rotated") {
 		t.Fatalf("RefreshLeaseAuth(rotated) = false, want true")
 	}
 	am.mu.RLock()
 	rot := am.leaseHeaders["lease-1"]
 	am.mu.RUnlock()
-	if rot.header != "Bearer tok-rotated" || !rot.verified || rot.rejected || rot.verifyKey != "" || rot.updatedAt <= rejAfter.updatedAt {
-		t.Fatalf("rotated RefreshLeaseAuth state = %+v, want verified=true rejected=false verifyKey=\"\" updatedAt>%d", rot, rejAfter.updatedAt)
+	if rot.header != "Bearer tok-rotated" || !rot.verified || rot.rejected || rot.verifyKey != "vk-rotated" || rot.updatedAt <= rejAfter.updatedAt {
+		t.Fatalf("rotated RefreshLeaseAuth state = %+v, want verified=true rejected=false verifyKey=\"vk-rotated\" updatedAt>%d", rot, rejAfter.updatedAt)
 	}
 }
 
@@ -1805,7 +1805,7 @@ func TestFetchWindowPicksUpRotatedCredentialMidRetry(t *testing.T) {
 		reqMu.Unlock()
 		if auth == "Bearer tok-old" {
 			// Simulate RefreshAuth rotating the lease token mid-flight while 401 is returned.
-			store.auth.RefreshLeaseAuth("lease-rot", &imageprovider.RegistryAuth{RegistryToken: "tok-rotated"})
+			store.auth.RefreshLeaseAuth("lease-rot", &imageprovider.RegistryAuth{RegistryToken: "tok-rotated"}, "")
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -2090,6 +2090,8 @@ func TestConcurrentReleaseDuringInFlightTagRefPrepare(t *testing.T) {
 			bootBDone := make(chan struct{})
 			unblockCfgB := make(chan struct{})
 			var bootBDoneOnce sync.Once
+			var unblockCfgBOnce sync.Once
+			closeUnblockCfgB := func() { unblockCfgBOnce.Do(func() { close(unblockCfgB) }) }
 
 			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -2122,6 +2124,7 @@ func TestConcurrentReleaseDuringInFlightTagRefPrepare(t *testing.T) {
 				}
 			}))
 			defer reg.Close()
+			defer closeUnblockCfgB()
 
 			host := strings.TrimPrefix(reg.URL, "http://")
 			refA := host + "/" + imgA.repo + "@sha256:" + imgA.manifestHex
@@ -2171,7 +2174,7 @@ func TestConcurrentReleaseDuringInFlightTagRefPrepare(t *testing.T) {
 			if _, err := srv.ReconcileImages(ctx, &imageprovider.ReconcileImagesRequest{}); err != nil {
 				t.Fatalf("ReconcileImages: %v", err)
 			}
-			close(unblockCfgB)
+			closeUnblockCfgB()
 
 			if err := <-prepBErrCh; err != nil {
 				t.Fatalf("in-flight tag-ref PrepareImage(B) failed after concurrent release/reconcile: %v", err)
@@ -2306,13 +2309,15 @@ func TestReleaseRefreshesMtimeForHotImage(t *testing.T) {
 	oldB := time.Now().Add(-5 * time.Minute)
 	_ = os.Chtimes(filepath.Join(bootsDir, keyA+".boot"), oldA, oldA)
 	_ = os.Chtimes(filepath.Join(bootsDir, keyA+".config.json"), oldA, oldA)
+	_ = os.Chtimes(filepath.Join(bootsDir, keyA+".sha256"), oldA, oldA)
 	if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-b"}); err != nil {
 		t.Fatalf("ReleaseImage(B): %v", err)
 	}
 	_ = os.Chtimes(filepath.Join(bootsDir, keyB+".boot"), oldB, oldB)
 	_ = os.Chtimes(filepath.Join(bootsDir, keyB+".config.json"), oldB, oldB)
+	_ = os.Chtimes(filepath.Join(bootsDir, keyB+".sha256"), oldB, oldB)
 
-	// Measure one pair's disk size and set budget to hold only 1 pair.
+	// Measure one entry's disk size and set budget to hold only 1 entry.
 	stBoot, err := os.Stat(filepath.Join(bootsDir, keyA+".boot"))
 	if err != nil {
 		t.Fatal(err)
@@ -2321,7 +2326,11 @@ func TestReleaseRefreshesMtimeForHotImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.maxBootDiskBytes = stBoot.Size() + stCfg.Size() + 16
+	stSum, err := os.Stat(filepath.Join(bootsDir, keyA+".sha256"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.maxBootDiskBytes = stBoot.Size() + stCfg.Size() + stSum.Size() + 16
 
 	// Now release A: its mtime should be refreshed to now, so idle B is evicted and A is kept.
 	if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-a"}); err != nil {
@@ -2368,8 +2377,12 @@ func TestConcurrentTagDigestOverlapDeferredCleanup(t *testing.T) {
 			imgData := newTestOCIImage(t)
 			var cfgCalls atomic.Int64
 			tagBootServed := make(chan struct{})
+			tagCfgStarted := make(chan struct{})
 			unblockTagCfg := make(chan struct{})
 			var tagBootOnce sync.Once
+			var tagCfgOnce sync.Once
+			var unblockTagCfgOnce sync.Once
+			closeUnblockTagCfg := func() { unblockTagCfgOnce.Do(func() { close(unblockTagCfg) }) }
 
 			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -2390,6 +2403,7 @@ func TestConcurrentTagDigestOverlapDeferredCleanup(t *testing.T) {
 				case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
 					if cfgCalls.Add(1) == 1 {
 						// First config fetch belongs to the tag PrepareImage: stall until digest lease releases, then 404.
+						tagCfgOnce.Do(func() { close(tagCfgStarted) })
 						<-unblockTagCfg
 						w.WriteHeader(http.StatusNotFound)
 						return
@@ -2401,6 +2415,7 @@ func TestConcurrentTagDigestOverlapDeferredCleanup(t *testing.T) {
 				}
 			}))
 			defer reg.Close()
+			defer closeUnblockTagCfg()
 
 			host := strings.TrimPrefix(reg.URL, "http://")
 			tagRef := host + "/" + imgData.repo + ":v1"
@@ -2425,8 +2440,9 @@ func TestConcurrentTagDigestOverlapDeferredCleanup(t *testing.T) {
 				tagErrCh <- err
 			}()
 
-			// Wait until the tag prepare has written .boot and holds inFlightDisk[cacheKey].
+			// Wait until the tag prepare has written .boot, started its config GET, and holds inFlightDisk[cacheKey].
 			<-tagBootServed
+			<-tagCfgStarted
 			cacheKey := imageScopeKey(host, imgData.repo, imgData.manifestHex)
 			bootPath := filepath.Join(cacheDir, "boots", cacheKey+".boot")
 			cfgPath := filepath.Join(cacheDir, "boots", cacheKey+".config.json")
@@ -2443,17 +2459,15 @@ func TestConcurrentTagDigestOverlapDeferredCleanup(t *testing.T) {
 			if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
 				ImageRef: digestRef, LeaseId: "lease-digest", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
 			}); err != nil {
-				close(unblockTagCfg)
 				t.Fatalf("PrepareImage(digest): %v", err)
 			}
 			if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-digest"}); err != nil {
-				close(unblockTagCfg)
 				t.Fatalf("ReleaseImage(digest): %v", err)
 			}
 
 			// Now let the stalled tag config fetch fail with 404; its final pinDiskWrite unpin
 			// must retry deferred eviction/pruning.
-			close(unblockTagCfg)
+			closeUnblockTagCfg()
 			if err := <-tagErrCh; err == nil {
 				t.Fatal("PrepareImage(tag) unexpectedly succeeded on 404 config")
 			}
@@ -2498,8 +2512,12 @@ func TestConcurrentReconcileOverlapDeferredCleanup(t *testing.T) {
 			imgData := newTestOCIImage(t)
 			var cfgCalls atomic.Int64
 			tagBootServed := make(chan struct{})
+			tagCfgStarted := make(chan struct{})
 			unblockTagCfg := make(chan struct{})
 			var tagBootOnce sync.Once
+			var tagCfgOnce sync.Once
+			var unblockTagCfgOnce sync.Once
+			closeUnblockTagCfg := func() { unblockTagCfgOnce.Do(func() { close(unblockTagCfg) }) }
 
 			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -2519,6 +2537,7 @@ func TestConcurrentReconcileOverlapDeferredCleanup(t *testing.T) {
 					tagBootOnce.Do(func() { close(tagBootServed) })
 				case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
 					if cfgCalls.Add(1) == 1 {
+						tagCfgOnce.Do(func() { close(tagCfgStarted) })
 						<-unblockTagCfg
 						w.WriteHeader(http.StatusNotFound)
 						return
@@ -2530,6 +2549,7 @@ func TestConcurrentReconcileOverlapDeferredCleanup(t *testing.T) {
 				}
 			}))
 			defer reg.Close()
+			defer closeUnblockTagCfg()
 
 			host := strings.TrimPrefix(reg.URL, "http://")
 			tagRef := host + "/" + imgData.repo + ":v1"
@@ -2555,6 +2575,7 @@ func TestConcurrentReconcileOverlapDeferredCleanup(t *testing.T) {
 			}()
 
 			<-tagBootServed
+			<-tagCfgStarted
 			cacheKey := imageScopeKey(host, imgData.repo, imgData.manifestHex)
 			bootPath := filepath.Join(cacheDir, "boots", cacheKey+".boot")
 			cfgPath := filepath.Join(cacheDir, "boots", cacheKey+".config.json")
@@ -2569,16 +2590,14 @@ func TestConcurrentReconcileOverlapDeferredCleanup(t *testing.T) {
 			if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
 				ImageRef: digestRef, LeaseId: "lease-digest", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
 			}); err != nil {
-				close(unblockTagCfg)
 				t.Fatalf("PrepareImage(digest): %v", err)
 			}
 			// ReconcileImages(empty) evicts digest lease while tag still holds inFlightDisk.
 			if _, err := srv.ReconcileImages(ctx, &imageprovider.ReconcileImagesRequest{}); err != nil {
-				close(unblockTagCfg)
 				t.Fatalf("ReconcileImages: %v", err)
 			}
 
-			close(unblockTagCfg)
+			closeUnblockTagCfg()
 			if err := <-tagErrCh; err == nil {
 				t.Fatal("PrepareImage(tag) unexpectedly succeeded on 404 config")
 			}
@@ -2701,6 +2720,8 @@ func TestRestartRecoveredLeaseReleaseDuringFailedPrepare(t *testing.T) {
 			headStarted := make(chan struct{})
 			unblockHead := make(chan struct{})
 			var headOnce sync.Once
+			var unblockHeadOnce sync.Once
+			closeUnblockHead := func() { unblockHeadOnce.Do(func() { close(unblockHead) }) }
 
 			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodHead && r.URL.Path == "/v2/"+imgData.repo+"/manifests/sha256:"+imgData.manifestHex {
@@ -2712,6 +2733,7 @@ func TestRestartRecoveredLeaseReleaseDuringFailedPrepare(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 			}))
 			defer reg.Close()
+			defer closeUnblockHead()
 
 			host := strings.TrimPrefix(reg.URL, "http://")
 			digestRef := host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
@@ -2766,14 +2788,22 @@ func TestRestartRecoveredLeaseReleaseDuringFailedPrepare(t *testing.T) {
 			}()
 			<-headStarted
 
+			// Assert both inFlightPrep and inFlightDisk pins are active while digest HEAD is in flight.
+			srv.mu.RLock()
+			gotPrep := srv.inFlightPrep[cacheKey]
+			gotDisk := srv.inFlightDisk[cacheKey]
+			srv.mu.RUnlock()
+			if gotPrep <= 0 || gotDisk <= 0 {
+				t.Fatalf("expected active pins during digest HEAD, got inFlightPrep=%d inFlightDisk=%d", gotPrep, gotDisk)
+			}
+
 			// Release the recovered last lease while inFlightPrep > 0 (and s.byKey has no entry).
 			if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "recovered-lease"}); err != nil {
-				close(unblockHead)
 				t.Fatalf("ReleaseImage(recovered-lease): %v", err)
 			}
 
 			// Let HEAD fail with 404; final unpin must retry deferred cleanup.
-			close(unblockHead)
+			closeUnblockHead()
 			if err := <-prepErrCh; err == nil {
 				t.Fatal("PrepareImage unexpectedly succeeded on 404 HEAD")
 			}
@@ -2788,6 +2818,710 @@ func TestRestartRecoveredLeaseReleaseDuringFailedPrepare(t *testing.T) {
 				if !os.IsNotExist(bootErr) || !os.IsNotExist(cfgErr) {
 					t.Fatalf("expected files removed for cap=%d after recovered lease release + failed prepare, got bootErr=%v cfgErr=%v", tc.maxDiskBytes, bootErr, cfgErr)
 				}
+			}
+		})
+	}
+}
+
+func TestRejectedExplicitPrefersAmbientOverRejected(t *testing.T) {
+	blobPayload := bytes.Repeat([]byte("A"), 4096)
+	scopeKey := strings.Repeat("7", 64)
+
+	var reqMu sync.Mutex
+	var seenAuths []string
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		reqMu.Lock()
+		seenAuths = append(seenAuths, auth)
+		reqMu.Unlock()
+		if auth == "" {
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(blobPayload)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer reg.Close()
+	host := strings.TrimPrefix(reg.URL, "http://")
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		WindowSizeBytes:  4096,
+		UpstreamScheme:   "http",
+	})
+
+	// Register an already-rejected explicit lease AND an ambient/anonymous lease on the same digest.
+	store.auth.SetLeaseAuthVerified("lease-bad", scopeKey, host, &imageprovider.RegistryAuth{RegistryToken: "tok-bad"}, true, "vk-bad")
+	store.auth.MarkAuthRejected(scopeKey, host, "Bearer tok-bad")
+	store.auth.SetLeaseAuthVerified("lease-anon", scopeKey, host, nil, true, "vk-anon")
+
+	// AuthHeaderForDigest must prefer ambient/anonymous over rejected explicit creds.
+	if got := store.auth.AuthHeaderForDigest(context.Background(), scopeKey, host, false); got != "" {
+		t.Fatalf("AuthHeaderForDigest = %q, want \"\" (ambient/anonymous preferred over rejected explicit)", got)
+	}
+
+	// Cold read must go straight to ambient/anonymous on the first request without retrying rejected explicit creds.
+	resp, err := store.doAuthRequestForDigest(context.Background(), scopeKey, host, reg.URL+"/v2/ns/repo/blobs/sha256:"+scopeKey, nil)
+	if err != nil {
+		t.Fatalf("doAuthRequestForDigest: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", resp.StatusCode)
+	}
+	reqMu.Lock()
+	gotAuths := append([]string(nil), seenAuths...)
+	reqMu.Unlock()
+	if len(gotAuths) != 1 || gotAuths[0] != "" {
+		t.Fatalf("seen Authorization headers = %q, want single ambient/anonymous request [\"\"]", gotAuths)
+	}
+
+	// Explicit-only digest (no ambient lease) with rejected cred must still NOT fall back to ambient.
+	explicitOnlyKey := strings.Repeat("8", 64)
+	store.auth.SetLeaseAuthVerified("lease-only-bad", explicitOnlyKey, host, &imageprovider.RegistryAuth{RegistryToken: "tok-only-bad"}, true, "vk-only")
+	store.auth.MarkAuthRejected(explicitOnlyKey, host, "Bearer tok-only-bad")
+	if got := store.auth.AuthHeaderForDigest(context.Background(), explicitOnlyKey, host, false); got != "Bearer tok-only-bad" {
+		t.Fatalf("AuthHeaderForDigest(explicit-only) = %q, want %q", got, "Bearer tok-only-bad")
+	}
+	reqMu.Lock()
+	seenAuths = nil
+	reqMu.Unlock()
+	resp2, err := store.doAuthRequestForDigest(context.Background(), explicitOnlyKey, host, reg.URL+"/v2/ns/repo/blobs/sha256:"+explicitOnlyKey, nil)
+	if err != nil {
+		t.Fatalf("doAuthRequestForDigest(explicit-only): %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("explicit-only status = %d, want 401 (must never fall back to ambient)", resp2.StatusCode)
+	}
+	reqMu.Lock()
+	gotExplicitOnly := append([]string(nil), seenAuths...)
+	reqMu.Unlock()
+	if len(gotExplicitOnly) != 1 || gotExplicitOnly[0] != "Bearer tok-only-bad" {
+		t.Fatalf("explicit-only seen Authorization headers = %q, want [\"Bearer tok-only-bad\"]", gotExplicitOnly)
+	}
+}
+
+func TestMarkAuthAcceptedClearsRejectedOnReadSuccess(t *testing.T) {
+	scopeKey := strings.Repeat("9", 64)
+	var rejectOnce atomic.Bool
+	rejectOnce.Store(true)
+
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer tok-flaky" {
+			if rejectOnce.Swap(false) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer reg.Close()
+	host := strings.TrimPrefix(reg.URL, "http://")
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	store.auth.SetLeaseAuthVerified("lease-flaky", scopeKey, host, &imageprovider.RegistryAuth{RegistryToken: "tok-flaky"}, true, "vk-flaky")
+	store.auth.SetLeaseAuthVerified("lease-cached", scopeKey, host, &imageprovider.RegistryAuth{RegistryToken: "tok-cached"}, false, "vk-cached")
+
+	// First read fails transiently (401 -> tok-flaky marked rejected).
+	resp1, err := store.doAuthRequestForDigest(context.Background(), scopeKey, host, reg.URL+"/v2/ns/repo/blobs/sha256:"+scopeKey, nil)
+	if err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	_ = resp1.Body.Close()
+
+	// Next read succeeds with tok-flaky (after tok-cached gets 403) and must clear rejected=false, verified=true.
+	resp2, err := store.doAuthRequestForDigest(context.Background(), scopeKey, host, reg.URL+"/v2/ns/repo/blobs/sha256:"+scopeKey, nil)
+	if err != nil {
+		t.Fatalf("second read: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusPartialContent {
+		t.Fatalf("second read status = %d, want 206", resp2.StatusCode)
+	}
+
+	store.auth.mu.RLock()
+	rec := store.auth.leaseHeaders["lease-flaky"]
+	store.auth.mu.RUnlock()
+	if rec.rejected || !rec.verified {
+		t.Fatalf("lease-flaky state after successful read = %+v, want rejected=false verified=true", rec)
+	}
+	if got := store.auth.AuthHeaderForDigest(context.Background(), scopeKey, host, false); got != "Bearer tok-flaky" {
+		t.Fatalf("AuthHeaderForDigest = %q, want %q", got, "Bearer tok-flaky")
+	}
+}
+
+func TestRefreshAuthChangedCredEvictsTTLOnColdReject(t *testing.T) {
+	imgData := newTestOCIImage(t)
+	var headCallsTokB atomic.Int64
+
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		switch r.URL.Path {
+		case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
+			if r.Method == http.MethodHead && auth == "Bearer tok-b" {
+				headCallsTokB.Add(1)
+			}
+			w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(imgData.manifestRaw)
+			}
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.configRaw)
+		case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(imgData.bootTarGz)
+		default:
+			// Cold data blob read rejects tok-b with 403.
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer reg.Close()
+
+	host := strings.TrimPrefix(reg.URL, "http://")
+	digestRef := host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	srv := newNydusEROFSServer(store, root, t.TempDir(), t.TempDir())
+	srv.accessVerifyTTL = 5 * time.Minute
+
+	ctx := context.Background()
+	authA := &imageprovider.RegistryAuth{RegistryToken: "tok-a", ServerAddress: host}
+	authB := &imageprovider.RegistryAuth{RegistryToken: "tok-b", ServerAddress: host}
+
+	// Prepare lease-a with tok-a and seed accessVerifyCache for tok-b.
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: digestRef, LeaseId: "lease-a", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authA,
+	}); err != nil {
+		t.Fatalf("PrepareImage(lease-a): %v", err)
+	}
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: digestRef, LeaseId: "lease-b-seed", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authB,
+	}); err != nil {
+		t.Fatalf("PrepareImage(lease-b-seed): %v", err)
+	}
+	if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-b-seed"}); err != nil {
+		t.Fatalf("ReleaseImage(lease-b-seed): %v", err)
+	}
+	if got := headCallsTokB.Load(); got != 1 {
+		t.Fatalf("headCallsTokB after seed = %d, want 1", got)
+	}
+
+	// Rotate lease-a from tok-a to tok-b via RefreshAuth.
+	if _, err := srv.RefreshAuth(ctx, &imageprovider.RefreshAuthRequest{
+		LeaseId: "lease-a", Auth: authB,
+	}); err != nil {
+		t.Fatalf("RefreshAuth: %v", err)
+	}
+
+	// Trigger a cold blob read that fails with 403 for tok-b; this must evict tok-b's TTL cache entry.
+	cacheKey := imageScopeKey(host, imgData.repo, imgData.manifestHex)
+	resp, err := store.doAuthRequestForDigest(ctx, cacheKey, host, reg.URL+"/v2/"+imgData.repo+"/blobs/sha256:"+strings.Repeat("f", 64), nil)
+	if err != nil {
+		t.Fatalf("cold blob read: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cold blob read status = %d, want 403", resp.StatusCode)
+	}
+
+	// Next PrepareImage with tok-b must miss TTL cache and perform an upstream HEAD.
+	if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+		ImageRef: digestRef, LeaseId: "lease-b-after", Form: imageprovider.LayerForm_LAYER_FORM_EROFS, Auth: authB,
+	}); err != nil {
+		t.Fatalf("PrepareImage(lease-b-after): %v", err)
+	}
+	if got := headCallsTokB.Load(); got != 2 {
+		t.Fatalf("headCallsTokB after cold 403 = %d, want 2 (RefreshAuth must set verifyKey so MarkAuthRejected evicts TTL cache)", got)
+	}
+}
+
+func TestBootDiskCacheDetectsEmptyConfigAndCorruptBoot(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		corrupt func(t *testing.T, bootPath, cfgPath string)
+	}{
+		{
+			name: "empty_config_json",
+			corrupt: func(t *testing.T, _, cfgPath string) {
+				if err := os.WriteFile(cfgPath, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "one_byte_corrupt_boot",
+			corrupt: func(t *testing.T, bootPath, _ string) {
+				b, err := os.ReadFile(bootPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(b) == 0 {
+					t.Fatal("boot file unexpectedly empty")
+				}
+				// Flip the last byte (beyond the EROFS superblock header) to ensure SHA-256 catches it.
+				b[len(b)-1] ^= 0x01
+				if err := os.WriteFile(bootPath, b, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imgData := newTestOCIImage(t)
+			var bootTarGets atomic.Int64
+			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
+					w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+					w.WriteHeader(http.StatusOK)
+					if r.Method != http.MethodHead {
+						_, _ = w.Write(imgData.manifestRaw)
+					}
+				case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgData.configRaw)
+				case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+					bootTarGets.Add(1)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgData.bootTarGz)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer reg.Close()
+
+			host := strings.TrimPrefix(reg.URL, "http://")
+			digestRef := host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+			cacheKey := imageScopeKey(host, imgData.repo, imgData.manifestHex)
+
+			store := newBlobStoreWithOptions(BlobStoreOptions{
+				ChunkCacheBytes:  1 << 20,
+				WindowCacheBytes: 1 << 20,
+				UpstreamScheme:   "http",
+			})
+			root := newEROFSRoot(store)
+			cacheDir := t.TempDir()
+			srv := newNydusEROFSServer(store, root, t.TempDir(), cacheDir)
+			srv.maxBootDiskBytes = 10 << 20
+
+			ctx := context.Background()
+			resp1, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+				ImageRef: digestRef, LeaseId: "lease-1", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+			})
+			if err != nil {
+				t.Fatalf("PrepareImage(1): %v", err)
+			}
+			if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-1"}); err != nil {
+				t.Fatalf("ReleaseImage(1): %v", err)
+			}
+
+			bootPath := filepath.Join(cacheDir, "boots", cacheKey+".boot")
+			cfgPath := filepath.Join(cacheDir, "boots", cacheKey+".config.json")
+			tc.corrupt(t, bootPath, cfgPath)
+
+			// Re-prepare must reject the damaged disk entry, delete it, and re-download cleanly.
+			resp2, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+				ImageRef: digestRef, LeaseId: "lease-2", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+			})
+			if err != nil {
+				t.Fatalf("PrepareImage(2) after corruption: %v", err)
+			}
+			if !bytes.Equal(resp2.GetConfigJson(), resp1.GetConfigJson()) || len(resp2.GetConfigJson()) == 0 {
+				t.Fatalf("ConfigJson after re-download = %q, want %q", resp2.GetConfigJson(), resp1.GetConfigJson())
+			}
+			if got := bootTarGets.Load(); got != 2 {
+				t.Fatalf("bootTarGets = %d, want 2 (damaged disk pair must be re-downloaded)", got)
+			}
+			if got := srv.bootCacheHits.Load(); got != 0 {
+				t.Fatalf("bootCacheHits = %d, want 0 after damaged disk pair", got)
+			}
+
+			// Subsequent warm cycle must now hit the repaired disk cache.
+			if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: "lease-2"}); err != nil {
+				t.Fatalf("ReleaseImage(2): %v", err)
+			}
+			if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+				ImageRef: digestRef, LeaseId: "lease-3", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+			}); err != nil {
+				t.Fatalf("PrepareImage(3): %v", err)
+			}
+			if got := srv.bootCacheHits.Load(); got != 1 {
+				t.Fatalf("bootCacheHits after repair = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestConcurrentPrepareReleaseReconcileSmallCapStress(t *testing.T) {
+	const numImages = 4
+	imgs := make([]testOCIImage, numImages)
+	for i := range imgs {
+		imgs[i] = newTestOCIImage(t)
+		imgs[i].repo = fmt.Sprintf("ns/stress-%d", i)
+	}
+
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for i := range imgs {
+			img := &imgs[i]
+			switch r.URL.Path {
+			case "/v2/" + img.repo + "/manifests/sha256:" + img.manifestHex,
+				"/v2/" + img.repo + "/manifests/latest":
+				w.Header().Set("Docker-Content-Digest", "sha256:"+img.manifestHex)
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(img.manifestRaw)
+				}
+				return
+			case "/v2/" + img.repo + "/blobs/sha256:" + img.configHex:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(img.configRaw)
+				return
+			case "/v2/" + img.repo + "/blobs/sha256:" + img.bootTarHex:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(img.bootTarGz)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer reg.Close()
+
+	host := strings.TrimPrefix(reg.URL, "http://")
+	digestRefs := make([]string, numImages)
+	tagRefs := make([]string, numImages)
+	cacheKeys := make([]string, numImages)
+	for i := range imgs {
+		digestRefs[i] = host + "/" + imgs[i].repo + "@sha256:" + imgs[i].manifestHex
+		tagRefs[i] = host + "/" + imgs[i].repo + ":latest"
+		cacheKeys[i] = imageScopeKey(host, imgs[i].repo, imgs[i].manifestHex)
+	}
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{
+		ChunkCacheBytes:  1 << 20,
+		WindowCacheBytes: 1 << 20,
+		UpstreamScheme:   "http",
+	})
+	root := newEROFSRoot(store)
+	cacheDir := t.TempDir()
+	srv := newNydusEROFSServer(store, root, t.TempDir(), cacheDir)
+	// Tiny positive cap forces constant LRU pruning on every release/reconcile.
+	srv.maxBootDiskBytes = 1
+
+	ctx := context.Background()
+
+	// Track all active leases so ReconcileImages preserves held leases while
+	// still triggering concurrent pruneBootCacheDiskLocked passes.
+	var leaseMu sync.Mutex
+	activeLeases := make(map[string]*imageprovider.ActiveLease)
+
+	var (
+		wg         sync.WaitGroup
+		abortedErr atomic.Int64
+		otherErr   atomic.Value
+		missingErr atomic.Value
+		stopRec    = make(chan struct{})
+	)
+
+	recordOtherErr := func(err error) {
+		if err == nil {
+			return
+		}
+		if status.Code(err) == codes.Aborted {
+			abortedErr.Add(1)
+			return
+		}
+		otherErr.CompareAndSwap(nil, err.Error())
+	}
+
+	// Reconciler goroutine continuously triggers prune passes alongside workers.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopRec:
+				return
+			default:
+			}
+			leaseMu.Lock()
+			list := make([]*imageprovider.ActiveLease, 0, len(activeLeases))
+			for _, l := range activeLeases {
+				list = append(list, l)
+			}
+			_, err := srv.ReconcileImages(ctx, &imageprovider.ReconcileImagesRequest{ActiveLeases: list})
+			leaseMu.Unlock()
+			if err != nil {
+				recordOtherErr(err)
+			}
+			runtime.Gosched()
+		}
+	}()
+
+	const workers = 8
+	const iters = 25
+	var workerWG sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		workerWG.Add(1)
+		go func(wid int) {
+			defer workerWG.Done()
+			for i := 0; i < iters; i++ {
+				idx := (wid + i) % numImages
+				ref := digestRefs[idx]
+				if (wid+i/numImages)%2 == 1 {
+					ref = tagRefs[idx]
+				}
+				leaseID := fmt.Sprintf("stress-w%d-i%d", wid, i)
+				// Register lease in activeLeases BEFORE PrepareImage so a concurrent
+				// ReconcileImages never drops it during registration.
+				leaseMu.Lock()
+				activeLeases[leaseID] = &imageprovider.ActiveLease{
+					LeaseId:     leaseID,
+					ImageRef:    ref,
+					ImageDigest: "sha256:" + imgs[idx].manifestHex,
+					Form:        imageprovider.LayerForm_LAYER_FORM_EROFS,
+				}
+				leaseMu.Unlock()
+
+				if _, err := srv.PrepareImage(ctx, &imageprovider.PrepareImageRequest{
+					ImageRef: ref, LeaseId: leaseID, Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+				}); err != nil {
+					recordOtherErr(err)
+					leaseMu.Lock()
+					delete(activeLeases, leaseID)
+					leaseMu.Unlock()
+					continue
+				}
+
+				// While lease is held, its .boot file MUST exist on disk.
+				bootPath := filepath.Join(cacheDir, "boots", cacheKeys[idx]+".boot")
+				if _, err := os.Stat(bootPath); err != nil {
+					missingErr.CompareAndSwap(nil, fmt.Sprintf("held lease %s missing boot file %s: %v", leaseID, bootPath, err))
+				}
+
+				leaseMu.Lock()
+				delete(activeLeases, leaseID)
+				leaseMu.Unlock()
+				if _, err := srv.ReleaseImage(ctx, &imageprovider.ReleaseImageRequest{LeaseId: leaseID}); err != nil {
+					recordOtherErr(err)
+				}
+			}
+		}(w)
+	}
+	workerWG.Wait()
+	close(stopRec)
+	wg.Wait()
+
+	if got := abortedErr.Load(); got != 0 {
+		t.Fatalf("observed %d codes.Aborted errors during concurrent prepare/release/reconcile stress", got)
+	}
+	if v := otherErr.Load(); v != nil {
+		t.Fatalf("unexpected RPC error during stress test: %v", v)
+	}
+	if v := missingErr.Load(); v != nil {
+		t.Fatalf("held lease boot file evicted during stress test: %v", v)
+	}
+}
+
+func TestStartupCleansTempBootFiles(t *testing.T) {
+	cacheDir := t.TempDir()
+	bootsDir := filepath.Join(cacheDir, "boots")
+	if err := os.MkdirAll(bootsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmps := []string{".boot-abc123.tmp", ".cfg-def456.tmp", ".sha256-ghi789.tmp"}
+	for _, name := range tmps {
+		if err := os.WriteFile(filepath.Join(bootsDir, name), []byte("partial"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := filepath.Join(bootsDir, strings.Repeat("a", 64)+".boot")
+	if err := os.WriteFile(keep, []byte("valid"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store := newBlobStoreWithOptions(BlobStoreOptions{ChunkCacheBytes: 1 << 20, WindowCacheBytes: 1 << 20, UpstreamScheme: "http"})
+	_ = newNydusEROFSServer(store, newEROFSRoot(store), t.TempDir(), cacheDir)
+
+	for _, name := range tmps {
+		if _, err := os.Stat(filepath.Join(bootsDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected temp file %s removed at startup, got err=%v", name, err)
+		}
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("expected non-temp boot file preserved, got err=%v", err)
+	}
+}
+
+func TestLoadOrFetchFailureCleansLeakedBootFile(t *testing.T) {
+	for _, maxDisk := range []int64{0, 10 << 20} {
+		t.Run(fmt.Sprintf("maxDisk=%d", maxDisk), func(t *testing.T) {
+			imgData := newTestOCIImage(t)
+			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v2/" + imgData.repo + "/manifests/sha256:" + imgData.manifestHex:
+					w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgData.manifestRaw)
+				case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.bootTarHex:
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(imgData.bootTarGz)
+				case "/v2/" + imgData.repo + "/blobs/sha256:" + imgData.configHex:
+					w.WriteHeader(http.StatusNotFound)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer reg.Close()
+
+			host := strings.TrimPrefix(reg.URL, "http://")
+			digestRef := host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+			cacheKey := imageScopeKey(host, imgData.repo, imgData.manifestHex)
+
+			store := newBlobStoreWithOptions(BlobStoreOptions{ChunkCacheBytes: 1 << 20, WindowCacheBytes: 1 << 20, UpstreamScheme: "http"})
+			cacheDir := t.TempDir()
+			srv := newNydusEROFSServer(store, newEROFSRoot(store), t.TempDir(), cacheDir)
+			srv.maxBootDiskBytes = maxDisk
+
+			if _, err := srv.PrepareImage(context.Background(), &imageprovider.PrepareImageRequest{
+				ImageRef: digestRef, LeaseId: "lease-fail", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+			}); err == nil {
+				t.Fatal("PrepareImage unexpectedly succeeded when config blob returned 404")
+			}
+
+			bootPath := filepath.Join(cacheDir, "boots", cacheKey+".boot")
+			if _, err := os.Stat(bootPath); !os.IsNotExist(err) {
+				t.Fatalf("leaked boot file %s after config download failure: stat err=%v", bootPath, err)
+			}
+		})
+	}
+}
+
+func TestPruneVictimRecheckSkipsNewlyActiveKey(t *testing.T) {
+	for _, pinMode := range []string{"inFlightDisk", "inFlightPrep"} {
+		t.Run(pinMode, func(t *testing.T) {
+			store := newBlobStoreWithOptions(BlobStoreOptions{ChunkCacheBytes: 1 << 20, WindowCacheBytes: 1 << 20, UpstreamScheme: "http"})
+			cacheDir := t.TempDir()
+			srv := newNydusEROFSServer(store, newEROFSRoot(store), t.TempDir(), cacheDir)
+			srv.maxBootDiskBytes = 1
+
+			bootsDir := filepath.Join(cacheDir, "boots")
+			if err := os.MkdirAll(bootsDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			k := strings.Repeat("d", 64)
+			bootPath := filepath.Join(bootsDir, k+".boot")
+			cfgPath := filepath.Join(bootsDir, k+".config.json")
+			if err := os.WriteFile(bootPath, bytes.Repeat([]byte("b"), 64), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, []byte(`{}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			// Key was inactive during directory scan, then becomes active before victim removal.
+			var unpin func()
+			if pinMode == "inFlightDisk" {
+				unpin = srv.pinDiskWrite(k)
+			} else {
+				unpin = srv.pinDigest(k)
+			}
+
+			if evicted := srv.evictVictimIfInactive(k); evicted {
+				t.Fatalf("evictVictimIfInactive(%s) = true while %s pin is active, want false", k, pinMode)
+			}
+			if _, err := os.Stat(bootPath); err != nil {
+				t.Fatalf("boot file deleted while %s pin active: %v", pinMode, err)
+			}
+			if _, err := os.Stat(cfgPath); err != nil {
+				t.Fatalf("config file deleted while %s pin active: %v", pinMode, err)
+			}
+			srv.mu.RLock()
+			_, armed := srv.deferredEvict[k]
+			srv.mu.RUnlock()
+			if !armed {
+				t.Fatalf("deferredEvict[%s] not armed after skipping newly active victim", k)
+			}
+
+			// Dropping the pin must trigger deferred cleanup and remove the files under cap=1.
+			unpin()
+			if _, err := os.Stat(bootPath); !os.IsNotExist(err) {
+				t.Fatalf("expected boot file removed after unpin, stat err=%v", err)
+			}
+			if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+				t.Fatalf("expected config file removed after unpin, stat err=%v", err)
+			}
+		})
+	}
+}
+
+func TestBootDiskCachePublicationGapDoesNotDeleteInFlightFiles(t *testing.T) {
+	for _, maxDisk := range []int64{0, 1, 1 << 20} {
+		t.Run(fmt.Sprintf("maxDisk=%d", maxDisk), func(t *testing.T) {
+			imgData := newTestOCIImage(t)
+			reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead && r.URL.Path == "/v2/"+imgData.repo+"/manifests/sha256:"+imgData.manifestHex {
+					w.Header().Set("Docker-Content-Digest", "sha256:"+imgData.manifestHex)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer reg.Close()
+
+			host := strings.TrimPrefix(reg.URL, "http://")
+			digestRef := host + "/" + imgData.repo + "@sha256:" + imgData.manifestHex
+			cacheKey := imageScopeKey(host, imgData.repo, imgData.manifestHex)
+
+			store := newBlobStoreWithOptions(BlobStoreOptions{ChunkCacheBytes: 1 << 20, WindowCacheBytes: 1 << 20, UpstreamScheme: "http"})
+			cacheDir := t.TempDir()
+			srv := newNydusEROFSServer(store, newEROFSRoot(store), t.TempDir(), cacheDir)
+			srv.maxBootDiskBytes = maxDisk
+
+			// Stage .boot and .config.json without .sha256 yet while a writer holds inFlightDisk.
+			bootsDir := filepath.Join(cacheDir, "boots")
+			if err := os.MkdirAll(bootsDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			bootPath := filepath.Join(bootsDir, cacheKey+".boot")
+			cfgPath := filepath.Join(bootsDir, cacheKey+".config.json")
+			if err := os.WriteFile(bootPath, bytes.Repeat([]byte("b"), 64), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, []byte(`{}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			unpinWriter := srv.pinDiskWrite(cacheKey)
+			defer unpinWriter()
+
+			// Concurrent digest PrepareImage gets HEAD 200, misses .sha256, falls back to manifest GET 404.
+			if _, err := srv.PrepareImage(context.Background(), &imageprovider.PrepareImageRequest{
+				ImageRef: digestRef, LeaseId: "lease-reader", Form: imageprovider.LayerForm_LAYER_FORM_EROFS,
+			}); err == nil {
+				t.Fatal("PrepareImage unexpectedly succeeded on manifest GET 404")
+			}
+
+			// First writer's staged files must remain intact while unpinWriter is held.
+			if _, err := os.Stat(bootPath); err != nil {
+				t.Fatalf("staged .boot deleted out from under active writer: %v", err)
+			}
+			if _, err := os.Stat(cfgPath); err != nil {
+				t.Fatalf("staged .config.json deleted out from under active writer: %v", err)
 			}
 		})
 	}

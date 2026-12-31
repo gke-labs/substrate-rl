@@ -67,6 +67,14 @@ type leaseRecord struct {
 	explicit  bool
 }
 
+type pruneBatch struct {
+	startCh  chan struct{}
+	done     chan struct{}
+	maxBytes int64
+	hasCap   bool
+	intent   map[string]struct{}
+}
+
 type nydusEROFSServer struct {
 	imageprovider.UnimplementedImageProviderPluginServer
 	store    *BlobStore
@@ -81,6 +89,9 @@ type nydusEROFSServer struct {
 	accessVerifyTTL   time.Duration
 	accessVerifyCache *ttlSetCache
 	pruneMu           sync.Mutex
+	pruneStateMu      sync.Mutex
+	pruneRunning      bool
+	pruneQueued       *pruneBatch
 	prepSF            singleflight.Group
 
 	mu             sync.RWMutex
@@ -117,7 +128,33 @@ func newNydusEROFSServer(store *BlobStore, root *erofsRoot, mountDir, cacheDir s
 			}
 		})
 	}
+	cleanTempBootFiles(cacheDir)
 	return srv
+}
+
+// cleanTempBootFiles removes leftover temporary staging files from previous
+// crashed runs before the server begins accepting requests.
+func cleanTempBootFiles(cacheDir string) {
+	if cacheDir == "" {
+		return
+	}
+	bootsDir := filepath.Join(cacheDir, "boots")
+	entries, err := os.ReadDir(bootsDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		if strings.HasPrefix(name, ".boot-") || strings.HasPrefix(name, ".cfg-") || strings.HasPrefix(name, ".sha256-") {
+			_ = os.Remove(filepath.Join(bootsDir, name))
+		}
+	}
 }
 
 func (s *nydusEROFSServer) TotalMetaBytes() int64 {
@@ -527,29 +564,30 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 	}()
 
 	// Fast path: already cached on disk from a previous run for this (host, repoPath, digest).
-	// Always verify caller access via upstream manifest HEAD before serving cached files.
+	// Verify caller access (via upstream manifest HEAD, or TTL cache when enabled) before serving cached files.
 	if digestHex != "" {
 		cacheKey := imageScopeKey(host, repoPath, digestHex)
 		unpinDisk = s.pinDiskWrite(cacheKey)
 		bootPath := filepath.Join(bootsDir, cacheKey+".boot")
 		cfgPath := filepath.Join(bootsDir, cacheKey+".config.json")
-		if cfgBytes, err := os.ReadFile(cfgPath); err == nil {
+		if _, err := os.Stat(cfgPath); err == nil {
 			if _, err := os.Stat(bootPath); err == nil {
 				fromCache, verr := s.verifyManifestAccess(ctx, imageRef, host, repoPath, reference, explicitAuth)
 				if verr != nil {
 					return nil, false, verr
 				}
-				rafs, perr := ParseRAFSv6Boot(bootPath, digestHex, imageRef, host, repoPath)
-				if perr == nil {
-					now := time.Now()
-					_ = os.Chtimes(bootPath, now, now)
-					_ = os.Chtimes(cfgPath, now, now)
-					s.bootCacheHits.Add(1)
-					return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), fromCache, nil
+				if cfgBytes, ok := verifyBootDiskCache(bootsDir, cacheKey); ok {
+					rafs, perr := ParseRAFSv6Boot(bootPath, digestHex, imageRef, host, repoPath)
+					if perr == nil {
+						s.touchBootCacheFiles(cacheKey)
+						s.bootCacheHits.Add(1)
+						return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), fromCache, nil
+					}
 				}
-				// Remove corrupt cached files so the fallback download re-fetches cleanly.
-				_ = os.Remove(bootPath)
-				_ = os.Remove(cfgPath)
+				// Remove corrupt/unverified cached files only if no other active writer/holder
+				// exists for cacheKey, so the fallback download re-fetches cleanly without
+				// deleting files out from under a concurrent prepare.
+				s.removeBootCacheFilesIfSoleDiskPin(cacheKey)
 			}
 		}
 	}
@@ -622,17 +660,16 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 	{
 		bootPath := filepath.Join(bootsDir, cacheKey+".boot")
 		cfgPath := filepath.Join(bootsDir, cacheKey+".config.json")
-		if cfgBytes, err := os.ReadFile(cfgPath); err == nil {
+		if _, err := os.Stat(cfgPath); err == nil {
 			if _, err := os.Stat(bootPath); err == nil {
-				if rafs, perr := ParseRAFSv6Boot(bootPath, digestHex, imageRef, host, repoPath); perr == nil {
-					now := time.Now()
-					_ = os.Chtimes(bootPath, now, now)
-					_ = os.Chtimes(cfgPath, now, now)
-					s.bootCacheHits.Add(1)
-					return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), false, nil
+				if cfgBytes, ok := verifyBootDiskCache(bootsDir, cacheKey); ok {
+					if rafs, perr := ParseRAFSv6Boot(bootPath, digestHex, imageRef, host, repoPath); perr == nil {
+						s.touchBootCacheFiles(cacheKey)
+						s.bootCacheHits.Add(1)
+						return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), false, nil
+					}
 				}
-				_ = os.Remove(bootPath)
-				_ = os.Remove(cfgPath)
+				s.removeBootCacheFilesIfSoleDiskPin(cacheKey)
 			}
 		}
 	}
@@ -665,12 +702,13 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 
 	// 2. Fetch config JSON and nydus-bootstrap tar.gz concurrently.
 	var (
-		cfgBytes []byte
-		bootPath = filepath.Join(bootsDir, cacheKey+".boot")
-		cfgPath  = filepath.Join(bootsDir, cacheKey+".config.json")
-		wg       sync.WaitGroup
-		cfgErr   error
-		bootErr  error
+		cfgBytes       []byte
+		bootPath       = filepath.Join(bootsDir, cacheKey+".boot")
+		cfgPath        = filepath.Join(bootsDir, cacheKey+".config.json")
+		bootFileSHA256 string
+		wg             sync.WaitGroup
+		cfgErr         error
+		bootErr        error
 	)
 
 	wg.Add(2)
@@ -726,22 +764,35 @@ func (s *nydusEROFSServer) loadOrFetch(ctx context.Context, imageRef, host, repo
 			bootErr = fmt.Errorf("nydus-bootstrap GET %s: status %d", bsDigest, r.StatusCode)
 			return
 		}
-		bootErr = extractVerifiedBootToFile(r.Body, bsHex, bootPath)
+		bootFileSHA256, bootErr = extractVerifiedBootToFile(r.Body, bsHex, bootPath)
 	}()
 	wg.Wait()
 
-	if cfgErr != nil {
-		return nil, false, cfgErr
-	}
-	if bootErr != nil {
+	if cfgErr != nil || bootErr != nil {
+		// Arm deferred eviction so unpinDisk cleans up any partial .boot or
+		// .config.json file when no other active holder exists for cacheKey.
+		s.mu.Lock()
+		s.deferredEvict[cacheKey] = struct{}{}
+		s.mu.Unlock()
+		if cfgErr != nil {
+			return nil, false, cfgErr
+		}
 		return nil, false, bootErr
 	}
 
 	rafs, err := ParseRAFSv6Boot(bootPath, digestHex, imageRef, host, repoPath)
 	if err != nil {
-		_ = os.Remove(bootPath)
+		s.mu.Lock()
+		if s.digestRefCount[cacheKey] <= 0 && s.inFlightDisk[cacheKey] <= 1 {
+			if _, inMem := s.byKey[cacheKey]; !inMem {
+				s.removeBootCacheFiles(cacheKey)
+			}
+		}
+		s.deferredEvict[cacheKey] = struct{}{}
+		s.mu.Unlock()
 		return nil, false, err
 	}
+	_ = writeBootChecksums(bootsDir, cacheKey, bootFileSHA256, cfgBytes)
 	return s.registerPrepared(cacheKey, digestHex, cfgBytes, rafs), false, nil
 }
 
@@ -767,10 +818,80 @@ func (s *nydusEROFSServer) registerPrepared(cacheKey, digestHex string, cfgBytes
 	return p
 }
 
+type bootDiskChecksums struct {
+	BootSHA256   string `json:"boot_sha256"`
+	ConfigSHA256 string `json:"config_sha256"`
+}
+
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func writeBootChecksums(bootsDir, cacheKey, bootSHA256 string, cfgBytes []byte) error {
+	if !isHex64(bootSHA256) || len(cfgBytes) == 0 {
+		return errors.New("invalid boot checksum inputs")
+	}
+	cfgSum := sha256.Sum256(cfgBytes)
+	raw, err := json.Marshal(bootDiskChecksums{
+		BootSHA256:   bootSHA256,
+		ConfigSHA256: hex.EncodeToString(cfgSum[:]),
+	})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomicWithPrefix(filepath.Join(bootsDir, cacheKey+".sha256"), ".sha256-*.tmp", raw)
+}
+
+func verifyBootDiskCache(bootsDir, cacheKey string) ([]byte, bool) {
+	sumBytes, err := os.ReadFile(filepath.Join(bootsDir, cacheKey+".sha256"))
+	if err != nil {
+		return nil, false
+	}
+	var want bootDiskChecksums
+	if err := json.Unmarshal(sumBytes, &want); err != nil {
+		return nil, false
+	}
+	if !isHex64(want.BootSHA256) || !isHex64(want.ConfigSHA256) {
+		return nil, false
+	}
+	cfgBytes, err := os.ReadFile(filepath.Join(bootsDir, cacheKey+".config.json"))
+	if err != nil || len(cfgBytes) == 0 {
+		return nil, false
+	}
+	cfgSum := sha256.Sum256(cfgBytes)
+	if hex.EncodeToString(cfgSum[:]) != want.ConfigSHA256 {
+		return nil, false
+	}
+	bootSum, err := sha256File(filepath.Join(bootsDir, cacheKey+".boot"))
+	if err != nil || bootSum != want.BootSHA256 {
+		return nil, false
+	}
+	return cfgBytes, true
+}
+
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
+}
+
 // extractVerifiedBootToFile verifies the SHA-256 of the compressed bootstrap
-// tar.gz stream against expectedHex and extracts image.boot with strict size
-// bounds before atomically renaming it into dstPath.
-func extractVerifiedBootToFile(r io.Reader, expectedHex, dstPath string) error {
+// tar.gz stream against expectedHex, extracts image.boot with strict size
+// bounds, fsyncs it, and atomically renames it into dstPath. It returns the
+// SHA-256 hex digest of the extracted image.boot file.
+func extractVerifiedBootToFile(r io.Reader, expectedHex, dstPath string) (string, error) {
 	h := sha256.New()
 	limitedCompressed := io.LimitReader(r, maxBootTarBytes+1)
 	var compressedRead int64
@@ -779,7 +900,7 @@ func extractVerifiedBootToFile(r io.Reader, expectedHex, dstPath string) error {
 
 	gz, err := gzip.NewReader(counting)
 	if err != nil {
-		return fmt.Errorf("opening bootstrap gzip: %w", err)
+		return "", fmt.Errorf("opening bootstrap gzip: %w", err)
 	}
 	defer gz.Close()
 
@@ -796,61 +917,69 @@ func extractVerifiedBootToFile(r io.Reader, expectedHex, dstPath string) error {
 	defer cleanupTmp()
 
 	found := false
+	var bootFileSHA256 string
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("reading bootstrap tar: %w", err)
+			return "", fmt.Errorf("reading bootstrap tar: %w", err)
 		}
 		if hdr.Typeflag == tar.TypeReg && (hdr.Name == "image/image.boot" || strings.HasSuffix(hdr.Name, "/image.boot") || hdr.Name == "image.boot") {
 			if hdr.Size > maxBootFileBytes {
-				return fmt.Errorf("bootstrap image.boot size %d exceeds max %d", hdr.Size, maxBootFileBytes)
+				return "", fmt.Errorf("bootstrap image.boot size %d exceeds max %d", hdr.Size, maxBootFileBytes)
 			}
 			tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".boot-*.tmp")
 			if err != nil {
-				return err
+				return "", err
 			}
 			tmpName = tmp.Name()
-			n, err := io.Copy(tmp, io.LimitReader(tr, maxBootFileBytes+1))
+			bootHash := sha256.New()
+			n, err := io.Copy(io.MultiWriter(tmp, bootHash), io.LimitReader(tr, maxBootFileBytes+1))
 			if err != nil {
 				_ = tmp.Close()
-				return err
+				return "", err
 			}
 			if n > maxBootFileBytes {
 				_ = tmp.Close()
-				return fmt.Errorf("bootstrap image.boot exceeded max size %d", maxBootFileBytes)
+				return "", fmt.Errorf("bootstrap image.boot exceeded max size %d", maxBootFileBytes)
+			}
+			if err := tmp.Sync(); err != nil {
+				_ = tmp.Close()
+				return "", err
 			}
 			if err := tmp.Close(); err != nil {
-				return err
+				return "", err
 			}
 			if err := os.Chmod(tmpName, 0o644); err != nil {
-				return err
+				return "", err
 			}
+			bootFileSHA256 = hex.EncodeToString(bootHash.Sum(nil))
 			found = true
 			break
 		}
 	}
 	if !found {
-		return errors.New("image/image.boot not found in nydus-bootstrap layer")
+		return "", errors.New("image/image.boot not found in nydus-bootstrap layer")
 	}
 	// Drain any remaining bytes of the compressed stream so SHA-256 covers the whole blob.
 	if _, err := io.Copy(io.Discard, counting); err != nil {
-		return fmt.Errorf("draining bootstrap stream: %w", err)
+		return "", fmt.Errorf("draining bootstrap stream: %w", err)
 	}
 	if compressedRead > maxBootTarBytes {
-		return fmt.Errorf("bootstrap blob exceeded max size %d", maxBootTarBytes)
+		return "", fmt.Errorf("bootstrap blob exceeded max size %d", maxBootTarBytes)
 	}
 	gotHex := hex.EncodeToString(h.Sum(nil))
 	if gotHex != expectedHex {
-		return fmt.Errorf("bootstrap digest mismatch: got sha256:%s want sha256:%s", gotHex, expectedHex)
+		return "", fmt.Errorf("bootstrap digest mismatch: got sha256:%s want sha256:%s", gotHex, expectedHex)
 	}
 	if err := os.Rename(tmpName, dstPath); err != nil {
-		return err
+		return "", err
 	}
 	tmpName = ""
-	return nil
+	syncDir(filepath.Dir(dstPath))
+	return bootFileSHA256, nil
 }
 
 type countingReader struct {
@@ -865,7 +994,12 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 func writeFileAtomic(dst string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".cfg-*.tmp")
+	return writeFileAtomicWithPrefix(dst, ".cfg-*.tmp", data)
+}
+
+func writeFileAtomicWithPrefix(dst, pattern string, data []byte) error {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return err
 	}
@@ -875,11 +1009,25 @@ func writeFileAtomic(dst string, data []byte) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, dst)
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	syncDir(dir)
+	return nil
 }
 
 func checkRequiredEROFSDigests(required []string, actual string) error {
@@ -1022,6 +1170,37 @@ func (s *nydusEROFSServer) removeBootCacheFiles(cacheKey string) {
 	bootsDir := filepath.Join(s.cacheDir, "boots")
 	_ = os.Remove(filepath.Join(bootsDir, cacheKey+".boot"))
 	_ = os.Remove(filepath.Join(bootsDir, cacheKey+".config.json"))
+	_ = os.Remove(filepath.Join(bootsDir, cacheKey+".sha256"))
+}
+
+// removeBootCacheFilesIfSoleDiskPin removes cached disk files for cacheKey only
+// when the caller is the sole active disk holder (no active leases, no in-memory
+// entry, and at most this caller's own inFlightDisk pin).
+func (s *nydusEROFSServer) removeBootCacheFilesIfSoleDiskPin(cacheKey string) {
+	s.mu.Lock()
+	if s.digestRefCount[cacheKey] <= 0 && s.inFlightDisk[cacheKey] <= 1 {
+		if _, inMem := s.byKey[cacheKey]; !inMem {
+			s.removeBootCacheFiles(cacheKey)
+		}
+	}
+	s.mu.Unlock()
+}
+
+// evictVictimIfInactive re-checks that cacheKey is still inactive under s.mu
+// before removing its disk files. If cacheKey became active since the directory
+// scan, it arms deferredEvict[cacheKey] so the final unpin retries cleanup and
+// returns false.
+func (s *nydusEROFSServer) evictVictimIfInactive(cacheKey string) bool {
+	s.mu.Lock()
+	if s.isKeyActiveLocked(cacheKey) {
+		s.deferredEvict[cacheKey] = struct{}{}
+		s.mu.Unlock()
+		return false
+	}
+	delete(s.deferredEvict, cacheKey)
+	s.removeBootCacheFiles(cacheKey)
+	s.mu.Unlock()
+	return true
 }
 
 func (s *nydusEROFSServer) touchBootCacheFiles(cacheKey string) {
@@ -1029,6 +1208,7 @@ func (s *nydusEROFSServer) touchBootCacheFiles(cacheKey string) {
 	now := time.Now()
 	_ = os.Chtimes(filepath.Join(bootsDir, cacheKey+".boot"), now, now)
 	_ = os.Chtimes(filepath.Join(bootsDir, cacheKey+".config.json"), now, now)
+	_ = os.Chtimes(filepath.Join(bootsDir, cacheKey+".sha256"), now, now)
 }
 
 func (s *nydusEROFSServer) isKeyActiveLocked(cacheKey string) bool {
@@ -1048,9 +1228,8 @@ func (s *nydusEROFSServer) onBootKeyEvicted(evictedKey string) {
 	if evictedKey == "" {
 		return
 	}
-	s.pruneMu.Lock()
-	defer s.pruneMu.Unlock()
 	if s.maxBootDiskBytes <= 0 {
+		s.pruneMu.Lock()
 		s.mu.Lock()
 		if s.isKeyActiveLocked(evictedKey) {
 			s.deferredEvict[evictedKey] = struct{}{}
@@ -1059,6 +1238,7 @@ func (s *nydusEROFSServer) onBootKeyEvicted(evictedKey string) {
 			s.removeBootCacheFiles(evictedKey)
 		}
 		s.mu.Unlock()
+		s.pruneMu.Unlock()
 		return
 	}
 	s.mu.Lock()
@@ -1069,7 +1249,7 @@ func (s *nydusEROFSServer) onBootKeyEvicted(evictedKey string) {
 		s.touchBootCacheFiles(evictedKey)
 	}
 	s.mu.Unlock()
-	s.pruneBootCacheDiskLocked(s.maxBootDiskBytes, []string{evictedKey})
+	s.pruneBootCacheDiskWithIntent(s.maxBootDiskBytes, []string{evictedKey})
 }
 
 // cleanupInactiveBootKey retries deferred disk eviction/pruning when the final
@@ -1080,9 +1260,8 @@ func (s *nydusEROFSServer) cleanupInactiveBootKey(cacheKey string) {
 	if cacheKey == "" {
 		return
 	}
-	s.pruneMu.Lock()
-	defer s.pruneMu.Unlock()
 	if s.maxBootDiskBytes <= 0 {
+		s.pruneMu.Lock()
 		s.mu.Lock()
 		if s.isKeyActiveLocked(cacheKey) {
 			s.deferredEvict[cacheKey] = struct{}{}
@@ -1091,15 +1270,84 @@ func (s *nydusEROFSServer) cleanupInactiveBootKey(cacheKey string) {
 			s.removeBootCacheFiles(cacheKey)
 		}
 		s.mu.Unlock()
+		s.pruneMu.Unlock()
 		return
 	}
-	s.pruneBootCacheDiskLocked(s.maxBootDiskBytes, []string{cacheKey})
+	s.pruneBootCacheDiskWithIntent(s.maxBootDiskBytes, []string{cacheKey})
 }
 
+// pruneBootCacheDiskWithIntent coalesces concurrent prune requests so bursts of
+// releases or reconciles scan bootsDir at most once per overlapping wave while
+// handing leadership to the next queued batch so no single caller can starve
+// under steady release traffic.
 func (s *nydusEROFSServer) pruneBootCacheDiskWithIntent(maxBytes int64, intentKeys []string) {
+	s.pruneStateMu.Lock()
+	if !s.pruneRunning {
+		s.pruneRunning = true
+		s.pruneStateMu.Unlock()
+		s.runPrunePassAndHandoff(maxBytes, intentKeys)
+		return
+	}
+	if s.pruneQueued == nil {
+		b := &pruneBatch{
+			startCh: make(chan struct{}),
+			done:    make(chan struct{}),
+			intent:  make(map[string]struct{}),
+		}
+		b.add(maxBytes, intentKeys)
+		s.pruneQueued = b
+		s.pruneStateMu.Unlock()
+
+		<-b.startCh
+		capBytes, batchIntent := b.snapshot()
+		s.runPrunePassAndHandoff(capBytes, batchIntent)
+		close(b.done)
+		return
+	}
+	b := s.pruneQueued
+	b.add(maxBytes, intentKeys)
+	s.pruneStateMu.Unlock()
+	<-b.done
+}
+
+func (b *pruneBatch) add(maxBytes int64, intentKeys []string) {
+	for _, k := range intentKeys {
+		if k != "" {
+			b.intent[k] = struct{}{}
+		}
+	}
+	if !b.hasCap || maxBytes < b.maxBytes {
+		b.maxBytes = maxBytes
+		b.hasCap = true
+	}
+}
+
+func (b *pruneBatch) snapshot() (int64, []string) {
+	if len(b.intent) == 0 {
+		return b.maxBytes, nil
+	}
+	out := make([]string, 0, len(b.intent))
+	for k := range b.intent {
+		out = append(out, k)
+	}
+	return b.maxBytes, out
+}
+
+func (s *nydusEROFSServer) runPrunePassAndHandoff(maxBytes int64, intentKeys []string) {
 	s.pruneMu.Lock()
-	defer s.pruneMu.Unlock()
 	s.pruneBootCacheDiskLocked(maxBytes, intentKeys)
+	s.pruneMu.Unlock()
+
+	s.pruneStateMu.Lock()
+	if s.pruneQueued != nil {
+		next := s.pruneQueued
+		s.pruneQueued = nil
+		// Keep s.pruneRunning = true while transferring leadership to next.
+		close(next.startCh)
+	} else {
+		s.pruneRunning = false
+	}
+	s.pruneStateMu.Unlock()
 }
 
 // pruneBootCacheDiskLocked retains unleased .boot/.config.json pairs on disk up to maxBytes
@@ -1132,6 +1380,8 @@ func (s *nydusEROFSServer) pruneBootCacheDiskLocked(maxBytes int64, intentKeys [
 		case strings.HasSuffix(name, ".config.json"):
 			k = strings.TrimSuffix(name, ".config.json")
 			isCfg = true
+		case strings.HasSuffix(name, ".sha256"):
+			k = strings.TrimSuffix(name, ".sha256")
 		default:
 			continue
 		}
@@ -1185,15 +1435,9 @@ func (s *nydusEROFSServer) pruneBootCacheDiskLocked(maxBytes int64, intentKeys [
 		if maxBytes > 0 && total <= maxBytes {
 			break
 		}
-		s.mu.Lock()
-		if s.isKeyActiveLocked(v.key) {
-			s.deferredEvict[v.key] = struct{}{}
-		} else {
-			delete(s.deferredEvict, v.key)
-			s.removeBootCacheFiles(v.key)
+		if s.evictVictimIfInactive(v.key) {
 			total -= v.size
 		}
-		s.mu.Unlock()
 	}
 }
 
@@ -1339,7 +1583,7 @@ func (s *nydusEROFSServer) ReconcileImages(_ context.Context, req *imageprovider
 	s.leases = newLeases
 	s.digestRefCount = newCounts
 	// Copy active and in-flight keys into an independent snapshot before
-	// unlocking s.mu so the orphan disk sweep never reads s.digestRefCount unlocked.
+	// unlocking s.mu so eviction and notNydus cleanup never read s.digestRefCount unlocked.
 	activeKeys := make(map[string]struct{}, len(newCounts)+len(s.inFlightPrep))
 	for k, n := range newCounts {
 		if n > 0 {
@@ -1400,13 +1644,18 @@ func (s *nydusEROFSServer) RefreshAuth(_ context.Context, req *imageprovider.Ref
 		s.mu.Unlock()
 		return nil, status.Errorf(codes.NotFound, "unknown lease %q", leaseID)
 	}
-	hasExplicit := authHeaderFromProto(req.GetAuth()) != ""
+	explicitHdr := authHeaderFromProto(req.GetAuth())
+	hasExplicit := explicitHdr != ""
 	rec.explicit = hasExplicit
 	s.leases[leaseID] = rec
 	s.mu.Unlock()
 
-	if !s.store.auth.RefreshLeaseAuth(leaseID, req.GetAuth()) {
-		s.store.auth.SetLeaseAuth(leaseID, rec.cacheKey, req.GetAuth().GetServerAddress(), req.GetAuth())
+	var verifyKey string
+	if host, repoPath, _, _, perr := parseImageRef(rec.imageRef); perr == nil && rec.digestHex != "" {
+		verifyKey = s.accessVerifyKey(host, repoPath, "sha256:"+rec.digestHex, explicitHdr)
+	}
+	if !s.store.auth.RefreshLeaseAuth(leaseID, req.GetAuth(), verifyKey) {
+		s.store.auth.SetLeaseAuthVerified(leaseID, rec.cacheKey, req.GetAuth().GetServerAddress(), req.GetAuth(), true, verifyKey)
 	}
 	return &imageprovider.RefreshAuthResponse{
 		AuthRefresh: authRefreshForExplicit(hasExplicit),
