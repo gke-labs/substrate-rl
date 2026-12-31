@@ -1,0 +1,81 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FORK-ONLY(substrate-rl): runs unit tests and golangci-lint on every nested Go
+# module under _fork/extern/ on ephemeral GitHub-hosted runners.
+name: Fork Extern Modules
+
+on:
+  pull_request:
+    paths:
+      - "_fork/extern/**"
+      - ".github/workflows/fork-extern.yml"
+      - ".github/scripts/fork/test-extern-modules.sh"
+      - ".golangci.yaml"
+  push:
+    branches: [dev, 'substrate-[0-9]+.[0-9]+', 'sync/preview-*']
+  schedule:
+    - cron: "37 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  extern-test:
+    name: Test _fork/extern modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ARTIFACTS: ${{ github.workspace }}/_artifacts/extern
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run extern module tests
+        run: .github/scripts/fork/test-extern-modules.sh test
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-results-extern
+          path: ${{ env.ARTIFACTS }}
+          if-no-files-found: error
+
+  extern-lint:
+    name: Lint _fork/extern modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Lint extern modules
+        run: .github/scripts/fork/test-extern-modules.sh lint
