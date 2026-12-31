@@ -106,6 +106,7 @@ func TestRequestActorSuspendDrainingBridge(t *testing.T) {
 			})
 			var tmplRef *ateapi.ObjectRef
 			if tc.seedTmpl {
+				storetest.MustCreateAtespace(t, ctx, st, suspendAtespace)
 				if _, err := st.CreateActorTemplate(ctx, &ateapi.ActorTemplate{
 					Metadata:       &ateapi.ResourceMetadata{Atespace: suspendAtespace, Name: "tmpl-1"},
 					SnapshotConfig: &ateapi.SnapshotConfig{PreferredFidelity: tc.fidelity},
