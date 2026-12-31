@@ -41,9 +41,10 @@ jobs:
   # own code on each of its PRs; this fork needs e2e for its own delta and for
   # upstream syncs, and has one self-hosted runner that runs one job at a time.
   #
-  #   - PR that changes only docs, the site, CI config, or build and test
-  #     tools that run-tests already exercises: no e2e. hack/tools/kind and
-  #     hack/tools/ko are not in that list, because only e2e uses them.
+  #   - PR that changes only docs, the site, CI config, formal models, or build
+  #     and test tools that run-tests already exercises: no e2e. hack/tools/kind
+  #     and hack/tools/ko are not in that list, because only e2e uses them.
+  #   - PR touching non-test preview-gated fork paths: envoy, preview off and on, ipv4.
   #   - Other PRs, merge queue, push to dev: the default lane (envoy, preview off, ipv4).
   #   - Weekly schedule, pushes to and PRs into a substrate-* version branch,
   #     and pushes to a sync/preview-* checkpoint preview: every lane
@@ -58,11 +59,10 @@ jobs:
       ip_families: ${{ steps.scope.outputs.ip_families }}
     steps:
     - name: Checkout
-      if: github.event_name == 'pull_request'
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       with:
         # The PR merge commit and its parents: enough to list the PR's files.
-        fetch-depth: 2
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
         persist-credentials: false
     - name: Decide the e2e scope
       id: scope
@@ -72,52 +72,7 @@ jobs:
         BASE_REF: ${{ github.base_ref }}
         REF_NAME: ${{ github.ref_name }}
         MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
-        # Paths that cannot change what e2e tests (extended regular expression).
-        NO_E2E_PATHS: >-
-          ^(docs/|site/|\.agents/|\.github/|tools/|_fork/tools/|LICENSE$)|\.md$|^hack/tools/(buf|code-generator|controller-gen|go-licenses|golangci-lint|gotestsum|kube-api-linter|protoc-gen-go|protoc-gen-go-grpc|setup-envtest)/|^_fork/extern/[^/]+/hack/tools/
-      run: |
-        run=true
-        full=false
-        case "${EVENT}" in
-          schedule) full=true ;;
-          push)
-            if [[ "${REF_NAME}" == substrate-* || "${REF_NAME}" == sync/preview-* ]]; then
-              full=true
-            fi ;;
-          merge_group)
-            if [[ "${MERGE_GROUP_BASE_REF}" == refs/heads/substrate-* ]]; then
-              full=true
-            fi ;;
-          pull_request)
-            if [[ "${BASE_REF}" == substrate-* ]]; then
-              full=true
-            else
-              # HEAD is the merge commit; its first parent is the base branch.
-              # A change to this workflow counts as code, so it gets tested.
-              code="$(git diff --name-only HEAD^1 HEAD \
-                | grep -v -E "${NO_E2E_PATHS}" || true)"
-              wf="$(git diff --name-only HEAD^1 HEAD \
-                | grep -x -F '.github/workflows/pr-workflow.yaml' || true)"
-              if [[ -z "${code}" && -z "${wf}" ]]; then
-                run=false
-              fi
-            fi ;;
-        esac
-        if [[ "${full}" == true ]]; then
-          dataplanes='["envoy", "agentgateway"]'
-          previews='["off", "on"]'
-          ip_families='["ipv4", "ipv6"]'
-        else
-          dataplanes='["envoy"]'
-          previews='["off"]'
-          ip_families='["ipv4"]'
-        fi
-        {
-          echo "run=${run}"
-          echo "dataplanes=${dataplanes}"
-          echo "previews=${previews}"
-          echo "ip_families=${ip_families}"
-        } | tee -a "${GITHUB_OUTPUT}"
+      run: .github/scripts/fork/e2e-scope.sh
   run-tests:
     # FORK-ONLY(substrate-rl): this repo is private, so ubuntu-latest is a
     # 2 vCPU machine with 14 GB of free disk. On it this job runs out of disk,
