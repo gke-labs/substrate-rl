@@ -12,16 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# FORK-ONLY(substrate-rl): runs bodyclose, gosec, rowserrcheck, and
-# sqlclosecheck on new PR lines and (weekly/manually) across all fork-owned
-# packages and _fork/extern modules.
+# FORK-ONLY(substrate-rl): runs bodyclose, gosec, rowserrcheck, sqlclosecheck,
+# and the raw-API boundary gate on new PR lines, and runs the security linters
+# (weekly/manually) across all fork-owned packages and _fork/extern modules.
 name: Fork Security Lint
 
 on:
   pull_request:
     paths:
       - "**/*.go"
+      - "_fork/.golangci-boundary.yaml"
       - "_fork/.golangci-security.yaml"
+      - "_fork/tools/boundarycheck/**"
       - "_fork/tools/run-security-lint.sh"
       - ".github/workflows/fork-security.yml"
   schedule:

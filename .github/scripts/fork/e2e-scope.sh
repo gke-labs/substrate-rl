@@ -31,7 +31,7 @@
 
 set -o errexit -o nounset -o pipefail
 
-NO_E2E_PATHS='^(docs/|site/|\.agents/|\.github/|tools/|_fork/tools/|_fork/formal/|_fork/\.golangci-security\.yaml$|LICENSE$)|\.md$|^hack/tools/(buf|code-generator|controller-gen|go-licenses|golangci-lint|gotestsum|kube-api-linter|protoc-gen-go|protoc-gen-go-grpc|setup-envtest)/|^_fork/extern/[^/]+/hack/tools/'
+NO_E2E_PATHS='^(docs/|site/|\.agents/|\.github/|tools/|_fork/tools/|_fork/formal/|_fork/\.golangci-(security|boundary)\.yaml$|LICENSE$)|\.md$|^hack/tools/(buf|code-generator|controller-gen|go-licenses|golangci-lint|gotestsum|kube-api-linter|protoc-gen-go|protoc-gen-go-grpc|setup-envtest)/|^_fork/extern/[^/]+/hack/tools/'
 
 # Non-test paths that implement fork preview-gated features (ActorGPUs,
 # EphemeralStorageLimit, PrivilegedContainers, UnmaskedProcMount,

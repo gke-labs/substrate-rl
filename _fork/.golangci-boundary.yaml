@@ -1,0 +1,96 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FORK-ONLY(substrate-rl): raw-API boundary rules run via
+# _fork/tools/run-security-lint.sh alongside _fork/tools/boundarycheck.
+# Filesystem rules ([fs]) apply to worker, image cache, and archive packages;
+# HTTP rules ([http]) apply across root cmd/, internal/, pkg/, and all
+# _fork/extern modules. Kept separate from _fork/.golangci-security.yaml so
+# existing callers are not churned while new lines adopt safer APIs.
+
+version: "2"
+
+run:
+  timeout: 15m
+  tests: false
+  relative-path-mode: wd
+
+linters:
+  default: none
+  enable:
+    - forbidigo
+
+  settings:
+    forbidigo:
+      analyze-types: true
+      exclude-godoc-examples: true
+      forbid:
+        - pattern: '^os\.(Open|ReadFile)$'
+          pkg: '^os$'
+          msg: '[fs] prefer internal/safefs.ReadRegularFile, os.Root.OpenFile with O_NONBLOCK, or unix.Openat with O_NOFOLLOW|O_NONBLOCK'
+        - pattern: '^os\.(Create|WriteFile)$'
+          pkg: '^os$'
+          msg: '[fs] prefer os.Root.OpenFile or os.OpenFile with O_CREATE|O_EXCL, or unix.Openat with O_NOFOLLOW'
+        - pattern: '^os\.(Rename|Link)$'
+          pkg: '^os$'
+          msg: '[fs] prefer os.Root or unix.Renameat/unix.Linkat on verified directory descriptors'
+        - pattern: '^os\.(Chown|Lchown|Chmod)$'
+          pkg: '^os$'
+          msg: '[fs] prefer descriptor-based fchown/fchmod or os.Root.Lchown after verifying the target'
+        - pattern: '^os\.(Stat|Lstat)$'
+          pkg: '^os$'
+          msg: '[fs] prefer os.Root.Stat/Lstat or fstat on an opened descriptor'
+        - pattern: '^filepath\.(Walk|WalkDir)$'
+          pkg: '^path/filepath$'
+          msg: '[fs] prefer fs.WalkDir on os.Root.FS or descriptor-relative traversal'
+        - pattern: '^os\.Root\.(Open|ReadFile|OpenRoot)$'
+          pkg: '^os$'
+          msg: '[fs] prefer internal/safefs.ReadRegularFile or os.Root.OpenFile with O_NONBLOCK (or O_DIRECTORY for directories)'
+        - pattern: '^os\.Root\.(Create|WriteFile)$'
+          pkg: '^os$'
+          msg: '[fs] prefer os.Root.OpenFile with O_CREATE|O_EXCL and an explicit mode'
+        - pattern: '^os\.Root\.(Chmod|Chown)$'
+          pkg: '^os$'
+          msg: '[fs] prefer os.Root.Lchown or descriptor-based fchmod/fchown'
+        - pattern: '^net\.Dial$'
+          pkg: '^net$'
+          msg: '[fs] prefer net.Dialer.DialContext with a bounded context'
+        - pattern: '^http\.DefaultClient$'
+          pkg: '^net/http$'
+          msg: '[http] use an explicit http.Client with CheckRedirect and Timeout instead of http.DefaultClient'
+        - pattern: '^http\.(Get|Head|Post|PostForm)$'
+          pkg: '^net/http$'
+          msg: '[http] use an explicit http.Client with CheckRedirect and Timeout and http.NewRequestWithContext'
+
+  exclusions:
+    paths:
+      - hack/tools
+      - vendor
+      - _LICENSES
+    rules:
+      - path: '\.pb\.go$'
+        linters: [forbidigo]
+      - path: '\.pb\.gw\.go$'
+        linters: [forbidigo]
+      - path: 'zz_generated.*\.go$'
+        linters: [forbidigo]
+      - path: '^pkg/client/'
+        linters: [forbidigo]
+      - path-except: '^(cmd/ateworker-(firecracker|microvm|gvisor)|internal/(imagecache|tarutil))/'
+        text: '\[fs\]'
+        linters: [forbidigo]
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
