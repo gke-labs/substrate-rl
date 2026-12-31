@@ -148,7 +148,11 @@ func (s *Server) ReleaseImage(ctx context.Context, req *imageprovider.ReleaseIma
 		}
 		return &imageprovider.ReleaseImageResponse{}, nil
 	}
-	err := s.driver.ReleaseImage(ctx, &client.ReleaseRequest{LeaseID: req.GetLeaseId(), ImageDigest: req.GetImageDigest()})
+	err := s.driver.ReleaseImage(ctx, &client.ReleaseRequest{
+		LeaseID:     req.GetLeaseId(),
+		ImageDigest: req.GetImageDigest(),
+		Tier:        clientReleaseTier(req.GetTier()),
+	})
 	if errors.Is(err, errLeaseMismatch) {
 		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
 	}
@@ -156,6 +160,13 @@ func (s *Server) ReleaseImage(ctx context.Context, req *imageprovider.ReleaseIma
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
 	return &imageprovider.ReleaseImageResponse{}, nil
+}
+
+func clientReleaseTier(t imageprovider.ReleaseTier) client.ReleaseTier {
+	if t == imageprovider.ReleaseTier_RELEASE_TIER_SUSPENDED {
+		return client.ReleaseTierSuspended
+	}
+	return client.ReleaseTierDeleted
 }
 
 // ReconcileImages replaces the driver's leases with the leases in use. It

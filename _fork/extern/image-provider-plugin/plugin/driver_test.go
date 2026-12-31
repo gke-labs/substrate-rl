@@ -377,3 +377,45 @@ func TestDriverRepreparesMissingLayers(t *testing.T) {
 		t.Errorf("leases = %d, want 2", got)
 	}
 }
+
+func TestDriverTwoTierLRUEviction(t *testing.T) {
+	ctx := context.Background()
+	// Each test image has 2 layers; cap at 6 layers (3 images).
+	d, _ := newTestDriver(t, WithLeaseIdleTTL(time.Minute), WithMaxMounts(6))
+
+	// Mount an active image (must never be evicted).
+	prepare(t, d, "example.com/active:v1", "lease-active")
+
+	// Mount and release a suspended-tier image, then a deleted-tier image.
+	prepare(t, d, "example.com/suspended:v1", "lease-susp")
+	if err := d.ReleaseImage(ctx, &client.ReleaseRequest{LeaseID: "lease-susp", Tier: client.ReleaseTierSuspended}); err != nil {
+		t.Fatalf("release suspended: %v", err)
+	}
+
+	prepare(t, d, "example.com/deleted:v1", "lease-del")
+	if err := d.ReleaseImage(ctx, &client.ReleaseRequest{LeaseID: "lease-del", Tier: client.ReleaseTierDeleted}); err != nil {
+		t.Fatalf("release deleted: %v", err)
+	}
+
+	// Preparing a 4th image (8 > 6) must evict deleted-tier first while keeping
+	// active and suspended-tier images mounted.
+	prepare(t, d, "example.com/active:v2", "lease-active-2")
+	if !exists(d.imageWorkDir("example.com/active:v1")) || !exists(d.imageWorkDir("example.com/active:v2")) {
+		t.Error("active image was evicted")
+	}
+	if !exists(d.imageWorkDir("example.com/suspended:v1")) {
+		t.Error("suspended image was evicted before deleted image")
+	}
+	if exists(d.imageWorkDir("example.com/deleted:v1")) {
+		t.Error("deleted image was not evicted first")
+	}
+
+	// Preparing a 5th active image forces eviction of the suspended-tier image.
+	prepare(t, d, "example.com/active:v3", "lease-active-3")
+	if exists(d.imageWorkDir("example.com/suspended:v1")) {
+		t.Error("suspended image was not evicted when cap required it")
+	}
+	if !exists(d.imageWorkDir("example.com/active:v1")) || !exists(d.imageWorkDir("example.com/active:v2")) || !exists(d.imageWorkDir("example.com/active:v3")) {
+		t.Error("active images were evicted")
+	}
+}

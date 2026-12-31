@@ -323,9 +323,12 @@ func TestReleaseProviderLeases(t *testing.T) {
 	provider := providermock.New("nydus")
 	s := &Atelet{imageProvider: provider, previewGates: gates}
 
-	s.releaseProviderLeases(t.Context(), actorUID)
+	s.releaseProviderLeases(t.Context(), actorUID, providerclient.ReleaseTierSuspended)
 	var released []string
 	for _, r := range provider.ReleaseCalls {
+		if r.Tier != providerclient.ReleaseTierSuspended {
+			t.Errorf("release %s tier = %v, want ReleaseTierSuspended", r.LeaseID, r.Tier)
+		}
 		released = append(released, r.LeaseID+"@"+r.ImageDigest)
 	}
 	slices.Sort(released)
@@ -333,7 +336,7 @@ func TestReleaseProviderLeases(t *testing.T) {
 		t.Errorf("released %v, want %v", released, want)
 	}
 
-	s.releaseProviderLeases(t.Context(), actorUID)
+	s.releaseProviderLeases(t.Context(), actorUID, providerclient.ReleaseTierDeleted)
 	if got := len(provider.ReleaseCalls); got != 2 {
 		t.Errorf("ReleaseImage calls = %d after a second release, want 2", got)
 	}

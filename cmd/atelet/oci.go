@@ -192,10 +192,19 @@ func streamedImage(res *providerclient.PrepareResult, leaseID string, form image
 // release drops the provider lease leaseID on the image with digest. A failed
 // release is logged.
 func (s imageSource) release(ctx context.Context, leaseID, digest string) {
+	s.releaseWithTier(ctx, leaseID, digest, providerclient.ReleaseTierDeleted)
+}
+
+func (s imageSource) releaseWithTier(ctx context.Context, leaseID, digest string, tier providerclient.ReleaseTier) {
 	s.authModes.forget(leaseID)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), providerReleaseTimeout)
 	defer cancel()
-	if err := s.provider.ReleaseImage(ctx, &providerclient.ReleaseRequest{LeaseID: leaseID, ImageDigest: digest, Form: s.effectiveForm()}); err != nil {
+	if err := s.provider.ReleaseImage(ctx, &providerclient.ReleaseRequest{
+		LeaseID:     leaseID,
+		ImageDigest: digest,
+		Form:        s.effectiveForm(),
+		Tier:        tier,
+	}); err != nil {
 		slog.WarnContext(ctx, "Failed to release an image provider lease",
 			slog.String("lease", leaseID), slog.String("provider", s.provider.Name()), slog.Any("err", err))
 	}

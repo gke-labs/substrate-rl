@@ -246,6 +246,14 @@ message PrepareImageResponse {
   AuthRefresh auth_refresh = 8;
 }
 
+// ReleaseTier classifies why a lease is being released so idle mount eviction
+// can prioritize deleted workloads before suspended ones.
+enum ReleaseTier {
+  RELEASE_TIER_UNSPECIFIED = 0;
+  RELEASE_TIER_DELETED = 1;
+  RELEASE_TIER_SUSPENDED = 2;
+}
+
 message ReleaseImageRequest {
   // lease_id is the lease_id the caller passed to PrepareImage.
   string lease_id = 1;
@@ -261,6 +269,10 @@ message ReleaseImageRequest {
 
   // extensions is for customized forks only. See the service comment.
   repeated google.protobuf.Any extensions = 4;
+
+  // tier classifies whether the workload is deleted or suspended. Unspecified
+  // defaults to deleted.
+  ReleaseTier tier = 5;
 }
 
 message ReleaseImageResponse {

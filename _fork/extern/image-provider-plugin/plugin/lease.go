@@ -148,7 +148,12 @@ func (d *Driver) PrepareImage(ctx context.Context, req *client.PrepareRequest) (
 	delete(d.inflight, ref)
 	close(flight.done)
 	d.notifyDrainedLocked()
+	var evictions []pendingEviction
+	if err == nil {
+		evictions = d.evictOverCapLocked()
+	}
 	d.mu.Unlock()
+	d.finishEvictions(ctx, evictions)
 	return res, err
 }
 
@@ -410,11 +415,16 @@ func (d *Driver) ReleaseImage(ctx context.Context, req *client.ReleaseRequest) e
 		}
 		if d.leaseIdleTTL > 0 && !d.stoppingLocked() {
 			stopIdleTimer(lease)
+			d.idleSeq++
+			lease.idleSeq = d.idleSeq
+			lease.idleTier = req.Tier
 			idle := lease
 			lease.idleTimer = time.AfterFunc(d.leaseIdleTTL, func() {
 				d.evictIdleLease(idle)
 			})
+			evictions := d.evictOverCapLocked()
 			d.mu.Unlock()
+			d.finishEvictions(ctx, evictions)
 			return nil
 		}
 		break
@@ -551,6 +561,69 @@ func (d *Driver) evictIdleLease(lease *imageLease) {
 	flight := d.beginLeaseTeardownLocked(lease)
 	d.mu.Unlock()
 	d.finishLeaseTeardown(context.Background(), lease, flight)
+}
+
+type pendingEviction struct {
+	lease  *imageLease
+	flight *inflightPrep
+}
+
+func leaseMountCount(l *imageLease) int {
+	return max(len(l.snapshotKeys), len(l.layers), 1)
+}
+
+// evictOverCapLocked selects unleased idle images to tear down when total
+// mounted layers exceed d.maxMounts, evicting deleted-tier images before
+// suspended-tier images in oldest-idle (LRU) order.
+func (d *Driver) evictOverCapLocked() []pendingEviction {
+	if d.maxMounts <= 0 || d.stoppingLocked() {
+		return nil
+	}
+	total := 0
+	var idle []*imageLease
+	for _, l := range d.leases {
+		if l.evicted {
+			continue
+		}
+		total += leaseMountCount(l)
+		if d.leaseCountLocked(l.imageRef) == 0 && d.inflight[l.imageRef] == nil {
+			idle = append(idle, l)
+		}
+	}
+	if total <= d.maxMounts || len(idle) == 0 {
+		return nil
+	}
+	slices.SortFunc(idle, func(a, b *imageLease) int {
+		if a.idleTier != b.idleTier {
+			if a.idleTier < b.idleTier {
+				return -1
+			}
+			return 1
+		}
+		if a.idleSeq < b.idleSeq {
+			return -1
+		}
+		if a.idleSeq > b.idleSeq {
+			return 1
+		}
+		return 0
+	})
+	var evictions []pendingEviction
+	for _, l := range idle {
+		if total <= d.maxMounts {
+			break
+		}
+		flight := d.beginLeaseTeardownLocked(l)
+		total -= leaseMountCount(l)
+		evictions = append(evictions, pendingEviction{lease: l, flight: flight})
+	}
+	return evictions
+}
+
+func (d *Driver) finishEvictions(ctx context.Context, evictions []pendingEviction) {
+	for _, ev := range evictions {
+		d.finishLeaseTeardown(ctx, ev.lease, ev.flight)
+	}
 }
 
 // Close stops the idle timers and the self renewal loop, and closes the

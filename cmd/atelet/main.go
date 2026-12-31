@@ -936,7 +936,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	s.systemInfoVolumes.Deregister(actorUID)
 	// The reset deletes the overlay specs of an earlier activation, so release
 	// the provider leases they record first.
-	s.releaseProviderLeases(ctx, actorUID)
+	s.releaseProviderLeases(ctx, actorUID, providerclient.ReleaseTierDeleted)
 	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
 		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
@@ -958,7 +958,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 			if registration != nil {
 				s.systemInfoVolumes.DeregisterOwned(registration)
 			}
-			s.releaseProviderLeases(ctx, actorUID)
+			s.releaseProviderLeases(ctx, actorUID, providerclient.ReleaseTierDeleted)
 		}
 	}()
 	if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
@@ -1314,7 +1314,7 @@ func (s *Atelet) cleanUpAfterCheckpoint(ctx context.Context, req *ateletpb.Check
 			slog.Any("actor", resources.ActorRef{Atespace: req.GetAtespace(), Name: req.GetActorName()}), slog.Any("err", err))
 	}
 
-	s.releaseProviderLeases(ctx, actorUID)
+	s.releaseProviderLeases(ctx, actorUID, providerclient.ReleaseTierSuspended)
 
 	if err := s.unmountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes()); err != nil {
 		return fmt.Errorf("while unmounting external volumes: %w", err)
@@ -1770,7 +1770,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	s.systemInfoVolumes.Deregister(actorUID)
 	// The reset deletes the overlay specs of an earlier activation, so release
 	// the provider leases they record first.
-	s.releaseProviderLeases(ctx, actorUID)
+	s.releaseProviderLeases(ctx, actorUID, providerclient.ReleaseTierDeleted)
 	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
 		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
@@ -1805,7 +1805,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	// done by then.
 	defer func() {
 		if err != nil {
-			s.releaseProviderLeases(ctx, actorUID)
+			s.releaseProviderLeases(ctx, actorUID, providerclient.ReleaseTierDeleted)
 		}
 	}()
 
@@ -2156,7 +2156,7 @@ func (s *Atelet) Terminate(ctx context.Context, req *ateletpb.TerminateRequest) 
 
 	// Deregister after teardown succeeds
 	s.systemInfoVolumes.Deregister(actorUID)
-	s.releaseProviderLeases(ctx, actorUID)
+	s.releaseProviderLeases(ctx, actorUID, providerclient.ReleaseTierDeleted)
 
 	// Unmount external volumes
 	if err := s.unmountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes()); err != nil {
@@ -2406,7 +2406,7 @@ func (s *Atelet) prepareOCIBundlesForRuntime(
 // releaseProviderLeases returns the image provider leases that the overlay
 // specs of actorUID's bundles record, and removes the specs so that a second
 // call releases nothing. The actor's workload must no longer use its rootfs.
-func (s *Atelet) releaseProviderLeases(ctx context.Context, actorUID string) {
+func (s *Atelet) releaseProviderLeases(ctx context.Context, actorUID string, tier providerclient.ReleaseTier) {
 	if s.imageProvider == nil {
 		return
 	}
@@ -2443,7 +2443,7 @@ func (s *Atelet) releaseProviderLeases(ctx context.Context, actorUID string) {
 			if spec.VMDK != nil && strings.HasSuffix(spec.VMDK.Path, ".erofs") {
 				rel.form = imageprovider.LayerForm_LAYER_FORM_EROFS
 			}
-			rel.release(ctx, spec.LeaseID, spec.ImageDigest)
+			rel.releaseWithTier(ctx, spec.LeaseID, spec.ImageDigest, tier)
 		}
 		for _, v := range spec.ImageVolumes {
 			if v.LeaseID != "" {
@@ -2452,7 +2452,7 @@ func (s *Atelet) releaseProviderLeases(ctx context.Context, actorUID string) {
 				if v.VMDK != nil && strings.HasSuffix(v.VMDK.Path, ".erofs") {
 					rel.form = imageprovider.LayerForm_LAYER_FORM_EROFS
 				}
-				rel.release(ctx, v.LeaseID, v.ImageDigest)
+				rel.releaseWithTier(ctx, v.LeaseID, v.ImageDigest, tier)
 			}
 		}
 		if err := os.Remove(filepath.Join(bundle, imagecache.OverlaySpecFileName)); err != nil {
