@@ -7,8 +7,10 @@ toolchain go1.27.3
 require (
 	github.com/containerd/containerd/api v1.11.1
 	github.com/google/go-containerregistry v0.21.7
+	go.uber.org/goleak v1.3.0
 	google.golang.org/grpc v1.83.2
 	google.golang.org/protobuf v1.36.12
+	pgregory.net/rapid v1.3.0
 )
 
 require (
