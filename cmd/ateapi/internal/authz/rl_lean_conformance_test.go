@@ -23,6 +23,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -31,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"github.com/openfga/language/pkg/go/transformer"
 	"github.com/openfga/openfga/pkg/storage"
@@ -826,10 +828,34 @@ func TestRLLeanAuthzCheckCacheConformance(t *testing.T) {
 	}
 }
 
+// resizeTestPool grows pool to at least minConns to avoid saturating small
+// default pgxpool sizes on low-vCPU hosts.
+func resizeTestPool(t *testing.T, ctx context.Context, pool *pgxpool.Pool, minConns int32) *pgxpool.Pool {
+	t.Helper()
+	cfg := pool.Config()
+	if cfg.MaxConns >= minConns {
+		return pool
+	}
+	cfg.MaxConns = minConns
+	resized, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pgxpool.NewWithConfig: %v", err)
+	}
+	pool.Close()
+	t.Cleanup(resized.Close)
+	return resized
+}
+
 func TestRLLeanAuthzOpenFGAConformance(t *testing.T) {
 	golden := loadLeanAuthzGolden(t)
 	ctx := t.Context()
-	pool := startPostgres(t)
+	// Size the pool and bound each check to avoid saturating small default
+	// pgxpool sizes on low-vCPU hosts.
+	const (
+		minPoolConns = 32
+		checkTimeout = 15 * time.Second
+	)
+	pool := resizeTestPool(t, ctx, startPostgres(t), minPoolConns)
 
 	rawSrv, storeID, modelID := newTestAuthz(t, ctx, pool)
 	cachedSrv, cache, err := NewOpenFGAServerWithCache(pool, time.Hour)
@@ -890,7 +916,9 @@ func TestRLLeanAuthzOpenFGAConformance(t *testing.T) {
 
 	// 1. Check every row (users and nodes) against uncached OpenFGA with
 	//    contextual structural parent links and caller grants.
-	const workers = 8
+	workers := max(1, min(8, int(pool.Config().MaxConns)/4))
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	jobs := make(chan leanCheckRow, len(golden.Checks))
 	for _, row := range golden.Checks {
 		jobs <- row
@@ -910,6 +938,9 @@ func TestRLLeanAuthzOpenFGAConformance(t *testing.T) {
 	for range workers {
 		wg.Go(func() {
 			for row := range jobs {
+				if runCtx.Err() != nil {
+					return
+				}
 				p, ok := principals[row.Principal]
 				if !ok {
 					recordErr(fmt.Sprintf("unknown principal %q", row.Principal))
@@ -942,7 +973,8 @@ func TestRLLeanAuthzOpenFGAConformance(t *testing.T) {
 				if len(tuples) > 0 {
 					ctxTuples = &openfgav1.ContextualTupleKeys{TupleKeys: tuples}
 				}
-				resp, err := rawSrv.Check(ctx, &openfgav1.CheckRequest{
+				checkCtx, cancelCheck := context.WithTimeout(runCtx, checkTimeout)
+				resp, err := rawSrv.Check(checkCtx, &openfgav1.CheckRequest{
 					StoreId:              storeID,
 					AuthorizationModelId: modelID,
 					TupleKey: &openfgav1.CheckRequestTupleKey{
@@ -950,7 +982,17 @@ func TestRLLeanAuthzOpenFGAConformance(t *testing.T) {
 					},
 					ContextualTuples: ctxTuples,
 				})
+				timedOut := checkCtx.Err() == context.DeadlineExceeded
+				cancelCheck()
 				if err != nil {
+					if timedOut {
+						recordErr(fmt.Sprintf("raw OpenFGA Check(%s, %s, %s): %v", row.Principal, row.Relation, row.Object, err))
+						cancelRun()
+						return
+					}
+					if runCtx.Err() != nil {
+						return
+					}
 					recordErr(fmt.Sprintf("raw OpenFGA Check(%s, %s, %s): %v", row.Principal, row.Relation, row.Object, err))
 					continue
 				}
@@ -965,6 +1007,9 @@ func TestRLLeanAuthzOpenFGAConformance(t *testing.T) {
 	for _, msg := range errs {
 		t.Error(msg)
 	}
+	if runCtx.Err() != nil {
+		t.FailNow()
+	}
 
 	// 2. Check every user row against Authorizer with CheckCache enabled,
 	//    twice in table order (pass 1 warms negScopeCache on actor-2 before
@@ -975,8 +1020,11 @@ func TestRLLeanAuthzOpenFGAConformance(t *testing.T) {
 			if p.Type != "user" {
 				continue
 			}
-			pCtx := principal.InjectContext(ctx, principal.PrincipalInfo{ID: p.ID, Kind: p.AuthKind})
+			checkCtx, cancelCheck := context.WithTimeout(ctx, checkTimeout)
+			pCtx := principal.InjectContext(checkCtx, principal.PrincipalInfo{ID: p.ID, Kind: p.AuthKind})
 			err := authCached.Check(pCtx, row.Relation, row.Object)
+			timedOut := checkCtx.Err() == context.DeadlineExceeded
+			cancelCheck()
 			var gotAllowed bool
 			switch {
 			case err == nil:
@@ -984,6 +1032,10 @@ func TestRLLeanAuthzOpenFGAConformance(t *testing.T) {
 			case apierror.Code(err) == codes.PermissionDenied:
 				gotAllowed = false
 			default:
+				if timedOut || errors.Is(err, context.DeadlineExceeded) || apierror.Code(err) == codes.Unavailable {
+					t.Fatalf("cached pass %d Check(%s, %s, %s): timed out or unavailable: %v",
+						pass, row.Principal, row.Relation, row.Object, err)
+				}
 				t.Errorf("cached pass %d Check(%s, %s, %s): unexpected error %v",
 					pass, row.Principal, row.Relation, row.Object, err)
 				continue
@@ -1017,12 +1069,18 @@ func TestRLLeanAuthzOpenFGAConformance(t *testing.T) {
 	}
 	pmCached.InvalidateCache()
 
-	editorCtx := principal.InjectContext(ctx, principal.PrincipalInfo{ID: "a-editor", Kind: principal.KindJWT})
-	if err := authCached.Check(editorCtx, RelationCanUpdate, ActorObject("team-a", "actor-1")); apierror.Code(err) != codes.PermissionDenied {
-		t.Errorf("a-editor after DeleteAtespacePolicies + InvalidateCache = %v, want PermissionDenied", err)
+	editorBase, cancelEditor := context.WithTimeout(ctx, checkTimeout)
+	editorCtx := principal.InjectContext(editorBase, principal.PrincipalInfo{ID: "a-editor", Kind: principal.KindJWT})
+	editorErr := authCached.Check(editorCtx, RelationCanUpdate, ActorObject("team-a", "actor-1"))
+	cancelEditor()
+	if apierror.Code(editorErr) != codes.PermissionDenied {
+		t.Errorf("a-editor after DeleteAtespacePolicies + InvalidateCache = %v, want PermissionDenied", editorErr)
 	}
-	resumerCtx := principal.InjectContext(ctx, principal.PrincipalInfo{ID: "a-resumer", Kind: principal.KindJWT})
-	if err := authCached.Check(resumerCtx, RelationCanResume, ActorObject("team-a", "actor-1")); err != nil {
-		t.Errorf("a-resumer direct can_resume after DeleteAtespacePolicies = %v, want nil", err)
+	resumerBase, cancelResumer := context.WithTimeout(ctx, checkTimeout)
+	resumerCtx := principal.InjectContext(resumerBase, principal.PrincipalInfo{ID: "a-resumer", Kind: principal.KindJWT})
+	resumerErr := authCached.Check(resumerCtx, RelationCanResume, ActorObject("team-a", "actor-1"))
+	cancelResumer()
+	if resumerErr != nil {
+		t.Errorf("a-resumer direct can_resume after DeleteAtespacePolicies = %v, want nil", resumerErr)
 	}
 }
