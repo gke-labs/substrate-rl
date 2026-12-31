@@ -92,6 +92,7 @@ type Config struct {
 	TemplateResyncInterval      time.Duration
 	TemplateReconcilerWorkers   int
 	IncludeErrorDebugInfo       bool
+	ImageAffinityScheduling     bool
 	PreviewGates                *preview.Gates
 
 	Meter metric.Meter
@@ -163,6 +164,7 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		cfg.SnapshotLocation,
 		cfg.PreviewGates,
 	)
+	controlSrv.SetImageAffinityScheduling(cfg.ImageAffinityScheduling)
 
 	methodGates, err := controlapi.PreviewMethodGates(ateapi.File_api_ateapi_v1_ateapi_proto.Services())
 	if err != nil {

@@ -66,6 +66,11 @@ type Constraints struct {
 	// to specific node VMs.
 	RequiredNodes []string
 
+	// AffinityKey, when non-empty, enables deterministic rendezvous hashing
+	// over eligible candidates (e.g., keyed by primary container image ref)
+	// so actors sharing an image co-locate onto the same node until it fills.
+	AffinityKey string
+
 	// Limits are the actor's declared resource limits, in the units a Worker
 	// reports its capacity in, so the two subtract.
 	Limits *ateapi.Resources
@@ -213,6 +218,8 @@ func (s *scheduler) pickPlacement(constraints Constraints, bestFidelity ateapi.S
 	var picked *ateapi.Worker
 	if len(candidates) == 1 {
 		picked = candidates[0].worker
+	} else if constraints.AffinityKey != "" {
+		picked = pickAffinity(constraints.AffinityKey, candidates)
 	} else {
 		i := s.intn(len(candidates))
 		j := s.intn(len(candidates) - 1)
@@ -228,6 +235,57 @@ func (s *scheduler) pickPlacement(constraints Constraints, bestFidelity ateapi.S
 	// candidate in the loop.
 	booking, _ := Booking(picked, constraints)
 	return Placement{Worker: picked, Fidelity: bestFidelity, Booking: booking}, nil
+}
+
+// pickAffinity selects the eligible candidate with the highest 64-bit
+// rendezvous hash for (affinityKey, nodeKey), breaking ties via lessLoaded.
+func pickAffinity(affinityKey string, candidates []candidate) *ateapi.Worker {
+	bestIdx := 0
+	bestScore := rendezvousScore(affinityKey, workerAffinityID(candidates[0].worker))
+	for i := 1; i < len(candidates); i++ {
+		score := rendezvousScore(affinityKey, workerAffinityID(candidates[i].worker))
+		if score > bestScore || (score == bestScore && lessLoaded(&candidates[i], &candidates[bestIdx])) {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	return candidates[bestIdx].worker
+}
+
+func workerAffinityID(w *ateapi.Worker) string {
+	if node := w.GetNodeName(); node != "" {
+		return node
+	}
+	if pod := w.GetWorkerPod(); pod != "" {
+		return pod
+	}
+	return w.GetMetadata().GetName()
+}
+
+// rendezvousScore computes a 64-bit FNV-1a hash followed by SplitMix64 mixing
+// so adjacent keys spread uniformly across nodes.
+func rendezvousScore(affinityKey, nodeID string) uint64 {
+	const (
+		fnvOffset64 uint64 = 14695981039346656037
+		fnvPrime64  uint64 = 1099511628211
+	)
+	h := fnvOffset64
+	for i := 0; i < len(affinityKey); i++ {
+		h ^= uint64(affinityKey[i])
+		h *= fnvPrime64
+	}
+	h ^= 0xff
+	h *= fnvPrime64
+	for i := 0; i < len(nodeID); i++ {
+		h ^= uint64(nodeID[i])
+		h *= fnvPrime64
+	}
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return h
 }
 
 // schedulePass accumulates the highest-fidelity candidates with room in a

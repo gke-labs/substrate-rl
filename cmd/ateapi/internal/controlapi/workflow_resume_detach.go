@@ -59,7 +59,7 @@ func (w *ActorWorkflow) detachFromFullNode(ctx context.Context, actorRef resourc
 	if actor, err = w.loadPinnedActor(ctx, actorRef, actor.GetMetadata().GetUid(), version, node); err != nil {
 		return nil, err
 	}
-	constraints := schedulingConstraints(actor, actorTemplate)
+	constraints := w.schedulingConstraints(actor, actorTemplate)
 	constraints.RequiredNodes = nil
 	constraints.MinFidelity = ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS
 	start := time.Now()

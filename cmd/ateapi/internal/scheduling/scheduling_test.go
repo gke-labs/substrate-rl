@@ -1575,3 +1575,54 @@ func TestSchedule_IndexedSeesLiveStatusUpdates(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestScheduleImageAffinity(t *testing.T) {
+	ctx := context.Background()
+	nodes := fleet{
+		worker("w-0", "gvisor", "node-0", nil, withMaxActors(2)),
+		worker("w-1", "gvisor", "node-1", nil, withMaxActors(2)),
+		worker("w-2", "gvisor", "node-2", nil, withMaxActors(2)),
+		worker("w-3", "gvisor", "node-3", nil, withMaxActors(2)),
+	}
+	s := New(nodes)
+	constraints := Constraints{AffinityKey: "us-east7-docker.pkg.dev/org/repo/img@sha256:abc123"}
+
+	first, err := s.Schedule(ctx, constraints)
+	if err != nil {
+		t.Fatalf("first Schedule: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		got, err := s.Schedule(ctx, constraints)
+		if err != nil {
+			t.Fatalf("repeat Schedule %d: %v", i, err)
+		}
+		if got.Worker.GetNodeName() != first.Worker.GetNodeName() {
+			t.Fatalf("repeat Schedule %d landed on %q, want %q", i, got.Worker.GetNodeName(), first.Worker.GetNodeName())
+		}
+	}
+
+	// Fill the preferred node; subsequent schedules should spill deterministically to a second node.
+	var spilledFleet fleet
+	for _, w := range nodes {
+		if w.GetNodeName() == first.Worker.GetNodeName() {
+			spilledFleet = append(spilledFleet, worker(w.GetWorkerPod(), "gvisor", w.GetNodeName(), nil, withMaxActors(2), assigned("demo", "a1"), assigned("demo", "a2")))
+		} else {
+			spilledFleet = append(spilledFleet, w)
+		}
+	}
+	spilledSched := New(spilledFleet)
+	spill1, err := spilledSched.Schedule(ctx, constraints)
+	if err != nil {
+		t.Fatalf("spill1 Schedule: %v", err)
+	}
+	if spill1.Worker.GetNodeName() == first.Worker.GetNodeName() {
+		t.Fatalf("spill landed on full node %q", first.Worker.GetNodeName())
+	}
+	spill2, err := spilledSched.Schedule(ctx, constraints)
+	if err != nil {
+		t.Fatalf("spill2 Schedule: %v", err)
+	}
+	if spill2.Worker.GetNodeName() != spill1.Worker.GetNodeName() {
+		t.Fatalf("spill2 = %q, want deterministic %q", spill2.Worker.GetNodeName(), spill1.Worker.GetNodeName())
+	}
+}
