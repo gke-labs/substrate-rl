@@ -19,6 +19,9 @@ pub mod egress_policy;
 pub mod egress_policy_store;
 pub mod listener_filter;
 pub mod policy_store_filter;
+// FORK-ONLY(substrate-rl): Lean 4 egress model golden conformance tests.
+#[cfg(test)]
+mod rl_lean_conformance_test;
 
 use envoy_proxy_dynamic_modules_rust_sdk::declare_all_init_functions;
 pub use egress_policy::*;
