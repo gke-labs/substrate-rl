@@ -1551,7 +1551,9 @@ theorem witness_checkCache_fresh_hit_after_invalidate :
         ∧ let sStale := runCache (initCache Nat) staleActs
           let s := runCache sStale freshActs
           sStale.policyVersion > 0
-            ∧ (assocGet sStale.entries 0).isSome = true
+            ∧ (∃ e, assocGet sStale.entries 0 = some e
+                ∧ e.generation = sStale.generation
+                ∧ e.value.policyVersion < sStale.policyVersion)
             ∧ cacheGet sStale 0 = none
             ∧ s.policyVersion > 0
             ∧ cacheGet s 0 = some v
@@ -1561,7 +1563,8 @@ theorem witness_checkCache_fresh_hit_after_invalidate :
     [ .tick 1, .startRead 1 0 false, .finishSetIterator 1
     , .startRead 2 0 false, .finishPutScope 2 5 ],
     .iterator 1 1 false, ?_, by decide, ⟨0, by decide⟩,
-    by decide, rfl, rfl, by decide, rfl, rfl, rfl⟩
+    by decide, ⟨{ generation := 1, value := .iterator 0 0 true }, rfl, rfl, by decide⟩,
+    rfl, by decide, rfl, rfl, rfl⟩
   intro a ha
   simp at ha
   rcases ha with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl

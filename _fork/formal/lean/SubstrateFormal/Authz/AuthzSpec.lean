@@ -581,9 +581,9 @@ theorem witness_scope_probe_allow_and_deny :
   Proofs.witness_scope_probe_allow_and_deny
 
 /-- Witness for `checkCache_guarded_sound`: after `Invalidate` and a racy stale
-    iterator flush (stored in `entries` yet rejected by `cacheGet`), a later
-    read hits both `checkCache.Get` and `scopeGet` at the new positive
-    `policyVersion`. -/
+    iterator flush (stored in `entries` at the current generation with an older
+    `policyVersion`, yet rejected by `cacheGet`), a later read hits both
+    `checkCache.Get` and `scopeGet` at the new positive `policyVersion`. -/
 theorem witness_checkCache_fresh_hit_after_invalidate :
     ∃ (staleActs freshActs : List (CacheAction Nat)) (v : CacheValue),
       (∀ a ∈ staleActs ++ freshActs, a.isGuarded = true)
@@ -592,7 +592,9 @@ theorem witness_checkCache_fresh_hit_after_invalidate :
         ∧ let sStale := runCache (initCache Nat) staleActs
           let s := runCache sStale freshActs
           sStale.policyVersion > 0
-            ∧ (assocGet sStale.entries 0).isSome = true
+            ∧ (∃ e, assocGet sStale.entries 0 = some e
+                ∧ e.generation = sStale.generation
+                ∧ e.value.policyVersion < sStale.policyVersion)
             ∧ cacheGet sStale 0 = none
             ∧ s.policyVersion > 0
             ∧ cacheGet s 0 = some v
