@@ -19,16 +19,20 @@ import SubstrateFormal
 # Axiom and compiler-soundness audit
 
 Selects every constant by module index (`env.getModuleIdxFor?`) across
-`SubstrateFormal`, `SubstrateFormal.*`, and any caller-supplied extra modules
-(used by `AxiomAuditModelTables` and `AxiomAuditTraceCheck`, which stay separate
-because both executables define `main`).
+`SubstrateFormal`, `SubstrateFormal.*`, `Cli`, `Cli.*`, and any caller-supplied
+extra modules (used by `AxiomAuditModelTables` and `AxiomAuditTraceCheck`, which
+stay separate because both executables define `main`).
 
 Fails to elaborate on:
-- any axiom or opaque declaration (including in `env.checked`),
+- any axiom, opaque, or quotient declaration, or any constant missing from or
+  differing in kind, type, or value from `env.checked`,
 - any transitive axiom outside `propext`, `Classical.choice`, and `Quot.sound`,
 - any unsafe inductive, constructor, or recursor,
-- any `extern` declaration,
+- any `extern` declaration or `init`/`builtin_init` registration,
 - any `csimp` entry whose source, target, or theorem lives in a target module,
+- any direct import outside `Init`, `Std`, and `SubstrateFormal` in a
+  `SubstrateFormal` module (or outside `Init`, `Std`, `Lean.Data.Json`, and
+  `SubstrateFormal.*Model` in a `Cli.*` module),
 - any `unsafe` or `partial` definition except Lean-generated `*.ctorIdx._impl`
   (on a safe inductive with safe `ctorIdx`) and `*._unsafe_rec` (with a safe
   base definition),
@@ -72,20 +76,93 @@ private def isAllowedImplementedBy (env : Environment) (n impl : Name) : Bool :=
       impl == .str n "_impl" && isSafeInduct env ind && isSafeDefn env n
   | _ => false
 
+private def safetyStr : DefinitionSafety → String
+  | .safe => "safe"
+  | .unsafe => "unsafe"
+  | .partial => "partial"
+
+private def kindStr : ConstantInfo → String
+  | .axiomInfo _ => "axiom"
+  | .defnInfo di => s!"defn({safetyStr di.safety})"
+  | .thmInfo _ => "thm"
+  | .opaqueInfo oi => s!"opaque(unsafe={oi.isUnsafe})"
+  | .quotInfo _ => "quot"
+  | .inductInfo ii => s!"induct(unsafe={ii.isUnsafe})"
+  | .ctorInfo ci => s!"ctor(unsafe={ci.isUnsafe})"
+  | .recInfo ri => s!"rec(unsafe={ri.isUnsafe})"
+
+private def isStdImport (s : String) : Bool :=
+  s == "Init" || s.startsWith "Init." || s == "Std" || s.startsWith "Std."
+
+private def isAllowedCoreImport (m : Name) : Bool :=
+  let s := m.toString
+  isStdImport s || s == "SubstrateFormal" || s.startsWith "SubstrateFormal."
+
+private def isAllowedCliImport (m : Name) : Bool :=
+  let s := m.toString
+  isStdImport s || s == "Lean.Data.Json"
+    || (s.startsWith "SubstrateFormal." && s.endsWith "Model")
+
 def coreMinConsts : List (Name × Nat) :=
   [ (`SubstrateFormal, 0)
   , (`SubstrateFormal.Authz.AuthzModel, 100)
   , (`SubstrateFormal.Authz.AuthzProofs, 55)
   , (`SubstrateFormal.Authz.AuthzSpec, 55)
+  , (`SubstrateFormal.Authz.FgaAst, 100)
+  , (`SubstrateFormal.Authz.FgaGenerated, 300)
+  , (`SubstrateFormal.Authz.AuthzExtModel, 500)
+  , (`SubstrateFormal.Authz.AuthzExtProofs, 62)
+  , (`SubstrateFormal.Authz.AuthzExtSpec, 62)
+  , (`SubstrateFormal.Egress.EgressModel, 500)
+  , (`SubstrateFormal.Egress.EgressProofs, 70)
+  , (`SubstrateFormal.Egress.EgressSpec, 70)
+  , (`SubstrateFormal.ImageCache.ImageCacheModel, 1000)
+  , (`SubstrateFormal.ImageCache.ImageCacheProofs, 68)
+  , (`SubstrateFormal.ImageCache.ImageCacheSpec, 68)
+  , (`SubstrateFormal.Jail.JailModel, 1000)
+  , (`SubstrateFormal.Jail.JailProofs, 44)
+  , (`SubstrateFormal.Jail.JailSpec, 44)
   , (`SubstrateFormal.Leases.LeaseModel, 50)
   , (`SubstrateFormal.Leases.LeaseProofs, 19)
-  , (`SubstrateFormal.Leases.LeaseSpec, 19) ]
+  , (`SubstrateFormal.Leases.LeaseSpec, 19)
+  , (`SubstrateFormal.ObjectStore.ObjectStoreModel, 1000)
+  , (`SubstrateFormal.ObjectStore.ObjectStoreProofs, 71)
+  , (`SubstrateFormal.ObjectStore.ObjectStoreSpec, 71)
+  , (`SubstrateFormal.Privilege.PrivilegeModel, 1000)
+  , (`SubstrateFormal.Privilege.PrivilegeProofs, 92)
+  , (`SubstrateFormal.Privilege.PrivilegeSpec, 92)
+  , (`SubstrateFormal.WorkerService.WorkerServiceModel, 1000)
+  , (`SubstrateFormal.WorkerService.WorkerServiceProofs, 70)
+  , (`SubstrateFormal.WorkerService.WorkerServiceSpec, 70) ]
 
 def coreMinThms : List (Name × Nat) :=
   [ (`SubstrateFormal.Authz.AuthzProofs, 55)
   , (`SubstrateFormal.Authz.AuthzSpec, 55)
+  , (`SubstrateFormal.Authz.AuthzExtProofs, 62)
+  , (`SubstrateFormal.Authz.AuthzExtSpec, 62)
+  , (`SubstrateFormal.Egress.EgressProofs, 70)
+  , (`SubstrateFormal.Egress.EgressSpec, 70)
+  , (`SubstrateFormal.ImageCache.ImageCacheProofs, 68)
+  , (`SubstrateFormal.ImageCache.ImageCacheSpec, 68)
+  , (`SubstrateFormal.Jail.JailProofs, 44)
+  , (`SubstrateFormal.Jail.JailSpec, 44)
   , (`SubstrateFormal.Leases.LeaseProofs, 19)
-  , (`SubstrateFormal.Leases.LeaseSpec, 19) ]
+  , (`SubstrateFormal.Leases.LeaseSpec, 19)
+  , (`SubstrateFormal.ObjectStore.ObjectStoreProofs, 71)
+  , (`SubstrateFormal.ObjectStore.ObjectStoreSpec, 71)
+  , (`SubstrateFormal.Privilege.PrivilegeProofs, 92)
+  , (`SubstrateFormal.Privilege.PrivilegeSpec, 92)
+  , (`SubstrateFormal.WorkerService.WorkerServiceProofs, 70)
+  , (`SubstrateFormal.WorkerService.WorkerServiceSpec, 70) ]
+
+def cliMinConsts : List (Name × Nat) :=
+  [ (`Cli.Authz, 50)
+  , (`Cli.Egress, 100)
+  , (`Cli.ImageCache, 50)
+  , (`Cli.Jail, 50)
+  , (`Cli.ObjectStore, 50)
+  , (`Cli.Privilege, 100)
+  , (`Cli.WorkerService, 100) ]
 
 def run
     (extraMods : List Name)
@@ -102,7 +179,8 @@ def run
     for h : i in [0:env.header.moduleNames.size] do
       let mn := env.header.moduleNames[i]
       let s := mn.toString
-      if s == "SubstrateFormal" || s.startsWith "SubstrateFormal." || extraMods.contains mn then
+      if s == "SubstrateFormal" || s.startsWith "SubstrateFormal."
+          || s == "Cli" || s.startsWith "Cli." || extraMods.contains mn then
         out := out.push (i, mn)
     return out
   let targetIdxs := targetMods.map Prod.fst
@@ -120,6 +198,18 @@ def run
   for m in required do
     if !env.header.moduleNames.contains m then
       bad := bad.push m!"required module {m} is not loaded"
+
+  for (idx, mn) in targetMods do
+    let s := mn.toString
+    let md := env.header.moduleData[idx]!
+    if s == "SubstrateFormal" || s.startsWith "SubstrateFormal." then
+      for imp in md.imports do
+        if !isAllowedCoreImport imp.module then
+          bad := bad.push m!"{mn} has disallowed import {imp.module}"
+    else if s == "Cli" || s.startsWith "Cli." then
+      for imp in md.imports do
+        if !isAllowedCliImport imp.module then
+          bad := bad.push m!"{mn} has disallowed import {imp.module}"
 
   let (targetConsts, implOverrides) := env.constants.fold
     (fun (acc : Array (Name × ConstantInfo) × Array (Name × Name)) (n : Name) (ci : ConstantInfo) =>
@@ -140,6 +230,7 @@ def run
   for (n, impl) in implOverrides do
     bad := bad.push m!"{n} has disallowed implemented_by {impl}"
 
+  let checked := env.checked.get
   let mut constCounts : Array (Name × Nat) := targetMods.map (fun (_, mn) => (mn, 0))
   let mut thmCounts : Array (Name × Nat) := targetMods.map (fun (_, mn) => (mn, 0))
 
@@ -169,13 +260,27 @@ def run
         if c.isUnsafe then bad := bad.push m!"{mn}::{n} is an unsafe constructor"
     | .recInfo r =>
         if r.isUnsafe then bad := bad.push m!"{mn}::{n} is an unsafe recursor"
-    | _ => pure ()
-    match env.checked.get.find? n with
-    | some (.axiomInfo _) => bad := bad.push m!"{mn}::{n} is an axiom in checked env"
-    | some (.opaqueInfo _) => bad := bad.push m!"{mn}::{n} is opaque in checked env"
-    | _ => pure ()
+    | .quotInfo _ =>
+        bad := bad.push m!"{mn}::{n} is a quotient primitive"
+    match checked.find? n with
+    | none => bad := bad.push m!"{mn}::{n} is missing from checked env"
+    | some cci =>
+        if kindStr ci != kindStr cci then
+          bad := bad.push m!"{mn}::{n} kind {kindStr ci} != checked {kindStr cci}"
+        if ci.type != cci.type then
+          bad := bad.push m!"{mn}::{n} type mismatch in checked env"
+        if ci.value? != cci.value? then
+          bad := bad.push m!"{mn}::{n} value mismatch in checked env"
     if isExtern env n then
       bad := bad.push m!"{mn}::{n} is extern"
+    if isIOUnitInitFn env n then
+      bad := bad.push m!"{mn}::{n} is an IO Unit init function"
+    if isIOUnitBuiltinInitFn env n then
+      bad := bad.push m!"{mn}::{n} is an IO Unit builtin_init function"
+    if let some fn := getInitFnNameFor? env n then
+      bad := bad.push m!"{mn}::{n} has init function {fn}"
+    if let some fn := getBuiltinInitFnNameFor? env n then
+      bad := bad.push m!"{mn}::{n} has builtin_init function {fn}"
     for ax in ← collectAxioms n do
       if !allowed.contains ax then
         bad := bad.push m!"{mn}::{n} uses disallowed axiom {ax}"

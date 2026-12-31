@@ -236,6 +236,53 @@ class ModelDriftTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 model_drift.go_fingerprints(root, [str(outside)])
 
+    def test_rs_fingerprint_ignores_line_comments_and_detects_drift(self) -> None:
+        tmp, root, manifest, models = self._make_repo()
+        with tmp:
+            rs = root / "pkg" / "policy.rs"
+            rs.write_text("// header\npub fn ok() -> bool {\n  true\n}\n", encoding="utf-8")
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data["pkg/policy.rs"] = {"*": {"models": ["Demo/DemoModel.lean"], "sha256": ""}}
+            manifest.write_text(json.dumps(data), encoding="utf-8")
+
+            self.assertEqual(model_drift.check(root, manifest, models, update=True), ([], []))
+
+            rs.write_text("// changed\n\npub fn ok() -> bool {  \n  // note\n  true\n}\n", encoding="utf-8")
+            self.assertEqual(model_drift.check(root, manifest, models), ([], []))
+
+            rs.write_text("pub fn ok() -> bool {\n  false\n}\n", encoding="utf-8")
+            structural, drift = model_drift.check(root, manifest, models)
+            self.assertEqual(structural, [])
+            self.assertEqual(len(drift), 1)
+            self.assertIn("pkg/policy.rs:*", drift[0])
+
+    def test_line_fingerprints_distinguish_non_lf_separators(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, prefix, body, fn in [
+                ("model.fga", "#", "type b", model_drift.fga_fingerprint),
+                ("policy.rs", "//", "pub fn b() {}", model_drift.rs_fingerprint),
+            ]:
+                p = root / name
+                p.write_bytes(f"{prefix} x\n{body}\n".encode("utf-8"))
+                clean_with_body = fn(p)
+                p.write_bytes(f"{prefix} x\n".encode("utf-8"))
+                clean_comment_only = fn(p)
+                p.write_bytes(f"{prefix} x\r\n{body}\r\n".encode("utf-8"))
+                self.assertNotEqual(fn(p), clean_with_body, f"{name}: CRLF")
+                for sep in ("\r", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"):
+                    with self.subTest(name=name, sep=repr(sep)):
+                        p.write_bytes(f"{prefix} x{sep}{body}\n".encode("utf-8"))
+                        got = fn(p)
+                        self.assertNotEqual(got, clean_with_body)
+                        self.assertNotEqual(got, clean_comment_only)
+
+            rs = root / "inline.rs"
+            rs.write_bytes('let s = "a\u2028//foo";\n'.encode("utf-8"))
+            h1 = model_drift.rs_fingerprint(rs)
+            rs.write_bytes('let s = "a\u2028//bar";\n'.encode("utf-8"))
+            self.assertNotEqual(h1, model_drift.rs_fingerprint(rs))
+
 
 class CheckLeanHygieneTest(unittest.TestCase):
     def test_allows_comments_nested_blocks_strings_and_substrings(self) -> None:
@@ -410,8 +457,13 @@ class CheckLeanHygieneTest(unittest.TestCase):
             "AuditImport.lean": ("import AxiomAudit\n", "forbidden import 'AxiomAudit'"),
             "InterpComment.lean": ('def x := s! /- c -/ "{sorry}"\n', "'sorry'"),
             "RunCmd.lean": ("run_cmd pure ()\n", "'run_cmd'"),
+            "RunElab.lean": ("run_elab pure ()\n", "'run_elab'"),
             "InitAttr.lean": ("@[init] def f : IO Unit := pure ()\n", "@[init"),
+            "MultiInitAttr.lean": ("@[\n  init] def f : IO Unit := pure ()\n", "init"),
+            "BuiltinInitAttr.lean": ("@[builtin_init] def f : IO Unit := pure ()\n", "@[builtin_init"),
+            "ExportAttr.lean": ("@[export foo] def f : Nat := 0\n", "@[export"),
             "NativeCfg.lean": ("example : True := by decide (config := { native := true })\n", "native := true"),
+            "MultiNativeCfg.lean": ("example : True := by decide (config := { native :=\n  true })\n", "native :="),
         }
         for name, (src, needle) in cases.items():
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
@@ -425,6 +477,89 @@ class CheckLeanHygieneTest(unittest.TestCase):
             d = Path(tmp)
             self.assertEqual(len(check_lean_hygiene.scan_dir(d)), 1)
             self.assertEqual(len(check_lean_hygiene.scan_dir(d / "missing")), 1)
+
+    def test_cli_modules_json_allowlist_and_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "SubstrateFormal" / "A").mkdir(parents=True)
+            (d / "SubstrateFormal" / "A" / "One.lean").write_text("def one : Nat := 1\n", encoding="utf-8")
+            (d / "SubstrateFormal.lean").write_text("import SubstrateFormal.A.One\n", encoding="utf-8")
+            (d / "Cli").mkdir()
+            (d / "Cli" / "A.lean").write_text("import Lean.Data.Json\n", encoding="utf-8")
+            (d / "TraceCheck.lean").write_text("import Cli.A\n", encoding="utf-8")
+            self.assertEqual(check_lean_hygiene.scan_dir(d), [])
+
+            (d / "Cli" / "Orphan.lean").write_text("import Lean.Elab.Command\n", encoding="utf-8")
+            (d / "SubstrateFormal" / "A" / "One.lean").write_text("import Cli.A\n", encoding="utf-8")
+            findings = check_lean_hygiene.scan_dir(d)
+            self.assertTrue(any("Orphan.lean:1:" in f and "'Lean.Elab.Command'" in f for f in findings))
+            self.assertTrue(any("CLI module Cli.Orphan is not imported" in f for f in findings))
+            self.assertTrue(any("One.lean:1:" in f and "forbidden import 'Cli.A'" in f for f in findings))
+
+    def test_import_allowlists_for_core_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "SubstrateFormal" / "A").mkdir(parents=True)
+            (d / "SubstrateFormal" / "A" / "DemoModel.lean").write_text(
+                "import Init\nimport Std.Data.HashMap\ndef x : Nat := 1\n",
+                encoding="utf-8",
+            )
+            (d / "SubstrateFormal" / "A" / "DemoProofs.lean").write_text(
+                "import SubstrateFormal.A.DemoModel\n",
+                encoding="utf-8",
+            )
+            (d / "SubstrateFormal.lean").write_text(
+                "import SubstrateFormal.A.DemoModel\nimport SubstrateFormal.A.DemoProofs\n",
+                encoding="utf-8",
+            )
+            (d / "Cli").mkdir()
+            (d / "Cli" / "Demo.lean").write_text(
+                "import Lean.Data.Json\nimport SubstrateFormal.A.DemoModel\n",
+                encoding="utf-8",
+            )
+            (d / "TraceCheck.lean").write_text(
+                "import Lean.Data.Json\nimport Cli.Demo\nimport SubstrateFormal.A.DemoModel\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_lean_hygiene.scan_dir(d), [])
+
+            for bad_mod in ("ModelTables", "TraceCheck", "Lake", "Evil", "Cli.Demo"):
+                with self.subTest(core_import=bad_mod):
+                    (d / "SubstrateFormal" / "A" / "DemoModel.lean").write_text(
+                        f"import {bad_mod}\n", encoding="utf-8"
+                    )
+                    findings = check_lean_hygiene.scan_dir(d)
+                    self.assertTrue(
+                        any(f"forbidden import {bad_mod!r}" in f for f in findings),
+                        f"{bad_mod}: {findings}",
+                    )
+
+            (d / "SubstrateFormal" / "A" / "DemoModel.lean").write_text("def x : Nat := 1\n", encoding="utf-8")
+
+            for bad_mod in (
+                "TraceCheck",
+                "ModelTables",
+                "Lake",
+                "Cli.Other",
+                "SubstrateFormal.A.DemoProofs",
+                "SubstrateFormal.A.DemoSpec",
+                "SubstrateFormal",
+            ):
+                with self.subTest(cli_import=bad_mod):
+                    (d / "Cli" / "Demo.lean").write_text(f"import {bad_mod}\n", encoding="utf-8")
+                    findings = check_lean_hygiene.scan_dir(d)
+                    self.assertTrue(
+                        any(f"forbidden import {bad_mod!r}" in f for f in findings),
+                        f"{bad_mod}: {findings}",
+                    )
+
+            (d / "Cli" / "Demo.lean").write_text("import Lean.Data.Json\n", encoding="utf-8")
+            (d / "TraceCheck.lean").unlink()
+            findings = check_lean_hygiene.scan_dir(d)
+            self.assertTrue(
+                any("CLI module Cli.Demo is not imported" in f for f in findings),
+                f"missing entrypoints: {findings}",
+            )
 
 
 if __name__ == "__main__":

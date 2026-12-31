@@ -22,19 +22,52 @@ on:
       - "_fork/formal/**"
       - ".github/workflows/fork-formal.yml"
       - ".github/scripts/fork/prepare-lean-sandbox.sh"
+      - "api/ateapi/v1/ateapi.pb.go"
+      - "cmd/ateapi/*.go"
+      - "cmd/ateapi/internal/apivalidation/**"
       - "cmd/ateapi/internal/authz/**"
       - "cmd/ateapi/internal/ateletauth/**"
+      - "cmd/ateapi/internal/controlapi/actor.go"
       - "cmd/ateapi/internal/controlapi/hosting.go"
+      - "cmd/ateapi/internal/controlapi/snapshot_helpers.go"
+      - "cmd/ateapi/internal/controlapi/snapshot_report.go"
+      - "cmd/ateapi/internal/controlapi/workflow_worker_crash.go"
+      - "cmd/ateapi/internal/defaults/defaults.go"
+      - "cmd/ateapi/internal/scheduling/**"
+      - "cmd/ateapi/internal/server/**"
       - "cmd/ateapi/internal/store/atepg/access_policy.go"
       - "cmd/ateapi/internal/store/atepg/atespace.go"
+      - "cmd/ateapi/internal/workerservice/**"
+      - "cmd/atecontroller/internal/controllers/workerpool_gpu.go"
       - "cmd/atelet/**"
+      - "cmd/atenet/internal/router/egress/**"
+      - "cmd/atenet/internal/router/extproc/attributes.go"
+      - "cmd/ateworker-firecracker/**"
+      - "cmd/ateworker-gvisor/gpu.go"
+      - "cmd/ateworker-gvisor/main.go"
+      - "cmd/ateworker-gvisor/runsc.go"
+      - "cmd/ateworker-microvm/restore.go"
+      - "cmd/ateworker-microvm/run.go"
+      - "cmd/dataplane/envoy/dynamic-modules/egress-policy/**"
+      - "internal/actoridjwt/**"
+      - "internal/egresspolicy/**"
+      - "internal/hardware/**"
       - "internal/imagecache/**"
+      - "internal/localstorage/**"
+      - "internal/objectstore/**"
+      - "internal/objectstoreplugin/**"
+      - "internal/ocispec/**"
+      - "internal/oidcjwt/**"
+      - "internal/preview/**"
       - "internal/principal/**"
-      - "internal/resources/validate.go"
+      - "internal/resources/**"
+      - "internal/substratex509/**"
+      - "pkg/objectstore/actorauthz/**"
       - "go.mod"
       - "go.sum"
       - "vendor/github.com/openfga/**"
-      - "_fork/extern/image-provider-plugin/plugin/**"
+      - "_fork/extern/image-provider-plugin/**"
+      - "_fork/extern/image-provider-plugin-nydus-erofs/**"
   push:
     branches: [dev, 'substrate-[0-9]+.[0-9]+', 'sync/preview-*']
   schedule:
@@ -52,7 +85,7 @@ jobs:
   lean-formal:
     name: Verify Lean 4 models and conformance
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0

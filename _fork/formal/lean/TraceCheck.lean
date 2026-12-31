@@ -15,6 +15,13 @@
 import Lean.Data.Json
 import SubstrateFormal.Authz.AuthzModel
 import SubstrateFormal.Leases.LeaseModel
+import Cli.Authz
+import Cli.Egress
+import Cli.ImageCache
+import Cli.Jail
+import Cli.ObjectStore
+import Cli.Privilege
+import Cli.WorkerService
 
 /-!
 # Trace checker CLI
@@ -22,6 +29,13 @@ import SubstrateFormal.Leases.LeaseModel
 Usage:
   trace_check leases [--mode current|fixed] [--check-no-orphan] <trace.ndjson>
   trace_check authz <queries.ndjson>
+  trace_check authz-ext <queries.ndjson>
+  trace_check egress <queries.ndjson>
+  trace_check imagecache <queries.ndjson>
+  trace_check jail <trace.ndjson>
+  trace_check objectstore <queries.ndjson>
+  trace_check privilege <queries.ndjson>
+  trace_check workerservice <queries.ndjson>
 -/
 
 open Lean (Json)
@@ -101,7 +115,9 @@ private def parseLeaseArgs : List String → LeaseOpts → Except String LeaseOp
   | "--check-no-orphan" :: rest, opts =>
       parseLeaseArgs rest { opts with checkNoOrphan := true }
   | arg :: rest, opts =>
-      if arg.startsWith "-" then
+      if arg.isEmpty then
+        .error "empty <trace.ndjson> path"
+      else if arg.startsWith "-" then
         .error s!"unknown flag {arg}"
       else
         match opts.path with
@@ -335,7 +351,11 @@ private def evalAuthzLine (j : Json) : Except String Bool := do
 
 def runAuthz (args : List String) : IO UInt32 := do
   let path ← match args with
-    | [p] => pure p
+    | [p] =>
+        if p.isEmpty || p.startsWith "-" then
+          IO.eprintln "usage: trace_check authz <queries.ndjson>"
+          return 2
+        pure p
     | _ =>
         IO.eprintln "usage: trace_check authz <queries.ndjson>"
         return 2
@@ -345,22 +365,22 @@ def runAuthz (args : List String) : IO UInt32 := do
       IO.eprintln s!"trace_check authz: reading {path}: {e}"
       return 1
   let mut lineNo : Nat := 0
-  let mut queries : Nat := 0
+  let mut out : Array String := #[]
   for raw in lines do
     lineNo := lineNo + 1
     if isBlankLine raw then
       continue
-    queries := queries + 1
     let res := Json.parse raw >>= evalAuthzLine
     match res with
     | .error msg =>
         IO.eprintln s!"{path}:{lineNo}: {msg}"
         return 1
     | .ok allowed =>
-        IO.println (Json.mkObj [("allowed", .bool allowed)]).compress
-  if queries == 0 then
+        out := out.push (Json.mkObj [("allowed", .bool allowed)]).compress
+  if out.isEmpty then
     IO.eprintln s!"{path}: empty query file"
     return 1
+  IO.print (String.intercalate "\n" out.toList ++ "\n")
   return 0
 
 end Authz
@@ -371,7 +391,15 @@ def main (args : List String) : IO UInt32 := do
   match args with
   | "leases" :: rest => TraceCheck.runLeases rest
   | "authz" :: rest => TraceCheck.runAuthz rest
+  | "authz-ext" :: rest => Cli.Authz.runOracle rest
+  | "egress" :: rest => Cli.Egress.runOracle rest
+  | "imagecache" :: rest => Cli.ImageCache.runOracle rest
+  | "jail" :: rest => Cli.Jail.runOracle rest
+  | "objectstore" :: rest => Cli.ObjectStore.runOracle rest
+  | "privilege" :: rest => Cli.Privilege.runOracle rest
+  | "workerservice" :: rest => Cli.WorkerService.runOracle rest
   | _ =>
       IO.eprintln "usage: trace_check leases [--mode current|fixed] [--check-no-orphan] <trace.ndjson>"
-      IO.eprintln "       trace_check authz <queries.ndjson>"
+      IO.eprintln "       trace_check jail <trace.ndjson>"
+      IO.eprintln "       trace_check <authz|authz-ext|egress|imagecache|objectstore|privilege|workerservice> <queries.ndjson>"
       return 2

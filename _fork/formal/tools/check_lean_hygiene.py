@@ -26,10 +26,16 @@ interpolated strings (keeping `{...}` expressions as code), then rejects:
   - proof/compiler escapes, option overrides, and syntax/instance shadowing
     across all non-audit files,
   - `import Lean` outside audit files (except `import Lean.Data.Json` in
-    `ModelTables.lean` and `TraceCheck.lean`),
+    `ModelTables.lean`, `TraceCheck.lean`, and `Cli/**/*.lean`),
+  - imports outside `Init`, `Std`, and `SubstrateFormal` inside
+    `SubstrateFormal` modules, and imports outside `Init`, `Std`,
+    `Lean.Data.Json`, and `SubstrateFormal.*Model` inside `Cli/**/*.lean`
+    (plus `Cli.*` in `ModelTables.lean` and `TraceCheck.lean`),
   - proof escapes and option overrides in the top-level `AxiomAudit*.lean`
     files,
-  - missing module imports in `SubstrateFormal.lean`.
+  - missing module imports in `SubstrateFormal.lean` and unreferenced
+    `Cli/**/*.lean` modules (failing closed when `Cli/` holds modules with
+    neither `ModelTables.lean` nor `TraceCheck.lean` present).
 """
 
 from __future__ import annotations
@@ -50,15 +56,42 @@ AUDIT_FILES = frozenset(
 )
 CLI_FILES = frozenset({"ModelTables.lean", "TraceCheck.lean"})
 
+
+def _is_cli_file(rel: str) -> bool:
+    return rel in CLI_FILES or rel.startswith("Cli/")
+
+
+def _is_core_file(rel: str) -> bool:
+    return rel == "SubstrateFormal.lean" or rel.startswith("SubstrateFormal/")
+
+
+def _is_std_import(mod: str) -> bool:
+    return mod in ("Init", "Std") or mod.startswith(("Init.", "Std."))
+
+
+def _is_allowed_import(rel: str, mod: str) -> bool:
+    if _is_core_file(rel):
+        return _is_std_import(mod) or mod == "SubstrateFormal" or mod.startswith("SubstrateFormal.")
+    if _is_cli_file(rel):
+        if _is_std_import(mod) or mod == "Lean.Data.Json":
+            return True
+        if mod.startswith("SubstrateFormal.") and mod.endswith("Model"):
+            return True
+        if rel in CLI_FILES and mod.startswith("Cli."):
+            return True
+        return False
+    return not (mod == "Lean" or mod.startswith("Lean.") or mod.startswith("AxiomAudit"))
+
+
 FORBIDDEN_ALL = re.compile(
     r"(?:\b("
     r"sorry|admit|axiom|native_decide|implemented_by|extern|csimp|unsafe|partial"
     r"|opaque|sorryAx|ofReduceBool|trustCompiler"
     r"|set_option|skipKernelTC|warningAsError|autoImplicit|relaxedAutoImplicit"
-    r"|noncomputable|bv_decide|run_cmd"
+    r"|noncomputable|bv_decide|run_cmd|run_elab"
     r"|notation|macro|macro_rules|elab|elab_rules|syntax|instance|attribute"
     r"|infix|infixl|infixr|prefix|postfix"
-    r")\b|(\+native)\b|(@\[[^\]]*\binit\b)|(\bnative\s*:=\s*true\b))"
+    r")\b|(\+native)\b|(@\[[^\]]*\b(?:init|builtin_init|export)\b)|(\bnative\s*:=\s*true\b))"
 )
 
 FORBIDDEN_AUDIT = re.compile(
@@ -266,6 +299,25 @@ def _check_root_imports(root: Path, root_cleaned: str | None) -> list[str]:
     return findings
 
 
+def _check_cli_imports(root: Path, cli_entry_cleaned: dict[str, str]) -> list[str]:
+    cli_dir = root / "Cli"
+    if not cli_dir.is_dir():
+        return []
+    imported: set[str] = set()
+    for cleaned in cli_entry_cleaned.values():
+        for m in IMPORT_RE.finditer(cleaned):
+            imported.add(m.group(1).replace("«", "").replace("»", ""))
+    findings: list[str] = []
+    for path in sorted(cli_dir.rglob("*.lean")):
+        rel_parts = path.relative_to(root).with_suffix("").parts
+        if ".lake" in rel_parts:
+            continue
+        mod = ".".join(rel_parts)
+        if mod not in imported:
+            findings.append(f"{path}: CLI module {mod} is not imported by ModelTables.lean or TraceCheck.lean")
+    return findings
+
+
 def scan_dir(root: Path) -> list[str]:
     if not root.is_dir():
         return [f"{root}: directory does not exist"]
@@ -276,32 +328,35 @@ def scan_dir(root: Path) -> list[str]:
         return [f"{root}: no .lean files found"]
     findings: list[str] = []
     root_cleaned: str | None = None
+    cli_entry_cleaned: dict[str, str] = {}
     for path in files:
         rel = path.relative_to(root).as_posix()
         try:
-            cleaned = strip_comments_and_strings(path.read_text(encoding="utf-8"))
+            cleaned = strip_comments_and_strings(path.read_bytes().decode("utf-8"))
         except ValueError as exc:
             findings.append(f"{path}: {exc}")
             continue
         if rel == "SubstrateFormal.lean":
             root_cleaned = cleaned
+        if rel in CLI_FILES:
+            cli_entry_cleaned[rel] = cleaned
         pattern = FORBIDDEN_AUDIT if rel in AUDIT_FILES else FORBIDDEN_ALL
-        for lineno, line in enumerate(cleaned.splitlines(), 1):
-            for m in pattern.finditer(line):
-                tok = m.group(1) or m.group(2) or m.group(0)
-                findings.append(f"{path}:{lineno}:{m.start() + 1}: forbidden token {tok!r}")
+        for m in pattern.finditer(cleaned):
+            tok = m.group(1) or m.group(2) or m.group(0)
+            lineno = cleaned.count("\n", 0, m.start()) + 1
+            col = m.start() - cleaned.rfind("\n", 0, m.start())
+            findings.append(f"{path}:{lineno}:{col}: forbidden token {tok!r}")
         if rel not in AUDIT_FILES:
             for im in IMPORT_RE.finditer(cleaned):
                 mod = im.group(1).replace("«", "").replace("»", "")
-                if mod == "Lean" or mod.startswith("Lean.") or mod.startswith("AxiomAudit"):
-                    if rel in CLI_FILES and mod == "Lean.Data.Json":
-                        continue
+                if not _is_allowed_import(rel, mod):
                     lineno = cleaned.count("\n", 0, im.start()) + 1
                     col = im.start() - cleaned.rfind("\n", 0, im.start())
                     findings.append(
                         f"{path}:{lineno}:{col}: forbidden import {mod!r}"
                     )
     findings.extend(_check_root_imports(root, root_cleaned))
+    findings.extend(_check_cli_imports(root, cli_entry_cleaned))
     return findings
 
 

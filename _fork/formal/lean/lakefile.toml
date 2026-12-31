@@ -30,6 +30,10 @@ name = "SubstrateFormal"
 globs = ["SubstrateFormal.*"]
 
 [[lean_lib]]
+name = "Cli"
+globs = ["Cli.+"]
+
+[[lean_lib]]
 name = "AxiomAudit"
 roots = ["AxiomAudit", "AxiomAuditModelTables", "AxiomAuditTraceCheck"]
 

@@ -26,6 +26,8 @@ entries:
     (comments, blank lines, and indentation ignored).
   - For .fga files, the symbol "*" hashes the file with `#` comment lines,
     blank lines, and trailing whitespace removed.
+  - For .rs files, the symbol "*" hashes the file with `//` comment lines,
+    blank lines, and trailing whitespace removed.
 
 Because hashes depend on source tokens rather than commit SHAs, they survive
 checkpoint rebases and flag upstream changes to modeled functions.
@@ -74,14 +76,33 @@ def _safe_rel(base: Path, rel: str) -> Path | None:
     return resolved
 
 
-def fga_fingerprint(path: Path) -> str:
+_ALT_LINE_SEPS = frozenset("\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+
+
+def _line_fingerprint(path: Path, comment_prefix: str) -> str:
+    # Decode raw bytes and split strictly on LF so universal newlines and
+    # Unicode line separators (such as CR, VT, or U+2028) cannot split or hide
+    # a comment line differently from the target parser.
+    text = path.read_bytes().decode("utf-8")
     kept: list[str] = []
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        stripped = raw.rstrip()
-        if not stripped or stripped.lstrip().startswith("#"):
+    for raw in text.split("\n"):
+        stripped = raw.rstrip(" \t")
+        if not stripped:
+            continue
+        if stripped.lstrip(" \t").startswith(comment_prefix) and not any(
+            ch in _ALT_LINE_SEPS for ch in stripped
+        ):
             continue
         kept.append(stripped)
     return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()
+
+
+def fga_fingerprint(path: Path) -> str:
+    return _line_fingerprint(path, "#")
+
+
+def rs_fingerprint(path: Path) -> str:
+    return _line_fingerprint(path, "//")
 
 
 def go_fingerprints(root: Path, rel_paths: list[str]) -> dict[str, dict[str, str]]:
@@ -147,6 +168,7 @@ def check(
     referenced_models: set[str] = set()
     go_files: list[str] = []
     fga_files: dict[str, Path] = {}
+    rs_files: dict[str, Path] = {}
 
     for rel, symbols in data.items():
         resolved = _safe_rel(root, rel)
@@ -163,8 +185,10 @@ def check(
             go_files.append(rel)
         elif rel.endswith(".fga"):
             fga_files[rel] = resolved
+        elif rel.endswith(".rs"):
+            rs_files[rel] = resolved
         else:
-            structural.append(f"{rel}: unsupported extension (expected .go or .fga)")
+            structural.append(f"{rel}: unsupported extension (expected .go, .fga, or .rs)")
             continue
 
         for sym, entry in symbols.items():
@@ -201,8 +225,10 @@ def check(
         assert isinstance(symbols, dict)
         if rel.endswith(".go"):
             fps = go_fps.get(rel, {})
-        else:
+        elif rel.endswith(".fga"):
             fps = {"*": fga_fingerprint(fga_files[rel])}
+        else:
+            fps = {"*": rs_fingerprint(rs_files[rel])}
         for sym, entry in symbols.items():
             assert isinstance(entry, dict)
             if sym not in fps:

@@ -24,6 +24,6 @@ Kept separate from `AxiomAuditModelTables` because both `ModelTables` and
 
 run_cmd do
   AxiomAudit.run
-    [`TraceCheck]
-    ((`TraceCheck, 10) :: AxiomAudit.coreMinConsts)
+    (`TraceCheck :: AxiomAudit.cliMinConsts.map Prod.fst)
+    ((`TraceCheck, 10) :: AxiomAudit.cliMinConsts ++ AxiomAudit.coreMinConsts)
     AxiomAudit.coreMinThms

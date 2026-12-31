@@ -14,12 +14,19 @@
 
 import Lean.Data.Json
 import SubstrateFormal.Authz.AuthzModel
+import Cli.Authz
+import Cli.Egress
+import Cli.ImageCache
+import Cli.Jail
+import Cli.ObjectStore
+import Cli.Privilege
+import Cli.WorkerService
 
 /-!
 # Golden conformance table generator
 
-Prints the deterministic JSON conformance table checked by
-`cmd/ateapi/internal/authz/rl_lean_conformance_test.go`.
+Prints or writes the deterministic JSON conformance tables checked by the Go and
+Rust Lean conformance tests.
 -/
 
 open Lean (Json)
@@ -380,14 +387,49 @@ def render : String :=
 
 end ModelTables
 
+private def renderNamed (name : String) : Option String :=
+  match name with
+  | "authz" => some ModelTables.render
+  | "authz-ext" => some Cli.Authz.renderTable
+  | "egress" => some Cli.Egress.renderTable
+  | "imagecache" => some Cli.ImageCache.renderTable
+  | "jail" => some Cli.Jail.renderTable
+  | "objectstore" => some Cli.ObjectStore.renderTable
+  | "privilege" => some Cli.Privilege.renderTable
+  | "workerservice" => some Cli.WorkerService.renderTable
+  | _ => none
+
+private def printUsage : IO Unit := do
+  IO.eprintln "usage: model_tables [output.json]"
+  IO.eprintln "       model_tables <authz|authz-ext|egress|imagecache|jail|objectstore|privilege|workerservice> <output.json>"
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | [] =>
       IO.print ModelTables.render
       return 0
   | [outPath] =>
+      if outPath.isEmpty || outPath.startsWith "-" then
+        printUsage
+        return 2
+      if (renderNamed outPath).isSome then
+        IO.eprintln s!"model_tables: missing output path for table {outPath}"
+        printUsage
+        return 2
       IO.FS.writeFile outPath ModelTables.render
       return 0
+  | [name, outPath] =>
+      if outPath.isEmpty || outPath.startsWith "-" then
+        printUsage
+        return 2
+      match renderNamed name with
+      | some body =>
+          IO.FS.writeFile outPath body
+          return 0
+      | none =>
+          IO.eprintln s!"model_tables: unknown table {name}"
+          printUsage
+          return 2
   | _ =>
-      IO.eprintln "usage: model_tables [output.json]"
+      printUsage
       return 2
