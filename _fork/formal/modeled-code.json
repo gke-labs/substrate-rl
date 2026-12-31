@@ -1,0 +1,416 @@
+{
+  "_fork/extern/image-provider-plugin/plugin/drain.go": {
+    "Driver.Drain": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "f04922c3ff069b58f61a7615d6def29244fcbfcc5b5b1687454fc2ddb8113f71"
+    },
+    "Driver.notifyDrainedLocked": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "dec60425e32b1ec9c55fdfec37e27d70f7c3570e2b7cb5737505732402f68136"
+    }
+  },
+  "_fork/extern/image-provider-plugin/plugin/lease.go": {
+    "Driver.PrepareImage": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "d794f8521215f7b4d01280c004226ad84a30b829a2965e625fc18ea171b57692"
+    },
+    "Driver.ReleaseImage": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "2e385e062889b18c356a05c18cb7ad4c20a35965aef78b06fbb0ad89894f74ca"
+    },
+    "Driver.acquireLeaseLocked": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "62d0d49c46763e2bd0d2cb84a1a10ec77dcc37e64dd5c1154e382365d8910c0d"
+    },
+    "Driver.beginLeaseTeardownLocked": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "b7df9f0d153701e3d902f2f3dd9fa3c98d496cc9821c15e7b2a45e218d70f6db"
+    },
+    "Driver.evictIdleLease": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "c2828a619139ebcada2df4db326e3ebf0aa4be03d75dc16b3d5e96732102dfa8"
+    },
+    "Driver.finishLeaseTeardown": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "9376f1887795476d7f93e2751e6b09762deecffd8740fdc700f2e561665aa81a"
+    },
+    "Driver.leaseCountLocked": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "9e068d8cf0da75135bafab0c79a1c24029e6bb63e46838e999f6ee0b25e7c831"
+    },
+    "Driver.prepareImageCold": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "69622ffa70fc996c6e7600f204064e0faf47c44a942cd1b844d24b976648f560"
+    }
+  },
+  "_fork/extern/image-provider-plugin/plugin/reconcile.go": {
+    "Driver.ReconcileImages": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "97d0283436f328a1ca5d85001d65f38445c73acac6cc1f86cd4be0c342c34ac3"
+    },
+    "Driver.dropImagelessLeasesLocked": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "ca714bd5d17a72dee429858d2a5ba171ad86dc4e3b3c95e1c4ed699f3a0c88a4"
+    },
+    "Driver.sweepOrphanWorkDirs": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "63c211704c8a7aaf1fc0a1067a74cba1ec2ddabb27657c0c3e9fd54df8cf66f3"
+    }
+  },
+  "cmd/ateapi/internal/authz/atelet.go": {
+    "AteletAuthorizer.authorizeOnNode": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "1afd6a2da0851fbf263b9642bd7f45ff930a4d572799b9b779cf8db181672f3f"
+    },
+    "AteletAuthorizer.node": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "002888ba834280197fa5ce768b8fd836ed53c6fd5d921e414e45edf1a534d085"
+    },
+    "NewAteletAuthorizer": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "35504e6d25ff0bbe6d8465e5fd5dfbc22414559d6069394bc8d7a60d37301981"
+    },
+    "actorOf": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "16249bb59cc8cb1998a9f47c41b2861ea35669e372f74643e04f68af2cc566e5"
+    },
+    "rpcRule.ateletOnNode": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "b19c5c9b931aa8e4a6219a1c68fc8567422f3218e94748abfa58285972885c9f"
+    }
+  },
+  "cmd/ateapi/internal/authz/authorizer.go": {
+    "Authorizer.Check": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "aa0a5bf3f8ce4669a2f2583261256547bb40b9111520a125e4102019bef52742"
+    },
+    "Authorizer.checkRaw": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "7c0578c8586da16a1125c99f5608d7fd9aaad437b2e212b098b7ae1d9e44587c"
+    },
+    "Authorizer.checkScopeSingleflight": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "30fcedfa7431ca39b0e348fff966a6d3272407cbd3320170e387baa851f3dd5a"
+    },
+    "Authorizer.getScopeDecision": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "58f2dfa78bfbd8e8836f47797ae8ab2a52805c0ac2d5a019c9f5c7896075b082"
+    },
+    "Authorizer.putScopeDecision": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "b9ebf8785c04084f3063f6826a2deee9e676c6e73f87f5d8ba8b94b1c699abcf"
+    },
+    "contextualTuples": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "1e0ac9b43949d6a46b8133657e1dbe96d2d2de7487c137fd182c1126de20f8df"
+    },
+    "nonScopeCacheableRelations": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "959e60931becc82106cc78210d67d04f41f9e50f51fa1487f1334c3c57e6eecf"
+    },
+    "parentGlobalTuple": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "cf2150d4b327f93504dd7feeaa25b8dfdb5cd28383bdfae7ad40cecc9986750e"
+    },
+    "scopeCanonicalObject": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "f63f892178366ff8180e03b182c55d082886663c638909a1e3a5fcbce48e51dc"
+    },
+    "scopeCheckKey": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "353e917d54dc93665ab7749c4dc6b8b9a2d1e4ea2db045766b66f6ebe7f92a87"
+    },
+    "scopeFlightKey": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "5deed856d7dc714953803c3f0ea993888326b5f71e5a775a47fbbe33b853ecd4"
+    },
+    "scopeLRU.delete": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "48a9ca1ff8e488f716c9427e619105c901eeee05dcbc9e32572a3f8ed20253e6"
+    },
+    "scopeLRU.get": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "d03f01698bb1cb732b7ee11731ffef022e3665eda585b3b2aab28efe18c256d3"
+    },
+    "scopeLRU.put": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "93622cc5e591dabec61a41426945f7ad6c3c68be3d95156d65772f87ec9dcf1b"
+    },
+    "scopeProbeSuffix": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "e83dce935f9cec7f0feb56394521d55d42b6b39281c28a30965bb12f0c350dac"
+    }
+  },
+  "cmd/ateapi/internal/authz/authz_util.go": {
+    "GlobalRootObject": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "21825bd12009e6166100e2b69d1db4063ebdd2126aa3a6518bd9d208f0fb5725"
+    },
+    "NewOpenFGAServerWithCache": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "07eb1c5b3ed7a28240e3dd46e25473e898eb349dde339d665e334549351e4da4"
+    },
+    "parseBootstrapOwners": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "5a1a2c2a6b4a80e3526594f4cdf24303f78c9387d5f6845892b1f6287fe36223"
+    },
+    "parseSystemPrincipals": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "4a6fcf3d6debdf0ac6eba709e499d9e10dfb53b95aecd2948b0f6072d14bcfe4"
+    },
+    "splitCacheTTL": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "8c8ae79e17f88890c90d15b552c7f0d586aa4352a552099cceeaa27a8ab58377"
+    }
+  },
+  "cmd/ateapi/internal/authz/check_cache.go": {
+    "checkCache.Delete": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "c5ff78580706b718e61bf7388a663b0a7a46e26629109f460e8ed0690000c510"
+    },
+    "checkCache.Get": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "f9926a40c23f69b2674bc2298df47f588ea148b7b566c63c7026650eba5bc9f5"
+    },
+    "checkCache.Invalidate": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "f7c4463c9e9f94edbd383dba37a962259d74dcb4e14aefdf29a3b6d31b2d13a4"
+    },
+    "checkCache.Set": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "1169054ea4a20fa57620e489479111e7374ca4288a2ade0b40e8b6e8693158c1"
+    },
+    "isStaleIteratorEntry": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "6b89faeb16b79f1b33dc990660485f2506f4b6079e70b768997cfbd565f89b2f"
+    }
+  },
+  "cmd/ateapi/internal/authz/datastore.go": {
+    "transactionalDatastore.Write": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "3fab45febd9ec34d6d0f905b16fa98d0cf8f822a6dec58fd56598b2396781405"
+    },
+    "transactionalDatastore.writeOnTx": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "ce44040b5cec149e365e671f4c7505d4f8cf43dfca2db62d6e09024d8fe534e8"
+    }
+  },
+  "cmd/ateapi/internal/authz/interceptor.go": {
+    "UnaryServerInterceptor": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "ab7009d0fd453ad2b68b335847c7bd103d3d43c0977ec1cfc16252ad2672fa00"
+    }
+  },
+  "cmd/ateapi/internal/authz/model.fga": {
+    "*": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "eccae4ce2d323c7c64f024ca06712e977b6d19fb00dba84a5ab8243468a6cd51"
+    }
+  },
+  "cmd/ateapi/internal/authz/policy_manager.go": {
+    "PolicyManager.InvalidateCache": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "9a7b26fd11c0781b6c0bf032c2cc2146d5faddb24e065bff7a611ee8d3988404"
+    }
+  },
+  "cmd/ateapi/internal/authz/registry.go": {
+    "defaultRPCPermissions": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "7ba9c4883d6ddce6ba7fb2edb75ec72fd6b769dd77cc6c6f35487bb2bff82757"
+    }
+  },
+  "cmd/atelet/imageprovider_reconcile.go": {
+    "Atelet.monitorImageProvider": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "4ab13ba470f8ba805dcaf4d3d1fbc26cc03cc8256df58f9078d7d153b93f373f"
+    },
+    "Atelet.reconcileProviderLeases": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "dbc29da5161cbe4fe0714b79752cba5d4d22faa59a11b9a1762cc3446142d788"
+    },
+    "activeProviderLeases": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "77c332fbbe0b96862d581600752504bbcbdf327aab11971efac7ce954ae9f46f"
+    },
+    "forEachOverlaySpec": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "aebe66681d63c5671d0ca66aff221aba8d89b764a581190464e474b15f026a58"
+    },
+    "newProviderSocket": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "83c906769044827633f615b42b8c058338e99315a59fc2a18ab9b3747e540e8d"
+    },
+    "providerSocketInfo": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "89c51482aadd93369c51a00b42f80dfd15d73550f47c54cc25732b2c8ceea87b"
+    }
+  },
+  "cmd/atelet/main.go": {
+    "Atelet.prepareOCIBundlesForRuntime": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "0aeb6c6e9e6922e5c86e4134e59436619aad629a3bd783471928cd05892378f3"
+    },
+    "Atelet.releaseProviderLeases": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "db067046bc0bea92634d9b68bdcb0b49707a4f9a6cf2f69faae90e1e83e559c2"
+    }
+  },
+  "cmd/atelet/oci.go": {
+    "imageSource.ensure": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "7dea0731594a0ca15ff7d6108ea6305a3d8f6cddfb0caf28ad5a4a2f0ae76cc5"
+    },
+    "imageSource.prepare": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "809e0172ac5a788cde12d2e61f875cc7ae4ec660a7ad44efa2c16748fadcd709"
+    },
+    "imageSource.release": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "1a9d9239442086ccca930572f5c66347d725633758e6bfd5600a8490e75c159c"
+    },
+    "prepareOCIDirectory": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "0377c5f85d11fcecfb7dafc6fdade0d28b0d02aba23c2fdfaae641edc1d38f5b"
+    },
+    "providerLeaseID": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "b5bdbf4b9e545a44055844d96a3ef341c46d45504ea59901553a9abbe404b6e7"
+    },
+    "resolveBundleImages": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "3d4cf6ab2550eab0713a37b2a781f2d8b83beee3993f2bbf9ab4b3433ccea2d2"
+    },
+    "resolveImageVolumes": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "26861f416a72776db360b8670d731da8775e86c461d7789b02a388aea4de4af1"
+    }
+  }
+}

@@ -1,0 +1,78 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FORK-ONLY(substrate-rl): builds and kernel-checks the Lean 4 formal models,
+# then verifies hygiene, drift, golden tables, and Go conformance/trace tests.
+name: Fork Formal Verification
+
+on:
+  pull_request:
+    paths:
+      - "_fork/formal/**"
+      - ".github/workflows/fork-formal.yml"
+      - ".github/scripts/fork/prepare-lean-sandbox.sh"
+      - "cmd/ateapi/internal/authz/**"
+      - "cmd/ateapi/internal/ateletauth/**"
+      - "cmd/ateapi/internal/controlapi/hosting.go"
+      - "cmd/ateapi/internal/store/atepg/access_policy.go"
+      - "cmd/ateapi/internal/store/atepg/atespace.go"
+      - "cmd/atelet/**"
+      - "internal/imagecache/**"
+      - "internal/principal/**"
+      - "internal/resources/validate.go"
+      - "go.mod"
+      - "go.sum"
+      - "vendor/github.com/openfga/**"
+      - "_fork/extern/image-provider-plugin/plugin/**"
+  push:
+    branches: [dev, 'substrate-[0-9]+.[0-9]+', 'sync/preview-*']
+  schedule:
+    - cron: "19 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lean-formal:
+    name: Verify Lean 4 models and conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Shellcheck formal verification script
+        run: ./hack/verify/shellcheck.sh _fork/formal/tools/verify_formal.sh
+      - name: Prepare Lean sandbox
+        run: .github/scripts/fork/prepare-lean-sandbox.sh
+      - name: Build and kernel-check Lean models
+        uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
+        with:
+          lake-package-directory: _fork/formal/lean
+          use-mathlib-cache: "false"
+          use-github-cache: "false"
+          lake-check: ${{ github.event_name == 'schedule' && 'paranoid' || 'true' }}
+      - name: Verify hygiene, drift, golden tables, and traces
+        run: _fork/formal/tools/verify_formal.sh

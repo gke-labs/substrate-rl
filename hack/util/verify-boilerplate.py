@@ -108,7 +108,8 @@ def main():
         # Skip non-source-code files
         if ext in ['.md', '.txt', '.golden', '.png', '.jpg', '.jpeg', '.gif', '.mp4', '.json', '.pdf', '.ico', '.woff', '.woff2', '.ttf', '.otf', '.svg']:
             continue
-        if filename in ['LICENSE', 'NOTICE', 'CODEOWNERS', 'CNAME', '.gitignore', 'go.mod', 'go.sum', 'Cargo.lock']:
+        # FORK-ONLY(substrate-rl): lean-toolchain is a single-line version pin with no comment syntax.
+        if filename in ['LICENSE', 'NOTICE', 'CODEOWNERS', 'CNAME', '.gitignore', 'go.mod', 'go.sum', 'Cargo.lock', 'lean-toolchain']:
             continue
 
         # exclude third_party files, which should have their OWN LICENSE
