@@ -250,6 +250,13 @@ func WithDrainTimeout(timeout time.Duration) Option {
 	return func(d *Driver) { d.drainTimeout = timeout }
 }
 
+// WithMaxMounts caps total mounted layer views tracked by the driver. When
+// exceeded, unleased idle images are evicted in two-tier LRU order (deleted
+// tier first, then suspended tier). Zero disables mount-cap eviction.
+func WithMaxMounts(maxMounts int) Option {
+	return func(d *Driver) { d.maxMounts = maxMounts }
+}
+
 type imageLease struct {
 	imageRef     string
 	digest       string
@@ -258,6 +265,8 @@ type imageLease struct {
 	layers       []string
 	workDir      string
 	idleTimer    *time.Timer
+	idleSeq      uint64
+	idleTier     client.ReleaseTier
 	evicted      bool
 }
 
@@ -300,11 +309,13 @@ type Driver struct {
 	declineTTL          time.Duration
 	startupTimeout      time.Duration
 	drainTimeout        time.Duration
+	maxMounts           int
 	clientInjected      bool
 
 	mu       sync.Mutex
 	closed   bool
 	draining bool
+	idleSeq  uint64
 	// drained is closed once the driver is draining and no lease is in use.
 	drained         chan struct{}
 	drainedClosed   bool

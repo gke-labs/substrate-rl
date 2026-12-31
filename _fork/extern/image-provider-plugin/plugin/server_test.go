@@ -350,3 +350,40 @@ func TestServeUnixSocketWaitsForProvider(t *testing.T) {
 		t.Error("ServeUnixSocket listened before the provider was ready")
 	}
 }
+
+func TestServerTwoTierReleaseOverGRPC(t *testing.T) {
+	ctx := t.Context()
+	d, _ := newTestDriver(t, WithLeaseIdleTTL(time.Minute), WithMaxMounts(6), WithDrainTimeout(10*time.Millisecond))
+	c, cancel, done, _ := startServer(t, d)
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	if _, err := c.PrepareImage(ctx, &client.PrepareRequest{ImageRef: "example.com/active:v1", LeaseID: "l-active"}); err != nil {
+		t.Fatalf("PrepareImage active: %v", err)
+	}
+	if _, err := c.PrepareImage(ctx, &client.PrepareRequest{ImageRef: "example.com/susp:v1", LeaseID: "l-susp"}); err != nil {
+		t.Fatalf("PrepareImage susp: %v", err)
+	}
+	if err := c.ReleaseImage(ctx, &client.ReleaseRequest{LeaseID: "l-susp", Tier: client.ReleaseTierSuspended}); err != nil {
+		t.Fatalf("ReleaseImage susp: %v", err)
+	}
+	if _, err := c.PrepareImage(ctx, &client.PrepareRequest{ImageRef: "example.com/del:v1", LeaseID: "l-del"}); err != nil {
+		t.Fatalf("PrepareImage del: %v", err)
+	}
+	if err := c.ReleaseImage(ctx, &client.ReleaseRequest{LeaseID: "l-del", Tier: client.ReleaseTierDeleted}); err != nil {
+		t.Fatalf("ReleaseImage del: %v", err)
+	}
+
+	// Exceeding maxMounts=6 over gRPC must evict the deleted-tier image first.
+	if _, err := c.PrepareImage(ctx, &client.PrepareRequest{ImageRef: "example.com/active:v2", LeaseID: "l-active-2"}); err != nil {
+		t.Fatalf("PrepareImage active-2: %v", err)
+	}
+	if !exists(d.imageWorkDir("example.com/susp:v1")) {
+		t.Error("suspended-tier image was evicted before deleted-tier image over gRPC")
+	}
+	if exists(d.imageWorkDir("example.com/del:v1")) {
+		t.Error("deleted-tier image was not evicted first over gRPC")
+	}
+}

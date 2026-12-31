@@ -41,6 +41,7 @@ func main() {
 		listableTimeout   = flag.Duration("listable-timeout", plugin.DefaultListableTimeout, "How long to wait for a mounted layer to become listable")
 		startupTimeout    = flag.Duration("startup-timeout", plugin.DefaultStartupTimeout, "How long to wait at startup for containerd-gcfs-grpc and gcfsd")
 		drainTimeout      = flag.Duration("drain-timeout", plugin.DefaultDrainTimeout, "How long to wait after SIGTERM for image leases to end")
+		maxMounts         = flag.Int("max-mounts", 0, "Maximum total mounted layer views before evicting unleased idle images in two-tier LRU order (0 = unlimited)")
 		drainCompleteFile = flag.String("drain-complete-file", plugin.DefaultDrainCompleteFile, "File to write once draining finishes")
 		probe             = flag.Bool("probe", false, "Check that the plugin on --listen-socket is ready and exit")
 		credentialRenewal = flag.String("credential-renewal", plugin.CredentialRenewalClient, "Who keeps registry credentials fresh: \"client\" refreshes them with RefreshAuth, \"self\" renews them with the plugin's own keychain")
@@ -72,6 +73,7 @@ func main() {
 		plugin.WithListableTimeout(*listableTimeout),
 		plugin.WithStartupTimeout(*startupTimeout),
 		plugin.WithDrainTimeout(*drainTimeout),
+		plugin.WithMaxMounts(*maxMounts),
 	}, renewalOpts...)
 	if *workDir != "" {
 		opts = append(opts, plugin.WithWorkDir(*workDir))

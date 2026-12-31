@@ -144,6 +144,19 @@ type RefreshRequest struct {
 	LeaseID string
 }
 
+// ReleaseTier classifies why a lease is being released so idle mount eviction
+// can prioritize deleted workloads before suspended ones.
+type ReleaseTier int
+
+const (
+	// ReleaseTierDeleted marks an image released because its workload was
+	// deleted (evicted first under mount-cap pressure).
+	ReleaseTierDeleted ReleaseTier = iota
+	// ReleaseTierSuspended marks an image released because its workload was
+	// suspended (evicted only after ReleaseTierDeleted images).
+	ReleaseTierSuspended
+)
+
 // ReleaseRequest holds the parameters for ReleaseImage.
 type ReleaseRequest struct {
 	// LeaseID is the LeaseID passed to PrepareImage.
@@ -155,6 +168,10 @@ type ReleaseRequest struct {
 
 	// Form is the LayerForm of the lease (defaults to LAYER_FORM_DIRS when unspecified).
 	Form imageprovider.LayerForm
+
+	// Tier classifies whether the workload is deleted or suspended. Defaults
+	// to ReleaseTierDeleted.
+	Tier ReleaseTier
 }
 
 // ActiveLease is a lease that a surviving workload still holds, sent in
@@ -398,10 +415,18 @@ func (c *GRPCClient) ReleaseImage(ctx context.Context, req *ReleaseRequest) erro
 		LeaseId:     req.LeaseID,
 		ImageDigest: req.ImageDigest,
 		Form:        effectiveForm(req.Form),
+		Tier:        protoReleaseTier(req.Tier),
 	}); err != nil {
 		return fmt.Errorf("calling ReleaseImage on image provider: %w", err)
 	}
 	return nil
+}
+
+func protoReleaseTier(t ReleaseTier) imageprovider.ReleaseTier {
+	if t == ReleaseTierSuspended {
+		return imageprovider.ReleaseTier_RELEASE_TIER_SUSPENDED
+	}
+	return imageprovider.ReleaseTier_RELEASE_TIER_UNSPECIFIED
 }
 
 // ReconcileImages replaces the plugin's leases with active.
