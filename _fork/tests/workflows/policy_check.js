@@ -109,6 +109,24 @@ test("fork-policy-check.yml", async (t) => {
       warn: /modifies both core upstream files and RL-isolated files/,
     },
     {
+      name: "treats *_rl_test.go as RL-isolated alongside *_rl.go",
+      body:
+        HDR +
+        "- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** RL-only change\n",
+      files: [
+        "cmd/ateapi/internal/scheduling/gpu_rl.go",
+        "cmd/ateapi/internal/scheduling/gpu_rl_test.go",
+      ],
+    },
+    {
+      name: "warns when soft PR mixes core file and *_rl_test.go",
+      body:
+        HDR +
+        "- **Kind:** soft\n- **Upstream:** N/A\n- **Notes:** Mixed test\n",
+      files: ["cmd/ateapi/foo.go", "cmd/ateapi/foo_rl_test.go"],
+      warn: /modifies both core upstream files and RL-isolated files/,
+    },
+    {
       name: "fails when metadata section is missing",
       body: "no metadata",
       fail: /Missing `## Fork Ledger Metadata \(Required\)`/,
