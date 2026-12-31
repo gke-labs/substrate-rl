@@ -1,0 +1,63 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FORK-ONLY(substrate-rl): runs bodyclose, gosec, rowserrcheck, sqlclosecheck,
+# and the raw-API boundary gate on new PR lines, and runs the security linters
+# (weekly/manually) across all fork-owned packages and _fork/extern modules.
+name: Fork Security Lint
+
+on:
+  pull_request:
+    paths:
+      - "**/*.go"
+      - "_fork/.golangci-boundary.yaml"
+      - "_fork/.golangci-security.yaml"
+      - "_fork/tools/boundarycheck/**"
+      - "_fork/tools/run-security-lint.sh"
+      - ".github/workflows/fork-security.yml"
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security-lint:
+    name: Security and leak lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Shellcheck security lint script
+        run: ./hack/verify/shellcheck.sh _fork/tools/run-security-lint.sh
+      - name: Lint new lines on PR
+        if: github.event_name == 'pull_request'
+        run: _fork/tools/run-security-lint.sh --new-from-rev HEAD^1
+      - name: Lint full fork-owned packages
+        if: github.event_name != 'pull_request'
+        run: _fork/tools/run-security-lint.sh --full

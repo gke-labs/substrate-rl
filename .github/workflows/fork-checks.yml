@@ -21,6 +21,7 @@ on:
     paths:
       - "_fork/**"
       - ".github/workflows/fork-*.yml"
+      - ".github/scripts/fork/e2e-scope.sh"
       - ".github/PULL_REQUEST_TEMPLATE.md"
 
 concurrency:

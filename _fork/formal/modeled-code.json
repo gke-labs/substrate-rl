@@ -1,0 +1,2590 @@
+{
+  "_fork/extern/image-provider-plugin-nydus-erofs/blobstore.go": {
+    "hashAuthHeader": {
+      "models": [
+        "ImageCache/ImageCacheModel.lean"
+      ],
+      "sha256": "d3d0a8c1872f549cd06e507ce470e6d2fa9252122c5d3b37fb3a5501566a4dc7"
+    },
+    "isGoogleRegistry": {
+      "models": [
+        "ImageCache/ImageCacheModel.lean"
+      ],
+      "sha256": "f129cf1282582fa1e1291ef1e8a8ffbce5d51474223cc83b513b2909cd0b050a"
+    },
+    "parseStrictUpstreamHost": {
+      "models": [
+        "ImageCache/ImageCacheModel.lean"
+      ],
+      "sha256": "f7eeb239c4eaaab16ee9f87d1a747d63476facb9e4e179dff922e186cdd4429c"
+    }
+  },
+  "_fork/extern/image-provider-plugin-nydus-erofs/proxy.go": {
+    "isValidRepoPath": {
+      "models": [
+        "ImageCache/ImageCacheModel.lean"
+      ],
+      "sha256": "b3ced1cdaf75daa61aa61db4d8b29cdd36045c1f8e6a22c99d3ad66a9ba4d5f1"
+    },
+    "parseByteRange": {
+      "models": [
+        "ImageCache/ImageCacheModel.lean"
+      ],
+      "sha256": "962edbba88476cf53bf6f95f7f5c1ddd5dcdf65d0813776baa50f93fbd72d4b0"
+    }
+  },
+  "_fork/extern/image-provider-plugin-nydus-erofs/rafs.go": {
+    "imageScopeKey": {
+      "models": [
+        "ImageCache/ImageCacheModel.lean"
+      ],
+      "sha256": "f4910dcf1a1c9568789c5e000982cade624d48287bd47fcacebae2cd0c263d29"
+    },
+    "isHex64": {
+      "models": [
+        "ImageCache/ImageCacheModel.lean"
+      ],
+      "sha256": "9faa8e6cb8bfefcade22e3e81c52eefc039415c0c19734e0cda79cbca0e9ef4f"
+    },
+    "parseSHA256Digest": {
+      "models": [
+        "ImageCache/ImageCacheModel.lean"
+      ],
+      "sha256": "713b1cfdcf864492cb4860af8087c2d9667d48314d83501bdd6eae0571ded993"
+    }
+  },
+  "_fork/extern/image-provider-plugin-nydus-erofs/server.go": {
+    "parseImageRef": {
+      "models": [
+        "ImageCache/ImageCacheModel.lean"
+      ],
+      "sha256": "d9669d440c8d8aa231737789f420e33c707ce60baf6f811a3809ceaca8daf108"
+    }
+  },
+  "_fork/extern/image-provider-plugin/plugin/drain.go": {
+    "Driver.Drain": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "f04922c3ff069b58f61a7615d6def29244fcbfcc5b5b1687454fc2ddb8113f71"
+    },
+    "Driver.notifyDrainedLocked": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "dec60425e32b1ec9c55fdfec37e27d70f7c3570e2b7cb5737505732402f68136"
+    }
+  },
+  "_fork/extern/image-provider-plugin/plugin/lease.go": {
+    "Driver.PrepareImage": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "d794f8521215f7b4d01280c004226ad84a30b829a2965e625fc18ea171b57692"
+    },
+    "Driver.ReleaseImage": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "2e385e062889b18c356a05c18cb7ad4c20a35965aef78b06fbb0ad89894f74ca"
+    },
+    "Driver.acquireLeaseLocked": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "62d0d49c46763e2bd0d2cb84a1a10ec77dcc37e64dd5c1154e382365d8910c0d"
+    },
+    "Driver.beginLeaseTeardownLocked": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "b7df9f0d153701e3d902f2f3dd9fa3c98d496cc9821c15e7b2a45e218d70f6db"
+    },
+    "Driver.evictIdleLease": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "c2828a619139ebcada2df4db326e3ebf0aa4be03d75dc16b3d5e96732102dfa8"
+    },
+    "Driver.finishLeaseTeardown": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "9376f1887795476d7f93e2751e6b09762deecffd8740fdc700f2e561665aa81a"
+    },
+    "Driver.leaseCountLocked": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "9e068d8cf0da75135bafab0c79a1c24029e6bb63e46838e999f6ee0b25e7c831"
+    },
+    "Driver.prepareImageCold": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "69622ffa70fc996c6e7600f204064e0faf47c44a942cd1b844d24b976648f560"
+    }
+  },
+  "_fork/extern/image-provider-plugin/plugin/reconcile.go": {
+    "Driver.ReconcileImages": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "97d0283436f328a1ca5d85001d65f38445c73acac6cc1f86cd4be0c342c34ac3"
+    },
+    "Driver.dropImagelessLeasesLocked": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "ca714bd5d17a72dee429858d2a5ba171ad86dc4e3b3c95e1c4ed699f3a0c88a4"
+    },
+    "Driver.sweepOrphanWorkDirs": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "63c211704c8a7aaf1fc0a1067a74cba1ec2ddabb27657c0c3e9fd54df8cf66f3"
+    }
+  },
+  "cmd/ateapi/internal/apivalidation/actor_template.go": {
+    "ValidateCreateActorTemplateRequest": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "a700dbdae47cfeae7147cfa8d9c24d78573457a3c6cd1f8bafb549dd8bcd0155"
+    },
+    "ValidateCustom_Capabilities_Add": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "e18e1c5010aa6b772a96c29bd67305a8a2241b6f75e1924be046ab668167be72"
+    },
+    "ValidateCustom_Capabilities_Drop": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "3b4bb4976d2c74afc1fa8be144c1ded9d57dd992f557f268304e8fe10f547df0"
+    },
+    "ValidateCustom_CreateActorTemplateRequest_ActorTemplate": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "ad41b1d597207b775e2305f1a2b8876f775f60dfd9e27c7410a44aae4e1fb2c2"
+    },
+    "validatePrivilegedContainers": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "c65fd949fa8472f8dddb0d86b711e530e35bdcb16e243c3b5d0efd71ee9b51b3"
+    }
+  },
+  "cmd/ateapi/internal/apivalidation/actor_template_rl.go": {
+    "validateUnmaskedProcMount": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "7d8476404cbd1611d9b161e8fcbd9ed21f6ae7db5ad010f487f5ef3c0b292a8a"
+    }
+  },
+  "cmd/ateapi/internal/apivalidation/common.go": {
+    "MakeCreateOp": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "1170e1053fe66039ed08e6e723d3cae3f567168cdc98c0888ab035602bccc083"
+    },
+    "optionsFor": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "71a67f33b5bcb50efcd119f1eff334e8a0d2978c89575d284d29ce9c1eda088d"
+    }
+  },
+  "cmd/ateapi/internal/apivalidation/egress_policy.go": {
+    "ValidateCustom_EgressPolicyTemplate_Rules": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "206d714e69d9392b511afc67142fc6f59357cacd60ead0ef05f87dd3859890f6"
+    },
+    "ValidateCustom_EgressPolicy_Rules": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "dfebaac7ff68c20e11dddb590ad5811f0dfdc21693127fc1bf9e3dd4009adb14"
+    },
+    "portKey": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "d64236206de43b9ebadb459cf75ca391659a2fe512eab2145e2c91115d14a795"
+    },
+    "portKeysOf": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "3a603e3e50dd51f5c779e45e97b59733d0c3defb5917b3c93530b03795cefd38"
+    },
+    "ruleMatchFields": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "cb330150066802d67edbf71ff522fde08f475214df8a76e5cf2f1a495ae4776a"
+    },
+    "validateHostnamePattern": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "e731c8eb5e285eb6b7c3133e3d623833972504d1a4436c8bda8c695b10c910c7"
+    },
+    "validateHostnamePatterns": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "2e70895e6c888490f64c6831069511c75ed0d066f31c43f055506e0b320c6ff9"
+    }
+  },
+  "cmd/ateapi/internal/apivalidation/worker.go": {
+    "ValidateCustom_RegisterWorkerRequest_Ips": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "36a156eeb257db0f5b06be2634a6d91cdb5c74ed3f15666809c4cbe99a0aa1b8"
+    },
+    "ValidateCustom_WorkerSandboxClass_SandboxClass": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "d8a91ff2b38533e5386308f0c41d3c56199995d88f7568c5e74cbdd9fff7ae92"
+    },
+    "ValidateRegisterWorkerRequest": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "b6abf6ef19eba0c85105f09c71ecdb4d0538928ef1015892ae4c5bf123c4fd47"
+    },
+    "ValidateSetWorkerSandboxRuntimesRequest": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "4e0d7861159bf28efb678d5992a3e0a054842abd221c424172d79d8f9e82fad2"
+    }
+  },
+  "cmd/ateapi/internal/apivalidation/zz_generated.validation.go": {
+    "Validate_ActorTemplate": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "60f52b7c61563bf8bf3f8e198bdf37dadbd7a2093cfeb57d4ee38cd50167db5f"
+    },
+    "Validate_Capabilities": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "e77d26f3b04c38166c691f3bfa909e3f637ece9c8d25eeead89e16a3302d7bb7"
+    },
+    "Validate_RegisterWorkerRequest": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "058edb89cc9d4805ca627d7953aca645690ba62ff8fda06912e6b674eac4c1cc"
+    },
+    "Validate_SecurityContext": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "d360aa23c512d2f9cddbe1206f03558f7b7c38c7593e4da89cab4272f58827b0"
+    },
+    "Validate_SetWorkerSandboxRuntimesRequest": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "e4440a69ab9595566b92a299ae89baf7a0045091362b51b28632192e4110a8fb"
+    },
+    "Validate_WorkerSandboxClass": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "ad1c4bd801585950bbf13e2580d2098bb7e009a250ba93065dcc4f5b9474be12"
+    }
+  },
+  "cmd/ateapi/internal/ateletauth/ateletauth.go": {
+    "Authenticate": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "41559417afc66580b10ec4969bb9e88b1d4ac4bce06558c1a56c336fe29f7338"
+    },
+    "Caller": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "ddd869da853b8b74ec7997af960a34dd76dc194a505a0b6f406815d6bab4bc9c"
+    },
+    "denied": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "9f697160527a7c0a94fa31c477635f316454a8b1ea2d80a7e71fe56a3a6d18b1"
+    }
+  },
+  "cmd/ateapi/internal/authz/atelet.go": {
+    "AteletAuthorizer.authorizeOnNode": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "1afd6a2da0851fbf263b9642bd7f45ff930a4d572799b9b779cf8db181672f3f"
+    },
+    "AteletAuthorizer.node": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "002888ba834280197fa5ce768b8fd836ed53c6fd5d921e414e45edf1a534d085"
+    },
+    "NewAteletAuthorizer": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "35504e6d25ff0bbe6d8465e5fd5dfbc22414559d6069394bc8d7a60d37301981"
+    },
+    "actorOf": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "16249bb59cc8cb1998a9f47c41b2861ea35669e372f74643e04f68af2cc566e5"
+    },
+    "rpcRule.ateletOnNode": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "b19c5c9b931aa8e4a6219a1c68fc8567422f3218e94748abfa58285972885c9f"
+    }
+  },
+  "cmd/ateapi/internal/authz/authorizer.go": {
+    "Authorizer.Check": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "aa0a5bf3f8ce4669a2f2583261256547bb40b9111520a125e4102019bef52742"
+    },
+    "Authorizer.checkRaw": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "7c0578c8586da16a1125c99f5608d7fd9aaad437b2e212b098b7ae1d9e44587c"
+    },
+    "Authorizer.checkScopeSingleflight": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "30fcedfa7431ca39b0e348fff966a6d3272407cbd3320170e387baa851f3dd5a"
+    },
+    "Authorizer.getScopeDecision": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "58f2dfa78bfbd8e8836f47797ae8ab2a52805c0ac2d5a019c9f5c7896075b082"
+    },
+    "Authorizer.putScopeDecision": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "b9ebf8785c04084f3063f6826a2deee9e676c6e73f87f5d8ba8b94b1c699abcf"
+    },
+    "contextualTuples": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "1e0ac9b43949d6a46b8133657e1dbe96d2d2de7487c137fd182c1126de20f8df"
+    },
+    "nonScopeCacheableRelations": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "959e60931becc82106cc78210d67d04f41f9e50f51fa1487f1334c3c57e6eecf"
+    },
+    "parentGlobalTuple": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "cf2150d4b327f93504dd7feeaa25b8dfdb5cd28383bdfae7ad40cecc9986750e"
+    },
+    "scopeCanonicalObject": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "f63f892178366ff8180e03b182c55d082886663c638909a1e3a5fcbce48e51dc"
+    },
+    "scopeCheckKey": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "353e917d54dc93665ab7749c4dc6b8b9a2d1e4ea2db045766b66f6ebe7f92a87"
+    },
+    "scopeFlight": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "2ec4056934b274b39c8a6aa1fd74b7fd6194a8c6dcfe89880f8cc8336b965d23"
+    },
+    "scopeFlightKey": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "5deed856d7dc714953803c3f0ea993888326b5f71e5a775a47fbbe33b853ecd4"
+    },
+    "scopeLRU.delete": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "48a9ca1ff8e488f716c9427e619105c901eeee05dcbc9e32572a3f8ed20253e6"
+    },
+    "scopeLRU.get": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "d03f01698bb1cb732b7ee11731ffef022e3665eda585b3b2aab28efe18c256d3"
+    },
+    "scopeLRU.put": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "93622cc5e591dabec61a41426945f7ad6c3c68be3d95156d65772f87ec9dcf1b"
+    },
+    "scopeProbeSuffix": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "e83dce935f9cec7f0feb56394521d55d42b6b39281c28a30965bb12f0c350dac"
+    }
+  },
+  "cmd/ateapi/internal/authz/authz_util.go": {
+    "ActorObject": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "a298c828ef3a8baa1ed178dc9b91a1c1e6dbf2d7d31c0cb046f0718d9a328e7d"
+    },
+    "ActorTemplateObject": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "3da5e94eefe2cb5ed655f942f7b9510d527422474b21d89fc79404fa52311d31"
+    },
+    "AtespaceObject": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "547163ff188482b087f84396ed148e77680bfcc1d17dbc6771793172d3200840"
+    },
+    "CSIDriverObject": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "e11728c7ab4b5c2fc74feb39da1c57e942e9401bd9df85ec08eecbe670d0c9b4"
+    },
+    "ExternalVolumeClassObject": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "f4d6076e657ee42560c3949b28e545cf71637ddd49083c18c349a4d6b2ec35ba"
+    },
+    "ExternalVolumeObject": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "7d06d27b1af5cf27c8038af29416b2f4f46b090d033fb6fb75af3e42f96655f6"
+    },
+    "GlobalRootObject": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "21825bd12009e6166100e2b69d1db4063ebdd2126aa3a6518bd9d208f0fb5725"
+    },
+    "NewOpenFGAServerWithCache": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "07eb1c5b3ed7a28240e3dd46e25473e898eb349dde339d665e334549351e4da4"
+    },
+    "TagObject": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "d58194b3a0f701a2f7e16a52297cd62d8e2941935e920692e11b173bddb224bf"
+    },
+    "WorkerObject": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "7bd951672394d9d77d0e1f15094098510403116c43d29a3835bc45277108ab0e"
+    },
+    "atespacedID": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "fef6804d4d3d7fa6e5b043c2087e05b69291b86b97c9c9ecd6f8cd8a5d54eef7"
+    },
+    "formatUser": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "8814ebb7c58a8918823160873b75da9633818d9d5353f073dea7f2ff06df70ca"
+    },
+    "objectIDReplacer": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "98b7e15dfdf3ea9bc2bb025076802b40106ff4de8822641ec4939ac4f1889390"
+    },
+    "parseBootstrapOwners": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "5a1a2c2a6b4a80e3526594f4cdf24303f78c9387d5f6845892b1f6287fe36223"
+    },
+    "parseSystemPrincipals": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "4a6fcf3d6debdf0ac6eba709e499d9e10dfb53b95aecd2948b0f6072d14bcfe4"
+    },
+    "splitCacheTTL": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "8c8ae79e17f88890c90d15b552c7f0d586aa4352a552099cceeaa27a8ab58377"
+    },
+    "tupleReplacer": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "4960186de829be72af00f75d540169693ebdf84575ebb959d59b3eac86c30b81"
+    }
+  },
+  "cmd/ateapi/internal/authz/check_cache.go": {
+    "checkCache.Delete": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "c5ff78580706b718e61bf7388a663b0a7a46e26629109f460e8ed0690000c510"
+    },
+    "checkCache.Get": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "f9926a40c23f69b2674bc2298df47f588ea148b7b566c63c7026650eba5bc9f5"
+    },
+    "checkCache.Invalidate": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "f7c4463c9e9f94edbd383dba37a962259d74dcb4e14aefdf29a3b6d31b2d13a4"
+    },
+    "checkCache.Set": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "1169054ea4a20fa57620e489479111e7374ca4288a2ade0b40e8b6e8693158c1"
+    },
+    "isStaleIteratorEntry": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "6b89faeb16b79f1b33dc990660485f2506f4b6079e70b768997cfbd565f89b2f"
+    }
+  },
+  "cmd/ateapi/internal/authz/datastore.go": {
+    "transactionalDatastore.Write": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "3fab45febd9ec34d6d0f905b16fa98d0cf8f822a6dec58fd56598b2396781405"
+    },
+    "transactionalDatastore.writeOnTx": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "ce44040b5cec149e365e671f4c7505d4f8cf43dfca2db62d6e09024d8fe534e8"
+    }
+  },
+  "cmd/ateapi/internal/authz/interceptor.go": {
+    "UnaryServerInterceptor": {
+      "models": [
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "ab7009d0fd453ad2b68b335847c7bd103d3d43c0977ec1cfc16252ad2672fa00"
+    }
+  },
+  "cmd/ateapi/internal/authz/model.fga": {
+    "*": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "eccae4ce2d323c7c64f024ca06712e977b6d19fb00dba84a5ab8243468a6cd51"
+    }
+  },
+  "cmd/ateapi/internal/authz/policy_manager.go": {
+    "PolicyManager.InvalidateCache": {
+      "models": [
+        "Authz/AuthzExtModel.lean",
+        "Authz/AuthzModel.lean"
+      ],
+      "sha256": "9a7b26fd11c0781b6c0bf032c2cc2146d5faddb24e065bff7a611ee8d3988404"
+    }
+  },
+  "cmd/ateapi/internal/authz/registry.go": {
+    "defaultRPCPermissions": {
+      "models": [
+        "Authz/AuthzModel.lean",
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "7ba9c4883d6ddce6ba7fb2edb75ec72fd6b769dd77cc6c6f35487bb2bff82757"
+    },
+    "inHandler": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "c8f8a86eaeb3e67913be25052694643f6e439efb70b8d626f5db6ee31d477d4d"
+    }
+  },
+  "cmd/ateapi/internal/controlapi/actor.go": {
+    "RPCService.CrashActorReportedByWorker": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "8bc88bf65b83045639e34fb8fd8d683255572d2976d734fe9195ad04620f97a2"
+    },
+    "actorWriteError": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "c945918a00b470ba2494f3f44397f8044f39503bf59098041a767dfdb596a444"
+    }
+  },
+  "cmd/ateapi/internal/controlapi/hosting.go": {
+    "HostingNode": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "4d982a9f7ab47f44bc0ca94dddf20780a8fa5cd6f0583a3542e15eff8964662c"
+    }
+  },
+  "cmd/ateapi/internal/controlapi/snapshot_helpers.go": {
+    "latestSnapshot": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "de477b77ab0a6b61030805d4b6efa01aae36272b0f320f13fce481465d1da789"
+    }
+  },
+  "cmd/ateapi/internal/controlapi/snapshot_report.go": {
+    "ActorWorkflow.ApplyReportedSnapshotState": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "2ee6ff7b07b5e2d36df3df297284345d590aae254a9a5ae1cf15546007dfcd05"
+    },
+    "ActorWorkflow.loadReportedActor": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "52e299a07741b0eea4a6f9864e0a45414d7e3607bcf36012f52b955764aed039"
+    },
+    "RPCService.ApplyActorSnapshotState": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "28e85360556d8f6b13ed4adfc9d8beff6e396baf3854a4587a04c975200cc977"
+    },
+    "actorOnNode": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "dc430b3eb7527ef69426c85939990202c20f7248db37a6a147e1dd0024a16c84"
+    },
+    "applyActorSnapshotState": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "2d1f85f06f7d152589965caee6d87a050d8e8cdfd7cb87523c7c0b12d49c7f6e"
+    },
+    "applyDetach": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "a45eb3801b367e4074149f838dc7e9582c28a51ea047c2e5183c3f633a12f170"
+    },
+    "applyLatestDurable": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "6e346c1b3dd877d8651b890b85ab0b9eb0ddede91c046bcb61db2839738a6ad9"
+    }
+  },
+  "cmd/ateapi/internal/controlapi/workflow_worker_crash.go": {
+    "ActorWorkflow.CrashActorReportedByWorker": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "ec0f0d6c50a0c89cb33908b0536069346ba9baa477d32c47f3f24b5636bd4d2e"
+    }
+  },
+  "cmd/ateapi/internal/defaults/defaults.go": {
+    "applyEgressRuleDefaults": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "cea21f2deb42f577f8b37b837ba11d83a485b5a3ca2206b84aa253af775b0bd1"
+    }
+  },
+  "cmd/ateapi/internal/scheduling/gpu_rl.go": {
+    "NvidiaGPULabelKey": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "9091d98c056e0ce2be37e37b0370deb340bd3a67d6ccb723f866237c01dd0a8f"
+    },
+    "isGPUWorker": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "ce3b54236c98f3c80023ff1879f1562746d03f6728d46d98ff0a0b8e82ebdffb"
+    },
+    "matchesGPUOptIn": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "19466fa276c255c77eae36e7ae82064f3426f1f06881f5bb476f49a5c2197041"
+    },
+    "selectorRequiresKey": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "9c8a913eeb62099b418dac2c8ba2a705dbbf1573f74f8f931d23f30952688078"
+    }
+  },
+  "cmd/ateapi/internal/scheduling/scheduling.go": {
+    "matchesStaticAnyState": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "4a8b7a75a0e004ddc6803fd4733b0d7555941cda2c7f2454601783670e4f8b44"
+    }
+  },
+  "cmd/ateapi/internal/workerservice/certificate.go": {
+    "Server.MintWorkerActorCertificate": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "eb73e2bcd3fc4030b6dc7d70011bc1afbeb7bebf049a1fca7d4e354c1cb680de"
+    }
+  },
+  "cmd/ateapi/internal/workerservice/crash.go": {
+    "Server.ReportActorCrashed": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "a2bd99798d50fca0e7888bb3ff7687383acd23a37c244d8b259c08d86b0edf5c"
+    }
+  },
+  "cmd/ateapi/internal/workerservice/jwt.go": {
+    "Server.MintWorkerActorJwt": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "17df3765a2895b9d9ec516503bdc35a6f6479aa1eb786b125c5a40af887ff62d"
+    },
+    "Server.checkActorOnNode": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "39cf4feae648bb813b5c4258b7268464dbc4ac3c2f58a532fea4d02f4fe18abd"
+    },
+    "workerActorJWTLifetime": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "9a455f91d2d975bbe344d5fd1d6ae77e13a29ff8807a465dc3c70fd09da8e496"
+    }
+  },
+  "cmd/ateapi/internal/workerservice/register.go": {
+    "Server.AcquireWorkerEpoch": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "e8cacf7a3d0d92488e4a4ceed19a08a172198e05312d5607f12169da3c67eb4b"
+    },
+    "Server.RegisterWorker": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "29531cd23b1d2f38b49d728bc30b9e3c0be82fa9b64ae20ed319889605a9c994"
+    },
+    "Server.SetWorkerSandboxRuntimes": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "115133818df08aa5c44e3ce14894e0aff386fa8c9a8958e9dde6c1b2375bb05d"
+    },
+    "Server.workerOnCallerNode": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "6ff94f3a4201ac55abb49d53460c5579402d2516da58d422b4027ea021b65ccb"
+    },
+    "normalizeCapabilities": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "628445a7bd7fcda1556644a5f5eec7598818f7573485e810a34f866c8cf1c55e"
+    },
+    "sameClasses": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "ae1ebb565965b026124762c66048e71acc2fccb87f4b04b7f39bd5f17d5e07c3"
+    },
+    "sortAttributes": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "c15eb9354bfd3629efe73f8313ffd449d6666eeef55ad4af584892925c00c4ac"
+    },
+    "validateSandboxClasses": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "9b53c83cf9446bc6f29fa551ad7c72dba1f1e2cd659da0bc9da802e147ea9417"
+    },
+    "workerWriteError": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "ae434eaae7c22ebbdb1eeecaa75be3f9a25f10894c6a79c6e0d791c121a7eea4"
+    }
+  },
+  "cmd/ateapi/internal/workerservice/report.go": {
+    "Server.ReportActorSnapshotState": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "55da4d46db731baf97eb2f5b4855eb5d29e791e332ef037e16f1a91b0485d41f"
+    }
+  },
+  "cmd/ateapi/internal/workerservice/service.go": {
+    "New": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "21e7875e15936379f994c66339fba027966edfe1627925a72cb5984cd96edb10"
+    },
+    "Server": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "b8df4c2e322ed1ec9f66c306dd02de54b647ee4baf807defba1d6c1f9ceb66f3"
+    },
+    "actorControl": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "d9167983c43113c55965b781a6c16c1050f52b915b1d13490d2ec49424d7464b"
+    }
+  },
+  "cmd/ateapi/internal/workerservice/suspend.go": {
+    "Server.RequestActorSuspend": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "a07ef78a1ec6b692d6d6a2bbd3bdaf1532f2daeaacdd75c2f92191c0996ff27b"
+    },
+    "Server.authorizeHostedActor": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "698e8113f4a0458df3a3a97650a90b6b2f6fa565df7045c92fe6212390ae39f0"
+    },
+    "checkActorHostedBy": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "5f0f7864c89374c40d6be517aeb74432a00dc96bcfce14b1b3e4bc550ed4d90f"
+    }
+  },
+  "cmd/atecontroller/internal/controllers/workerpool_gpu.go": {
+    "applyGPUWorkerSettings": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "1a2bb5c25611e978f68cee321a93962e9b0659c5a0d185350ee910dc6ae41ba3"
+    },
+    "templateLimitsGPU": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "9cad98bfdf9e7b91f502494121cf12ce96df545a021c8fc95a08961f198373da"
+    }
+  },
+  "cmd/atelet/imageprovider_reconcile.go": {
+    "Atelet.monitorImageProvider": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "4ab13ba470f8ba805dcaf4d3d1fbc26cc03cc8256df58f9078d7d153b93f373f"
+    },
+    "Atelet.reconcileProviderLeases": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "dbc29da5161cbe4fe0714b79752cba5d4d22faa59a11b9a1762cc3446142d788"
+    },
+    "activeProviderLeases": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "77c332fbbe0b96862d581600752504bbcbdf327aab11971efac7ce954ae9f46f"
+    },
+    "forEachOverlaySpec": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "aebe66681d63c5671d0ca66aff221aba8d89b764a581190464e474b15f026a58"
+    },
+    "newProviderSocket": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "83c906769044827633f615b42b8c058338e99315a59fc2a18ab9b3747e540e8d"
+    },
+    "providerSocketInfo": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "89c51482aadd93369c51a00b42f80dfd15d73550f47c54cc25732b2c8ceea87b"
+    }
+  },
+  "cmd/atelet/main.go": {
+    "Atelet.prepareOCIBundlesForRuntime": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "0aeb6c6e9e6922e5c86e4134e59436619aad629a3bd783471928cd05892378f3"
+    },
+    "Atelet.releaseProviderLeases": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "db067046bc0bea92634d9b68bdcb0b49707a4f9a6cf2f69faae90e1e83e559c2"
+    }
+  },
+  "cmd/atelet/oci.go": {
+    "capabilityAll": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "c122ff429c4a593d5550bf1630f4a71bd22faed7396ac40d5561ab127a2c1c08"
+    },
+    "defaultCapabilities": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "4a9b9332a229c39b3d3ea8dc0091d518222ffa6da7ab74675ea209a7e3da2b60"
+    },
+    "imageSource.ensure": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "7dea0731594a0ca15ff7d6108ea6305a3d8f6cddfb0caf28ad5a4a2f0ae76cc5"
+    },
+    "imageSource.prepare": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "809e0172ac5a788cde12d2e61f875cc7ae4ec660a7ad44efa2c16748fadcd709"
+    },
+    "imageSource.release": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "1a9d9239442086ccca930572f5c66347d725633758e6bfd5600a8490e75c159c"
+    },
+    "prepareOCIDirectory": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "0377c5f85d11fcecfb7dafc6fdade0d28b0d02aba23c2fdfaae641edc1d38f5b"
+    },
+    "providerLeaseID": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "b5bdbf4b9e545a44055844d96a3ef341c46d45504ea59901553a9abbe404b6e7"
+    },
+    "resolveBundleImages": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "3d4cf6ab2550eab0713a37b2a781f2d8b83beee3993f2bbf9ab4b3433ccea2d2"
+    },
+    "resolveCapabilities": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "f2f7a5dedd51b960546fad9bf3e8a39746484d118060bd9f34df9c11f8ba5607"
+    },
+    "resolveImageVolumes": {
+      "models": [
+        "Leases/LeaseModel.lean"
+      ],
+      "sha256": "26861f416a72776db360b8670d731da8775e86c461d7789b02a388aea4de4af1"
+    }
+  },
+  "cmd/atenet/internal/router/egress/egress.go": {
+    "Handler.handleConnect": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "651328b25fce8e5a1ae65db182e4ba6000363e5fd7de2ecf996010422b8525db"
+    },
+    "connectMetadata": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "dc22a55990443432460859c8c4661b63aa12b496c7498c268c0f1708c4455562"
+    }
+  },
+  "cmd/atenet/internal/router/egress/request.go": {
+    "connectionDestination": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "fec23774c94ffe13aad61f70e28dbc8e11852525c8448e7645554b2ae9bbce5c"
+    }
+  },
+  "cmd/atenet/internal/router/extproc/attributes.go": {
+    "EgressFilterChainCleartext": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "c5d813df70ab035717fd3f45e3b37e88d7be0483d19ea2c2f1b8b9fd1ab7d1cc"
+    },
+    "EgressFilterChainDenied": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "b3dcf3ad5827842ebd7fc9f06a3594b8dc6461c96a1b3680709df0de6771f8ae"
+    },
+    "EgressFilterChainFilterStateKey": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "d2351247cf120d1577aa835bb21e42fe37cac9e214579a310426b614c6bdde5c"
+    },
+    "EgressFilterChainMITM": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "425511981c7ed2d0bd6ab8c303b1d2aaae510c121c7ff5925e3e58836f7fe2da"
+    },
+    "EgressFilterChainPassthrough": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "dec50000d9ca01b72359097e133486e89bef82c262c002b43d056f4e7c53517a"
+    },
+    "EgressPolicyHashFilterStateKey": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "d887fc55ee65682acf718cff11305cf0bab990238857285be21579e56d0964bf"
+    },
+    "EgressPolicyJSONKey": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "406d34a42dc72cb4731e5e00a9ef9025a6986f20f89525e03eb7a259ad07b986"
+    },
+    "EgressPolicyMetadataNamespace": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "03ad70a3842e2cf8d0305b6d744e1b48dcee61b4fadfebca2d2c9c55e295a2e0"
+    },
+    "EgressSNIRuleModeKey": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "bf77cd4cb8c02ed4c7790f8030a677645c29f6914a87fd3a78b82793ebbec935"
+    },
+    "EgressSNIRulePatternKey": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "6390b42c0de43a93c49ef4695ca223071db6afec0b163d36211d2eea8169155e"
+    },
+    "EgressSNIRulesKey": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "823b40f1e68f8a73365a61e9baddb234d2694d3b56de489396be342f3c561d95"
+    }
+  },
+  "cmd/ateworker-firecracker/hosted.go": {
+    "AteWorkerService.cleanupSandboxState": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "101c3d6eae7e116108d4434bd78d1e85392c676213562e1992c2b8cf3d890468"
+    }
+  },
+  "cmd/ateworker-firecracker/jail.go": {
+    "bindIntoJail": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "0bca0b64aae6981841a43ce2250fa90463b422f33184ee3f77d6dce4670a3ab9"
+    },
+    "canSkipGrantGroupRead": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "c82806268a860deb5490ecd0d18b9ade22a2e6dc7b1054d5cde024344c8c48c1"
+    },
+    "claimJailUID": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "9dcc9670ae9cf8ed03240c970d2f77dab8df95f77fb75b2014787960147c5ce8"
+    },
+    "commandInJail": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "14ca0d29cccc0ca6866e1901cf73abd8553c6230345d026049370ecb8a9fafe9"
+    },
+    "dedupePaths": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "0151bf870cc08dfa9a9508612c16af489dd42242dd68229481913bb8f5841149"
+    },
+    "grantGroupRead": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "c8519930e8ae2639bb38acbc84e08e836ed8bdeb7f57c82781009ad0a22bb725"
+    },
+    "grantJailRO": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "a4606c78f65679b2f678b1e9178aed689a90c98576d4ff3ec9c7f70c15adedff"
+    },
+    "grantJailRW": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "8af3360907c787418b39131643b19e430de5e6ca07788b0c42081f5f0fcdcf62"
+    },
+    "jailBaseDir": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "0b480dfc23e3755b50975407d11933925949a69d68275961d75a5f097e4d8872"
+    },
+    "jailGID": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "15375a032e2be6b96747abd8308267dcfdebb491af5fbd209b37f31f45a9874b"
+    },
+    "jailUID": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "7de1e4ef879d674ab6dbec9b3918078b74078ca4896dc523c34fb7dab8bd82c3"
+    },
+    "jailUIDBase": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "54ed89403610eaf2cb9a69b9576bc6553edc1bdae1ad7233f184a90497ef07ea"
+    },
+    "jailUIDRange": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "6b6b8a7a25a6439faac195c534f5fac931b8ebdd9a94701ff42fb8f4a2ae9b5e"
+    },
+    "jailerArgs": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "865cb6705a01090badef20c1c6a1b0cbddaf2075ac5de5bad8d98e6c13fcf7b7"
+    },
+    "mountsUnder": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "7397cadb56fa0cdc167b37e06d220ee9deb3e42e71cd292f574bda71aaa68c01"
+    },
+    "newJailLaunch": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "c9add35d98c588f79f6ec1d5e3a25e9b4b014cc5e07ecab4573026ad72cb0e93"
+    },
+    "parseMountsUnder": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "fb3232707a206b6f563f2ff842b8458599c959501c3708c885e35dad6130e3c9"
+    },
+    "prepareJail": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "ccaf8d1b261dd1bee71c9b17a5187625c82113c91439e1a609865c631294d703"
+    },
+    "reclaimFromJail": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "5a8ce98c60895d3e83226fcf0f3c28bada2044b35c653c6acb68421d9ec3c82e"
+    },
+    "releaseJailUID": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "557a2e87ff53d028a967bda1b9fdcc7ebb2bc3fd351b2ee94dd5c16b348310b8"
+    },
+    "snapshotStageDir": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "c8a63c8b72551e562913734e4122202cfd050ae44bbde1978166ac92ac30fe7f"
+    },
+    "snapshotStageDirName": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "43698c3f60b124e79b055a143269b1ad3479f4cf16eb79db4c0f8fc647a2eda2"
+    },
+    "teardownActorJails": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "7a63634790eeb9a2b5f6572ece71c2ff1b9b7802257cd1cd7a61a6c3a40a09e9"
+    },
+    "teardownJailDir": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "1d74ea6675bff298f162875dd9498b7672a076611fef07928eb14db46d276f63"
+    },
+    "unixModeBits": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "0a02a397584842bfe8d78b0c13aedf320ce1179117c9aa939dd55a7e273b3bac"
+    },
+    "walkSameDevice": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "ed2ee3cc308cf5f252f100630cdc2739698bea0931cc7790dc910d337fb26516"
+    }
+  },
+  "cmd/ateworker-firecracker/restore.go": {
+    "AteWorkerService.RestoreWorkload": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "dc3940be83fbb043192651a362f54d07b274f0fbaa8afdaed1758f40b747b13a"
+    },
+    "AteWorkerService.restoreMemoryFidelity": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "f28f7e2a609d3b28d95ecc903ef8a23f728390cffa883fd6387cd85f0731b4f9"
+    }
+  },
+  "cmd/ateworker-firecracker/run.go": {
+    "AteWorkerService.RunWorkload": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "a05b3a44a51c2a6813cb7fa20db504d24e450888ffff18c9dd227c4abbbef26a"
+    },
+    "AteWorkerService.coldBootActor": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "624c0907aac55b27719350c5267f0069c3814db562bd0d69739a8d462a87a3ac"
+    },
+    "buildActorContainers": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "1555f42681fdb3fc4b1dff75490243ba460ab0ce8836d1c6cc68f6c277a400b7"
+    }
+  },
+  "cmd/ateworker-firecracker/spec.go": {
+    "stripMissingFirecrackerMasks": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "912cbaf077b2a4bda7d14ceec3e73f7f91e76a9aa24b1f9fd8281ec389ef8ea4"
+    }
+  },
+  "cmd/ateworker-gvisor/gpu.go": {
+    "gpuSupport.actorLimit": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "aad9d1d4bc553387a0192e02d1bfea5b512bde5412c6510353fa4609d4cb1b15"
+    },
+    "gpuSupport.runtimeAttributes": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "aded4962320e73231a7d4fb82e2577fee4b5d42c1b3cbbb6706c84075d3d150a"
+    },
+    "gpuWorkerActorLimit": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "cbdafbfd40ece647610d28a28a2b3bf788fa745397b695ecdd71896e64c30655"
+    },
+    "newGPUSupport": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "37dc503eea7850d9da8fce155bd40109fd7092f40d472790f012bc4f4e9d6dfc"
+    }
+  },
+  "cmd/ateworker-gvisor/main.go": {
+    "AteWorkerService.RestoreWorkload": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "ae79f2cef1e35efd6d1b0450e7f0e399bffcb6eb1e3012afff5703536394d9a7"
+    },
+    "AteWorkerService.RunWorkload": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "586b173aec50983a47429dbc0811f386d09c3d3aa53ebb08e097a73649ae6bc4"
+    }
+  },
+  "cmd/ateworker-gvisor/runsc.go": {
+    "nvproxyCommand": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "1fae98b05c581414b989cc2b48cea2ce5fa63c811587f8175208be6af3c517d4"
+    }
+  },
+  "cmd/ateworker-microvm/restore.go": {
+    "AteWorkerService.RestoreWorkload": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "2e0c9a5fe79cf861ab480826e6ac45cd06adf4bf0f6419c701da070adaf3bf9d"
+    },
+    "AteWorkerService.restoreMemoryFidelity": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "d8e56cf2c49f2632a54ac11c4bb140fded4c90726977ab4b558c90f216af96f5"
+    }
+  },
+  "cmd/ateworker-microvm/run.go": {
+    "AteWorkerService.RunWorkload": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "1599a0ad5dc7ec4ce5073325f0b8fd2d31fc1fd1e3b15a82d4719c15a298c148"
+    },
+    "AteWorkerService.buildActorContainers": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "60e025e88612b3549b235cbdc6c85ee182b6d4f5d7f7c728d8cc47981fc2f814"
+    },
+    "AteWorkerService.coldBootActor": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "bcededb3d225ffbf2cc7eab957778d9be423edde221ceddde5e57c109306abb9"
+    }
+  },
+  "cmd/dataplane/envoy/dynamic-modules/egress-policy/src/egress_policy.rs": {
+    "*": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "1efbf5241f1585c15d824e080a50a0563dd37df46497c261dc0652a13d83e362"
+    }
+  },
+  "cmd/dataplane/envoy/dynamic-modules/egress-policy/src/egress_policy_store.rs": {
+    "*": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "2c5f68f185e23e8820744a1b4050738dd33f6f887f0990b4c1ae2ba440ebbae8"
+    }
+  },
+  "cmd/dataplane/envoy/dynamic-modules/egress-policy/src/listener_filter.rs": {
+    "*": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "674c85ffe7b915c5ce5588510941267bb70e450daff94ef84a609af79f4e0de6"
+    }
+  },
+  "cmd/dataplane/envoy/dynamic-modules/egress-policy/src/policy_store_filter.rs": {
+    "*": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "a6d47a02ca3e1a8e0799c5cc476f6270db12d2609a1d45e57d61708e58a0d5f1"
+    }
+  },
+  "internal/actoridjwt/actoridjwt.go": {
+    "ClaimsToWire": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "2fde8640021797442d51e56a8bc4e47cdf1729818e30c8990a41e3efc950c834"
+    },
+    "Kind": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean",
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "6ac44629b7a343974ad668c8e09846e6bc68780ffa74942062cf6059a31ea4a5"
+    },
+    "Kind.ClaimName": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "23733e84b573151be36f972ab83ec5594a72f3d11198ab2c3eb626fefe56d549"
+    },
+    "Kind.SubjectPrefix": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "bb3cd56a5a64008b209ed88286ba538a5da32c65eaf38433c756f65c5c49fca2"
+    },
+    "KindActor": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean",
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "ca0fc6ebe80cd6ae986fd1b4e87def98bec77ad44b69ca048a9754c06d4c1187"
+    },
+    "KindUnspecified": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean",
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "ca0fc6ebe80cd6ae986fd1b4e87def98bec77ad44b69ca048a9754c06d4c1187"
+    },
+    "KindWorkerForActor": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean",
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "ca0fc6ebe80cd6ae986fd1b4e87def98bec77ad44b69ca048a9754c06d4c1187"
+    },
+    "WireClaims.Substrate": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "11e11cc0e40f1cffaaff1f83ca465bd7ece0d0ca8ebbb8e150b18ef871de06ab"
+    },
+    "WireSubstrateClaims": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "924e98a227eec28df3b50a140bae7d388893c01566e2cf9c33b5e21414a7e37f"
+    }
+  },
+  "internal/egresspolicy/egresspolicy.go": {
+    "Compile": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "f771edc621afbf52d3a86d5c9049c7a9297720ec407cc4b1bd016743146f1c44"
+    },
+    "HostnamePattern": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "e03dea54c4b66484f1e0a9097d4da5446455b75bceee71d477b3b27722c0c97c"
+    },
+    "HostnamePattern.Matches": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "42326af4bb652bfbd833b74209bd21b57afa77049b712dbaf7ab98c7ef2f506f"
+    },
+    "HostnamePattern.String": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "96f5e37a92776f5535c2d415b21ba7b9d44e6f2ad2939eca21181cd93a1d2af3"
+    },
+    "HostnamePattern.rank": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "979320fe71cbb9db05a015cb409297b07f7cf70f30f72738f984367bcff663c9"
+    },
+    "NormalizeHostname": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "fe04a01d80eaeeb8fa865be7ded0a2f9c501f6bc5c122887bac4e3a286111456"
+    },
+    "ParseHostnamePattern": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "489da2c5b85cea27c9f642e4f1aec599e878cd1927cb01c3c075d9a2a7406390"
+    },
+    "Policy.SNIRules": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "b10618d8e09e57ab0f56b90dedeee512a24c70ee5e2d4596922552834b0a283b"
+    },
+    "SNIMode": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "2ec04fc608e56e7e7d7821a493a66ab891447592ae7ccbc4cf5836eeb2a3cd83"
+    },
+    "SNIModeMITM": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "0c808e071a7c48501a4518eecee61eea23e5fc72de1ecbdd2586ba60ad6d5043"
+    },
+    "SNIModePassthrough": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "0ca79067dadda8c177bcc09337deec6f2936868f9248a8746f371c2f3dae153c"
+    },
+    "SNIRule": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "ea252417cbe1a53aaf287871df985f0fec7dcefd893b8d0442e45d4a90209138"
+    },
+    "allDigits": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "a157052e90f1202b90a33923d09155a0c82c59832ad228c5cc168bd73bf364aa"
+    },
+    "compiledRule": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "fc160e61894a6a864b8b132e6c836523703021e3550006e24a2409f3a59e91d1"
+    },
+    "compiledRule.matchesPort": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "665e3839e647e03ebffb69f31f1c9b55d24ed487b4f9726a2ad7a07415d6e024"
+    },
+    "compiledRule.portRank": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "b5132cb3376adb424e7b7c600bd21927e32fae35932fc3525a10b28927ada520"
+    },
+    "defaultHTTPPort": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "c482433843d86eab8ef91bfcfd640b1cc43b2ffd6d7dd1a3c623c5d502f59c1b"
+    },
+    "defaultHTTPSPort": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "0d3b4b689f3c6c6739ead4cf9bfc5576f7c5f138e00ced5dcf6c6bd044ea6408"
+    },
+    "isHostname": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "0c0f3a0c0dc4463f8f42e1aa2bee21f82eb0d2c5eb5c4d66c4a547b067af1888"
+    },
+    "lowerASCII": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "a1b5c2e879151791022ac27da99147cde5e03674bd7fc241084ec95ca3c605b9"
+    },
+    "matchRank": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "50186f92e03fcb456bf54297d018b70a5abef2f3a5160f8c8a47380a30abae04"
+    },
+    "matchRank.beats": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "e6fa72e8fd33ab818f19d2d909e10876ca9c35efe9b0210b59bd3ac15c73caa9"
+    },
+    "protocol": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "84314321b8c89625d4eee727a58ce9dd609e2fae31300803b669f0c93ca337a3"
+    },
+    "protocolHTTP": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "a8db85e55d79a5be6be7e4ecadc1652fd5dc7700f372bb347a4caefd0eef2d85"
+    },
+    "protocolHTTPS": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "a8db85e55d79a5be6be7e4ecadc1652fd5dc7700f372bb347a4caefd0eef2d85"
+    },
+    "protocolTLSPassthrough": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "a8db85e55d79a5be6be7e4ecadc1652fd5dc7700f372bb347a4caefd0eef2d85"
+    },
+    "rankAny": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "9ab85931a1b889eaac6b086cc4282da01ba3fb729650c55bcd810b69ada2a5bc"
+    },
+    "rankExact": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "9ab85931a1b889eaac6b086cc4282da01ba3fb729650c55bcd810b69ada2a5bc"
+    },
+    "rankWildcard": {
+      "models": [
+        "Egress/EgressModel.lean"
+      ],
+      "sha256": "9ab85931a1b889eaac6b086cc4282da01ba3fb729650c55bcd810b69ada2a5bc"
+    }
+  },
+  "internal/hardware/hardware.go": {
+    "AttrNvidiaGPUCount": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "4faa05c032115a5d6d11a829dab8c42866402d64194c1daec6404abaca9eb746"
+    },
+    "SandboxClass": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "ea83fb33355dd2197d37a331d47b996a1dd14ab215c2763a8629ade2cf185c17"
+    }
+  },
+  "internal/imagecache/spec.go": {
+    "ImageVolumeMountPath": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "6be3399e3643495d19be594f4540bfaa330ce79feafd14c1642ffb20619ae15e"
+    }
+  },
+  "internal/localstorage/prjquota_linux.go": {
+    "QuotaManager.ApplyDirectoryQuota": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "05cd2709ecc7b36e823f10e41b25563cfc6ed48f23590ea65ad69d81901be1de"
+    },
+    "QuotaManager.ReleaseActor": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "8541d616262419e918b5f24b5fc5882511f369d7c1ebaad7510873d11a1715da"
+    },
+    "QuotaManager.claimProjectID": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "b224e13c5fdfa18ffa3f21e57b938b7b0b0dfc6c6a659569160f9f5923886658"
+    },
+    "projIDBase": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "f17d477faedc26f624b7edd747977847607b96ce39edc964d902ee8548159324"
+    },
+    "projIDRange": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "ef8c6b9dcd985649728d1a2e72f80a5c62a02cbf17b4af44b409a9c20ffd6ffb"
+    },
+    "readKeyClaim": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "65b1745386408d7cbc9c03dc56c88d353d98bf83336a5f26a766c7ffae185913"
+    },
+    "writeKeyClaim": {
+      "models": [
+        "Jail/JailModel.lean"
+      ],
+      "sha256": "e50e8811b99e03e6a7f5b3ca4636f8f940fe17e0d8a37317ebc02dfbd2bc60fc"
+    }
+  },
+  "internal/objectstore/objectstore.go": {
+    "BucketPrefix": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "25652a61eba577acdc1715d8ac82885cd9a0e7b145eccf0a26cd6ad3e2be4b4d"
+    }
+  },
+  "internal/objectstoreplugin/actorauthz/actorauthz.go": {
+    "Audience": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "0e4e1bd5fc7a5324ed42d64b5e9dad93fe42b015d18e2142cbf5facbc6812a1b"
+    },
+    "Authorizer.Authorize": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "5a14265e35378476f74e5d556496eab2a6cc82beccda68ef43e4d573f89250a6"
+    },
+    "Decision": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "91c273dde9c4f8486e24e0b621cccc0dc5cc9c2f17f670c491eeda6fcbb6b1c3"
+    },
+    "NewVerifier": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "2232f9a36fcca7b764f66306ef52ef486d6d2c32c29bf1c9cec2fce51067261a"
+    },
+    "actorStillOnNode": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "204e6fdd1a2486ddbff51d94f3bf326d08177d2173eb85046eb184f3d90097a3"
+    }
+  },
+  "internal/objectstoreplugin/actorlookup/lookup.go": {
+    "ErrStale": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "b4ec7036840245831a5b9b88986555729ebb49bc416ae3fa3df3e674638cb43d"
+    },
+    "Lookup.Actor": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "ca18db48e17510e78be566a08390fdd9798e5d2c7640b33596976fac83fda0a5"
+    }
+  },
+  "internal/objectstoreplugin/actorscope/actorscope.go": {
+    "Access": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "965a9ffe0b2c22032588ff474c53e24ade97feac8a33e31dd990b7d4b70b9563"
+    },
+    "Access.String": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "90249de310d07593a910ee0c9e55f87119b79636844bcdf8c6c1d98d7f115489"
+    },
+    "FromActor": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "19d6d831576c333577a262484a6b086246a2e1c686ab7c60d4c04ebee47d6a1d"
+    },
+    "Grant": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "0bb8b252a8a220fb89c396cfe293b27f32f73624b465ee9e7c8ba5d0ecab0e64"
+    },
+    "ReadOnly": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "ca53178911f823576f0bf92e2a38971afe31a5afae97c98b3a3373b50c945546"
+    },
+    "ReadWrite": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "ca53178911f823576f0bf92e2a38971afe31a5afae97c98b3a3373b50c945546"
+    }
+  },
+  "internal/objectstoreplugin/gcsboundary/boundary.go": {
+    "FromGrants": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "4cd1087a9c7aa84a6017173943eb7ec1684861f09ec1e97cb55e51e0f972fe1f"
+    },
+    "Rule": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "c3003990fc3d96ca904fb55a785db9c4d7d7f112e4cb8151e273c2d15cb5ed52"
+    },
+    "celEscape": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "21938f20892ea1f2e568f9a15e32f1ceaea204b08528cdd27501b8edd15ed3b8"
+    },
+    "celEscaper": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "a72ab68cbfe8d45329faf12377174bef1d115ca899505ad9a2e82ff173941849"
+    },
+    "maxRules": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "edbe5f0eca44c8dce6eb610002f3f2929339bc5f4e5463c06d2c372e57e9854b"
+    },
+    "roleObjectAdmin": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "13baa0b29dd550b1ba9e7e5df0979da87ae93153095b7acb2eb21e51c583e168"
+    },
+    "roleObjectViewer": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "1b6cb02b058d873444158e96376bed584f88e5fae686242bfd729f2f75618cd5"
+    },
+    "splitGCS": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "a234b8c0faccad7afb4900f484f21583a64724adedd0136f2b78ca5d6e03c0fa"
+    }
+  },
+  "internal/ocispec/gvisor.go": {
+    "GVisorCgroupLeaf": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "9a9c2e0a8358a7a39110aa60cf0f41382be7385e5bac4cf705852107c5f21dfb"
+    },
+    "SandboxID": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "6112d83bfd8ccc6f66ed3349ae515ae54b5b3fc77ef55ede62cbaf6dc0716322"
+    },
+    "ShapeGVisor": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "a48d0ecc951c8004d3991bfb9b949100c4145b3785399499dd11bc793fc951fe"
+    }
+  },
+  "internal/ocispec/microvm.go": {
+    "GuestContainerID": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "9101b0c201e40fb6214f8de1e0d0147ded5abe2568ee1f850f7ceed7d24ebe0a"
+    },
+    "GuestSharedDir": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "bcec067df5f7aa038c63c1709529df6681e8a90bac39916c8b59150eecc809b0"
+    },
+    "ShapeMicroVM": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "c0bb958d985cb08e77030f5ab29ddbc796936d68ca0cc883a6c47a28e12da9a9"
+    },
+    "ShareCSI": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "fe76a5959130d2c8fee7b0548d3eaba8a5ee532e82490a866883351114da7a4b"
+    },
+    "ShareDurable": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "3be78032e95d374f76e18dbbead2506bec0d79ed37cdd14ef5e5c61b44cff27e"
+    },
+    "ShareSystemInfo": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "79c2e1804550d469e7e73e214a006b183d62f910630418de9fdeab82bdb6b05b"
+    },
+    "ShareVolumes": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "e9673e79fc2712665d52d0e4df2ee8a7df4d54e8c40f938dc01861934b8485de"
+    },
+    "guestMaskedDirPaths": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "dd192a8ae1158f68c81c3f3e693f68a79a2a655df7a2b13fffdaa7011e73170d"
+    },
+    "guestMaskedFilePaths": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "042ab79bf482eef30bafbd7596d78e7bec85c34d89bd7326d1fcaf4ac447395f"
+    },
+    "guestReadonlyPaths": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "97365e9bb53ddae130e14dc13684d26872bad56d328df25c7e1325fffea7f312"
+    },
+    "guestResources": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "3ae526eb249ae9a70936af3b4c8d510d5874b228b48016973d92ccac217df615"
+    },
+    "guestVolumeSource": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "4748dc1d48e5970b5c25686a64957d4ac30f4e33e401709a63bae312f9f041e4"
+    },
+    "mergeKataResources": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "12ad49d82f7c81e7196dde74586bcc6ffa08ad0ace87f2c0bf24b310a70bf9c0"
+    }
+  },
+  "internal/ocispec/microvm_rl.go": {
+    "CheckRootlessEngine": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "fd115a547e8d4368a5ef9a44f755d1034dc29ef7324f9c3fe6a3b49345fc292a"
+    },
+    "shapeRootlessEngine": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "e696efbbc195e1721ca302192952dbc017c7f1bbf2e803d93cc8e65b047974ed"
+    }
+  },
+  "internal/ocispec/ocispec.go": {
+    "Build": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "65c6252de04a66fe1abde4995c27c0060dec8afcf6c29f13924684fe86be581b"
+    },
+    "BuildSandbox": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "18a7eb438ce182dbe5ae05f867eb040eaf593dbbab5a1045bd4d828c6a26c236"
+    },
+    "systemMounts": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "8866591caa92f2a28f3192d7725497231e386575815fc8b92654a7d43c7ee5c6"
+    }
+  },
+  "internal/ocispec/privileged.go": {
+    "CheckPrivileged": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "12194f2f876ae83286d27ba5a3394828d57c3da34262e56a6afe10c1c59b7594"
+    },
+    "RejectPrivileged": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "3a406c6866f3c1f8dc1c7e450dc809e59b851f86ea6f4dfc04302ca1b2c01509"
+    },
+    "allCapabilities": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "30a81832b96e0918cd232b9e3c391ac86d8925e98e687d90ebbb5e726efeca3e"
+    },
+    "shapePrivileged": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "ccf277d1ae90fa7579cdee752f20b1da658362dca86ed2437fa792fe568b95ef"
+    }
+  },
+  "internal/oidcjwt/oidcjwt.go": {
+    "ErrSigningKeysUnavailable": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "457681ea78827152d6faa88b0d0194d27b7e649d304f8104c2b01619e5c74aef"
+    },
+    "Verifier.Verify": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "bc0008c7ce13111ad1f2d17eaeadb3f63eba1a27b2ebdb164be22d81db12e3a7"
+    },
+    "decodeSubstrateClaim": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "d004d05c8e1e5baa552fb1a9a63325a6e55cf261fd9459d447269b8c5878eea1"
+    },
+    "decodeSubstrateClaims": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "00c3cd2c541dd266735ba87a05491885b8b6be8316179b5a467eceab46b251f5"
+    },
+    "parseClaims": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "e2841917df4186d9764b56083351d5669302a3606e86b3dfb63c67b9fd225ea2"
+    },
+    "parseHeader": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "bbbaa377800c6f4e229fc49f668f2cfe82dc4e203f168ce9862cf6aa576e8b62"
+    },
+    "permittedSkew": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "932411f1f9a155b8ac44b04ad52df61e5d9dabbbe90b2e4cbf86c8be0f9bf33c"
+    },
+    "verifySignature": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "903a0c403037a2e589db5a8017c29b33869fe89c7fbe182d7da561bceea5bd80"
+    }
+  },
+  "internal/preview/preview.go": {
+    "All": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "6d4ba1b71ec7948d648c27ee53f2016a70d7458609ced5c65cfcad407a415059"
+    },
+    "GateActorGPUs": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "f8b76b41aae1b0777acf33fcf7f011b7731a05d7c2ca19f4ab8490b4e0c0031b"
+    },
+    "GateActorIPv6": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "74ac0a7a6555e4f27fa6b8f233db4799d4c4769c9646e7ae72e63a7565f2b7e6"
+    },
+    "GateEgressClientCertificates": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "ad0f2abc43c84afda61d934f1f20fc8731d8512708bae6b184098609b6eac55e"
+    },
+    "GateEphemeralStorageLimit": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "e5ffd1d9caf780b3b5f55d0fdfb1501b17674f9df2a8d8f45b25c6724de055dc"
+    },
+    "GateExternalVolumes": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "9da1eaa9930f86d3b56570187faf524653f703c9551b761e7cca8403c82bac91"
+    },
+    "GateGoldenEgressPolicy": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "f3a971e5284d1715a406a4d760703a18e3641eef84df95c215340dac9374956f"
+    },
+    "GateImageProviderPlugin": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "63d2bbf9ca2cf3bc6828af491d328f8e3d1d7430e1a75a4bc91a23da782aa0d4"
+    },
+    "GateIngressCache": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "1b962e5401d1fe3eb940dc28ab9f403356e8840003dd5069d746d4f70c0bef99"
+    },
+    "GatePerTemplateSnapshotLocation": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "edc70d5fa068fa0abbf8dc6ec1427599613aff618a380fa93f7ea231b88eef45"
+    },
+    "GatePrivilegedContainers": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "09e8d0ba592cf82a530b69f94d32a226dca1f3145154f8bf32506c47e1ca3ed0"
+    },
+    "GateUnmaskedProcMount": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "dca2582084befe1413675cfb64ed87f9309d75c23a35dd1d4275f0d9386b4175"
+    },
+    "Gates.DisabledOptionGetter": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "99b75ded90cd4b4e302ab8fb424a30a0c0ed78591bdf7a1571b9c8fab18d3454"
+    },
+    "Gates.Enabled": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "557009f7dbdeaa6995c67edecfa05068921ac9dcfaa84089fefd5b48cd6efc38"
+    },
+    "Gates.IsEnabled": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "422147d4ad9f6c04043c6ecd3993a2e4ed14aa1afbfe1f85ffcf9fee402cd983"
+    },
+    "Gates.OptionGetter": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "58d46c6f5ef2167217e98ecfe5a928e40844b01b4101ab3cca6b2ee5b271a1ea"
+    },
+    "KnownGates": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "37e4007e05c727a189528279b8c65ac9eb931f90d86d7ae6f2c077bc66bcaaa2"
+    },
+    "New": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "eb4acce763d8bf3fa3b9ff4bba0c5ccf06654244b27214aa0789c6e033ed7eb6"
+    },
+    "Verify": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "65db513e528f767889647c1b2e93a590b54cbc7f40480e65571e6f27185ae97c"
+    },
+    "newDisabledMap": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "1e68a06c894b02189b3ba9e557e0acb3bc40ad3372813fca8f931bc5bbd118d5"
+    },
+    "newGateMap": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "9abfaa1ade4c0252a71a00dc87870d91ce62a1aae759eb14331ce2b34505d761"
+    },
+    "newGates": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "9d845f66e21e1e7e54ccdbc63b63c95dd9df7e178eef07e5cf52b0bdaa7ec7d9"
+    },
+    "optionGetter.Get": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "22445ccaa101cd49ddf60a653ca3985489401b1dbf850005aab490241e2125bc"
+    },
+    "realGates": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "7d068a1fa856efea04b690b2894119ffdbad47d8a5a482cab48112cc98bb5d4e"
+    },
+    "realKnownGates": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "1dfb2a5912a869ca3b91288892657a6275521aefbbb7c6b9550e02a6b11b4a92"
+    },
+    "verify": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "b4aacc0a96cc797a16fd8354fec402fd6bee34108c44c8d5ceca83ca4357d91d"
+    }
+  },
+  "internal/preview/request.go": {
+    "Gates.IsEnabledFor": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "e668b00963cd1d8d8ee892acc7d2af618adc508c5d70096499c8c8f7697d2577"
+    },
+    "IsOptedOut": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "d929a459687a48c172f74d77d749841c9bd908147f568668f24d23fc1dfe8c2c"
+    }
+  },
+  "internal/principal/principal.go": {
+    "KindJWT": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "60495a6c511faade89339bcdb5c783a7dc8d52eca36725dbbb109aa89a64a294"
+    },
+    "KindMTLS": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "0806ef351ec58af8a25f4b3b159200d1d286fd460e4fdda75bc1907bbe6acae8"
+    },
+    "PrincipalInfo": {
+      "models": [
+        "Authz/AuthzExtModel.lean"
+      ],
+      "sha256": "d34297758678ec4cf72483e425a4ac63f732810bac120998571d2bf772931bf5"
+    }
+  },
+  "internal/resources/actorstate.go": {
+    "TransferStates": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean",
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "27abaaf080e18fdca23f50b938535ea19eb2077e8c3f55c9563a6acf5e07ed1b"
+    }
+  },
+  "internal/resources/snapshot.go": {
+    "ActorSnapshotOwner": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "09dd436dc19bea495de7ba810246dab33121b0594226b7ca3510291b4a5f0277"
+    },
+    "NewActorSnapshotURI": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "a74597e2f299d7b69c74f85da2d8291f2fbb765ee4c6e0f47f27707633cde18c"
+    },
+    "NewTagSnapshotURI": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "220485f2ac0c300a5c6f16b14b800a92ea4d3abe1401d962ac124f42bfa5c2ce"
+    },
+    "ParseSnapshotURI": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "3f8898b99be9c056468bfc54bdcb47f5029269b2b7d1ed49502703df857f5c78"
+    },
+    "ParseStoragePrefix": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "705545f40cf26f1806df5d3a2ea6c03714fd04ae8cb9762f9b78f11ee1e329d2"
+    },
+    "SnapshotOwner": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "e170fbcabece1174f35f1d2002f81b2f64e8bbb0c2f9b73f1af0f3df3a1cf57f"
+    },
+    "SnapshotOwner.Prefix": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "dbfefe69010b4d62d40ddc1b7685ded9c46c937d2b0108d2241260e03a802581"
+    },
+    "SnapshotOwner.validate": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "d689b8a2b0066bf4c421b6c6187b4045748bbca47aca1b586ad171670b6bc71b"
+    },
+    "SnapshotURI": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "127f41be033dcc5b157fadb677c335d951aad047c99535f77a5d0dce14c7ac86"
+    },
+    "SnapshotURI.Location": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "2bae95c8b93b855e038e41ee0ffce6dfa1ba94a8b4cb752cfb3d95822ee96f27"
+    },
+    "SnapshotURI.OwnerPrefix": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "9fc2b960f4486b81e03962c264ebffebb55c89c0e41f50d3349ef9569d281978"
+    },
+    "StoragePrefix": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "1f34f059dc92d26256925cdf4d099a856590b38a9f3a528464b899efdf455f7d"
+    },
+    "TagSnapshotOwner": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "8a925c562882992d86861d199ac25e37ad9f21d349a8eddeafcc6931bc33bf33"
+    },
+    "actorsOwnerKind": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "38df73f000290c2633fc1235a0c4e68f15543998f35bb358064d51cf239b9bb7"
+    },
+    "atespacesPathSegment": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "39ffac5cb23fbaa98c0552d904aca5dc56d7ae040f35c637e8801597505bb21d"
+    },
+    "snapshotsPathSegment": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "f612b61fc67725570750f15512af11f9762a5f2a7d6517665369ddf98831b687"
+    },
+    "tagsOwnerKind": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "b2947d05775ef94f144a0433cb7d7c570d1e17db918929aea480bd4f248d11bf"
+    }
+  },
+  "internal/resources/validate.go": {
+    "AllowedAddCapabilities": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "29ee7567dd0e80a40710efa4c4496c8e675d9cb004848dd2a392bc0994fe2348"
+    },
+    "GCSResourceName": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "997b8eeddd6f87d83f1b1d84e0f353c483482fc3eb5a16c196161eec92d9114c"
+    },
+    "IsValidResourceName": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "df4ea105cfbf29fd4ed3aa1ffe981fe5dde471e9ddbd167d0bfd109637c02f1b"
+    },
+    "MaxGCSResourceName": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "3df9a70e3b378852715633d9b3aa3ce417b911bd7e17fae055d3641f93b33993"
+    },
+    "ValidateAddCapabilities": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "499c3c59526fc5c9a924f20837230be07a44cca8a7479e4839a5ce14bfb73747"
+    },
+    "ValidateDropCapabilities": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "9f5c5af93c6d39e5ba2825bd090c2d82014d071a1fcd62ecf2f1c34d5e5ebef0"
+    },
+    "ValidateSnapshotLocation": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "c1afdb31ad8e26d90914536a54c7e0f05c8f9913d2736ca2ab8e4eec85478509"
+    },
+    "linuxCapabilities": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "b2ada1f603ab90ac958aa3acc8708469c069ddde8a4eed8fbf93474409ff473e"
+    },
+    "maxResourceNameLength": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "b9a6b863777fe950e35700d522e85b3dbea0186ac81e442684b4f4c9786e65e1"
+    },
+    "parseStorageURI": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "cabb156c73a98dcaf784f14c7413963c2c387a56d23ad2c11798d7c8eaca3f7e"
+    },
+    "snapshotLocationSegmentRE": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "69e92582c66a0c85eced436e923457978a73e30ea74577a7311de76f850563ad"
+    },
+    "validateCapabilityName": {
+      "models": [
+        "Privilege/PrivilegeModel.lean"
+      ],
+      "sha256": "d137d3cf9f07ae1e81d038eb936d821d5aedd8551a27fe73dd4786f0f32dca75"
+    }
+  },
+  "internal/substratex509/substratex509.go": {
+    "PodIdentity": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "71be4d3950cc230076c892de7e4b4ff9eb5a77e1444507db85e4971fc0d7b8b8"
+    },
+    "PodIdentityFromCertificate": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "e6ba57839ee85872b80b3ee3a55aec3b87bfcbcc54fda01b26dd90821c07a4ed"
+    },
+    "oidPodIdentity": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "6faef8d73b78342c065056ad995a1a7c31d662768e422ca4b9fe177272a3efc5"
+    },
+    "validatePodIdentity": {
+      "models": [
+        "WorkerService/WorkerServiceModel.lean"
+      ],
+      "sha256": "6c9be4d6a7fd76e9fc90efd9550493f71ebf78b0bd76bef1df15c1bf3565b36f"
+    }
+  },
+  "pkg/objectstore/actorauthz/actorauthz.go": {
+    "Access": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "965a9ffe0b2c22032588ff474c53e24ade97feac8a33e31dd990b7d4b70b9563"
+    },
+    "Access.String": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "90249de310d07593a910ee0c9e55f87119b79636844bcdf8c6c1d98d7f115489"
+    },
+    "Audience": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "e7a9599aad9929dfa3e8e272954bbf88b8da3b6a05baaf6ae5884ff0993f58ae"
+    },
+    "Authorizer.Authorize": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "5ddfc390cde240d2d8b88ab7ac0d62d7a220f773867fa76fcae76c5062f4c73d"
+    },
+    "Decision": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "e1eff1a6ac5bd21764989caea5e7412e7ff87b6b75eeae1b4774f7170a68443c"
+    },
+    "Grant": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "4a0798801f170befa27f4020b7314081fd4c2dafcf75c693a703bb4374217443"
+    },
+    "MaxJWTSize": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "a0d50e413b8a4bda75303fb140d1bf53e30cd301222b66eeb1f89d6f1590bfc1"
+    },
+    "ReadOnly": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "ca53178911f823576f0bf92e2a38971afe31a5afae97c98b3a3373b50c945546"
+    },
+    "ReadWrite": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "ca53178911f823576f0bf92e2a38971afe31a5afae97c98b3a3373b50c945546"
+    },
+    "toGrants": {
+      "models": [
+        "ObjectStore/ObjectStoreModel.lean"
+      ],
+      "sha256": "f4140213b0c28d627a74d1f7627fd0e60de5687684c87f45ed00a56199909b1d"
+    }
+  }
+}

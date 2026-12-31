@@ -20,3 +20,4 @@
 import "./policy_check.js";
 import "./pr_labels.js";
 import "./checkpoint_labels.js";
+import "./e2e_scope.js";

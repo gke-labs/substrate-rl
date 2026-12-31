@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "constants": {"jail_base_dir":"/var/lib/ate/jailer","jail_gid":990000,"jail_uid_base":1073741824,"jail_uid_range":1048576,"proj_id_base":100000,"proj_id_range":1048576,"snapshot_stage_dir_name":"fc-snapshot-stage"},
+  "snapshot_stage_cases": [
+    {"actor_root_dir":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111","checkpoint_dir":"/var/lib/ate/snapshots/11111111-1111-4111-8111-111111111111/checkpoint-state","want":"/var/lib/ate/snapshots/11111111-1111-4111-8111-111111111111/fc-snapshot-stage"},
+    {"actor_root_dir":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111","checkpoint_dir":"/var/lib/ate/snapshots/11111111-1111-4111-8111-111111111111/checkpoint-state/","want":"/var/lib/ate/snapshots/11111111-1111-4111-8111-111111111111/fc-snapshot-stage"},
+    {"actor_root_dir":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111","checkpoint_dir":"","want":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/fc-snapshot-stage"},
+    {"actor_root_dir":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111","checkpoint_dir":"/","want":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/fc-snapshot-stage"},
+    {"actor_root_dir":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111","checkpoint_dir":"/checkpoint-state","want":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/fc-snapshot-stage"},
+    {"actor_root_dir":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111","checkpoint_dir":"checkpoint-state","want":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/fc-snapshot-stage"},
+    {"actor_root_dir":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111","checkpoint_dir":".","want":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/fc-snapshot-stage"},
+    {"actor_root_dir":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/","checkpoint_dir":"","want":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/fc-snapshot-stage"},
+    {"actor_root_dir":"/root","checkpoint_dir":"../foo","want":"../fc-snapshot-stage"},
+    {"actor_root_dir":"/root","checkpoint_dir":"../../foo","want":"../../fc-snapshot-stage"},
+    {"actor_root_dir":"../root","checkpoint_dir":"","want":"../root/fc-snapshot-stage"},
+    {"actor_root_dir":"","checkpoint_dir":"","want":""}
+  ],
+  "dedupe_cases": [
+    {"input":[],"want":[]},
+    {"input":[""],"want":[]},
+    {"input":["/a"],"want":["/a"]},
+    {"input":["/a/b","","/a","/a/b/c","/ab"],"want":["/a","/ab"]},
+    {"input":["/a/","/a/b","/ab"],"want":["/a","/ab"]},
+    {"input":["/a-b","/a/b","/a"],"want":["/a","/a-b"]},
+    {"input":["/var/lib/ate/actors/a/rootfs-upper","/run/vc/vm/a","/var/lib/ate/actors/a/rootfs-upper/sub"],"want":["/run/vc/vm/a","/var/lib/ate/actors/a/rootfs-upper"]},
+    {"input":["/cache/vmdk/k1","/cache/vmdk/k2","/cache/vmdk/k1"],"want":["/cache/vmdk/k1","/cache/vmdk/k2"]}
+  ],
+  "spec_cases": [
+    {"actor_root_dir":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111","actor_uid":"11111111-1111-4111-8111-111111111111","checkpoint_dir":"/var/lib/ate/snapshots/11111111-1111-4111-8111-111111111111/checkpoint-state","disjoint":true,"drives":["/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/rootfs-upper/etc.erofs","/var/lib/ate/image-cache/vmdk/key-a/image.vmdk","/var/lib/ate/nydus-erofs/11111111-1111-4111-8111-111111111111.erofs","/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/rootfs-upper/upper.ext4"],"image":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/sandbox-assets/kata-image","kernel":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/sandbox-assets/kata-kernel","name":"cold_boot_vmdk_and_erofs","other_private":["/run/vc/vm/22222222-2222-4222-8222-222222222222","/var/lib/ate/actors/22222222-2222-4222-8222-222222222222","/var/lib/ate/snapshots/22222222-2222-4222-8222-222222222222","/var/lib/ate/nydus-erofs/22222222-2222-4222-8222-222222222222.erofs"],"restore_dir":"","upper_dir":"/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/rootfs-upper","want_ro":["/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/sandbox-assets/kata-kernel","/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/sandbox-assets/kata-image","/var/lib/ate/image-cache/vmdk/key-a","/var/lib/ate/nydus-erofs/11111111-1111-4111-8111-111111111111.erofs"],"want_rw":["/run/vc/vm/11111111-1111-4111-8111-111111111111","/var/lib/ate/actors/11111111-1111-4111-8111-111111111111/rootfs-upper","/var/lib/ate/snapshots/11111111-1111-4111-8111-111111111111/fc-snapshot-stage"],"want_stage":"/var/lib/ate/snapshots/11111111-1111-4111-8111-111111111111/fc-snapshot-stage"},
+    {"actor_root_dir":"/var/lib/ate/actors/22222222-2222-4222-8222-222222222222","actor_uid":"22222222-2222-4222-8222-222222222222","checkpoint_dir":"/var/lib/ate/snapshots/22222222-2222-4222-8222-222222222222/checkpoint-state","disjoint":true,"drives":["/var/lib/ate/actors/22222222-2222-4222-8222-222222222222/rootfs-upper/etc.erofs","/var/lib/ate/image-cache/vmdk/key-b/image.vmdk","/var/lib/ate/nydus-erofs/22222222-2222-4222-8222-222222222222.erofs","/var/lib/ate/actors/22222222-2222-4222-8222-222222222222/rootfs-upper/durable-data.ext4","/var/lib/ate/actors/22222222-2222-4222-8222-222222222222/rootfs-upper/upper.ext4"],"image":"/var/lib/ate/actors/22222222-2222-4222-8222-222222222222/sandbox-assets/kata-image","kernel":"/var/lib/ate/actors/22222222-2222-4222-8222-222222222222/sandbox-assets/kata-kernel","name":"restore_with_durable","other_private":["/run/vc/vm/11111111-1111-4111-8111-111111111111","/var/lib/ate/actors/11111111-1111-4111-8111-111111111111","/var/lib/ate/snapshots/11111111-1111-4111-8111-111111111111","/var/lib/ate/nydus-erofs/11111111-1111-4111-8111-111111111111.erofs"],"restore_dir":"/var/lib/ate/snapshots/22222222-2222-4222-8222-222222222222/restore-state","upper_dir":"/var/lib/ate/actors/22222222-2222-4222-8222-222222222222/rootfs-upper","want_ro":["/var/lib/ate/actors/22222222-2222-4222-8222-222222222222/sandbox-assets/kata-kernel","/var/lib/ate/actors/22222222-2222-4222-8222-222222222222/sandbox-assets/kata-image","/var/lib/ate/snapshots/22222222-2222-4222-8222-222222222222/restore-state","/var/lib/ate/image-cache/vmdk/key-b","/var/lib/ate/nydus-erofs/22222222-2222-4222-8222-222222222222.erofs"],"want_rw":["/run/vc/vm/22222222-2222-4222-8222-222222222222","/var/lib/ate/actors/22222222-2222-4222-8222-222222222222/rootfs-upper","/var/lib/ate/snapshots/22222222-2222-4222-8222-222222222222/fc-snapshot-stage"],"want_stage":"/var/lib/ate/snapshots/22222222-2222-4222-8222-222222222222/fc-snapshot-stage"}
+  ],
+  "dac_cases": [
+    {"actor_uid":1073741825,"can_skip_ro":true,"gid":0,"kind":"reg","mode":292,"name":"reg_0444_root","nlink":1,"ro_gid":0,"ro_mode":292,"ro_uid":0,"rw_gid":990000,"rw_mode":292,"rw_uid":1073741825,"uid":0},
+    {"actor_uid":1073741825,"can_skip_ro":true,"gid":0,"kind":"reg","mode":420,"name":"reg_0644_root","nlink":1,"ro_gid":0,"ro_mode":420,"ro_uid":0,"rw_gid":990000,"rw_mode":420,"rw_uid":1073741825,"uid":0},
+    {"actor_uid":1073741825,"can_skip_ro":true,"gid":990000,"kind":"reg","mode":420,"name":"reg_0644_jailgid","nlink":1,"ro_gid":990000,"ro_mode":420,"ro_uid":0,"rw_gid":990000,"rw_mode":420,"rw_uid":1073741825,"uid":0},
+    {"actor_uid":1073741825,"can_skip_ro":false,"gid":990000,"kind":"reg","mode":388,"name":"reg_0604_jailgid","nlink":1,"ro_gid":990000,"ro_mode":420,"ro_uid":0,"rw_gid":990000,"rw_mode":388,"rw_uid":1073741825,"uid":0},
+    {"actor_uid":1073741825,"can_skip_ro":false,"gid":0,"kind":"reg","mode":416,"name":"reg_0640_root","nlink":1,"ro_gid":990000,"ro_mode":416,"ro_uid":0,"rw_gid":990000,"rw_mode":416,"rw_uid":1073741825,"uid":0},
+    {"actor_uid":1073741825,"can_skip_ro":false,"gid":0,"kind":"reg","mode":384,"name":"reg_0600_root","nlink":1,"ro_gid":990000,"ro_mode":416,"ro_uid":0,"rw_gid":990000,"rw_mode":384,"rw_uid":1073741825,"uid":0},
+    {"actor_uid":1073741825,"can_skip_ro":false,"gid":0,"kind":"reg","mode":384,"name":"reg_0600_shared","nlink":2,"ro_gid":990000,"ro_mode":416,"ro_uid":0,"rw_gid":990000,"rw_mode":416,"rw_uid":0,"uid":0},
+    {"actor_uid":1073741825,"can_skip_ro":true,"gid":0,"kind":"reg","mode":292,"name":"reg_0444_shared","nlink":2,"ro_gid":0,"ro_mode":292,"ro_uid":0,"rw_gid":0,"rw_mode":292,"rw_uid":0,"uid":0},
+    {"actor_uid":1073741825,"can_skip_ro":true,"gid":0,"kind":"dir","mode":365,"name":"dir_0555_root","nlink":2,"ro_gid":0,"ro_mode":365,"ro_uid":0,"rw_gid":990000,"rw_mode":365,"rw_uid":1073741825,"uid":0},
+    {"actor_uid":1073741825,"can_skip_ro":false,"gid":990000,"kind":"dir","mode":485,"name":"dir_0745_jailgid","nlink":2,"ro_gid":990000,"ro_mode":493,"ro_uid":0,"rw_gid":990000,"rw_mode":485,"rw_uid":1073741825,"uid":0},
+    {"actor_uid":1073741825,"can_skip_ro":false,"gid":0,"kind":"dir","mode":448,"name":"dir_0700_root","nlink":2,"ro_gid":990000,"ro_mode":488,"ro_uid":0,"rw_gid":990000,"rw_mode":448,"rw_uid":1073741825,"uid":0}
+  ]
+}

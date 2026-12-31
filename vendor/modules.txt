@@ -1262,6 +1262,10 @@ go.opentelemetry.io/proto/otlp/logs/v1
 go.opentelemetry.io/proto/otlp/metrics/v1
 go.opentelemetry.io/proto/otlp/resource/v1
 go.opentelemetry.io/proto/otlp/trace/v1
+# go.uber.org/goleak v1.3.0
+## explicit; go 1.20
+go.uber.org/goleak
+go.uber.org/goleak/internal/stack
 # go.uber.org/mock v0.6.0
 ## explicit; go 1.23.0
 go.uber.org/mock/gomock
@@ -2231,6 +2235,9 @@ k8s.io/utils/net
 k8s.io/utils/ptr
 k8s.io/utils/third_party/forked/golang/btree
 k8s.io/utils/trace
+# pgregory.net/rapid v1.3.0
+## explicit; go 1.23
+pgregory.net/rapid
 # sigs.k8s.io/controller-runtime v0.25.2 => sigs.k8s.io/controller-runtime v0.25.1-0.20261119155835-be0153ca8953
 ## explicit; go 1.27.0
 sigs.k8s.io/controller-runtime
