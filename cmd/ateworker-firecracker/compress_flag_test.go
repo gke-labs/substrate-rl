@@ -129,7 +129,7 @@ func TestPrepareRestoreMemoryCleanupAndSymlinkRejection(t *testing.T) {
 			RootDir:       filepath.Join(root, "actor"),
 			CheckpointDir: checkpointDir,
 		}
-		if _, _, err := prepareRestoreMemory(context.Background(), dirs, restoreDir, 0); err == nil {
+		if _, _, err := prepareRestoreMemory(context.Background(), dirs, restoreDir, 64<<20); err == nil {
 			t.Fatal("expected error decompressing corrupt snapshot")
 		}
 		memDir := restoreMemDir(dirs.GetRootDir(), dirs.GetCheckpointDir())
@@ -166,7 +166,7 @@ func TestPrepareRestoreMemoryCleanupAndSymlinkRejection(t *testing.T) {
 			RootDir:       filepath.Join(root, "actor"),
 			CheckpointDir: filepath.Join(root, "actor", "checkpoint"),
 		}
-		if _, _, err := prepareRestoreMemory(context.Background(), dirs, restoreDir, 0); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		if _, _, err := prepareRestoreMemory(context.Background(), dirs, restoreDir, 64<<20); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("prepareRestoreMemory = %v, want non-regular file error", err)
 		}
 		// restoreMemoryRangesSize must also ignore symlinked memory-ranges and fall back safely.
@@ -197,6 +197,9 @@ func TestPrepareRestoreMemoryCleanupAndSymlinkRejection(t *testing.T) {
 		}
 		if _, _, err := prepareRestoreMemory(context.Background(), dirs, restoreDir, 16*1024); err == nil || !strings.Contains(err.Error(), "exceeds actor limit") {
 			t.Fatalf("prepareRestoreMemory(over limit) = %v, want actor limit error", err)
+		}
+		if _, _, err := prepareRestoreMemory(context.Background(), dirs, restoreDir, 0); err == nil || !strings.Contains(err.Error(), "positive actor memory limit") {
+			t.Fatalf("prepareRestoreMemory(zero limit) = %v, want positive actor memory limit error", err)
 		}
 	})
 

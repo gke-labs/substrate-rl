@@ -431,6 +431,50 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		if _, err := DecompressSparseMemory(context.Background(), ovPath, filepath.Join(dir, "ovext.out"), 0); err == nil {
 			t.Fatal("expected error on overlapping decoded extents")
 		}
+
+		// 7. Cross-chunk overlapping logical ranges where combined bytes <= totalSize.
+		var crossOvFile bytes.Buffer
+		binary.LittleEndian.PutUint64(hdr[16:24], 16384)
+		binary.LittleEndian.PutUint32(hdr[24:28], 2)
+		crossOvFile.Write(hdr[:])
+		cStart := uint64(sparseMemHeaderBytesV2 + 2*16)
+		binary.LittleEndian.PutUint64(tbl[0:8], cStart)
+		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(c1)))
+		crossOvFile.Write(tbl[:])
+		binary.LittleEndian.PutUint64(tbl[0:8], cStart+uint64(len(c1)))
+		binary.LittleEndian.PutUint64(tbl[8:16], uint64(len(c2)))
+		crossOvFile.Write(tbl[:])
+		crossOvFile.Write(c1)
+		crossOvFile.Write(c2)
+		crossOvPath := filepath.Join(dir, "cross_ov.cmem")
+		if err := os.WriteFile(crossOvPath, crossOvFile.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		crossOvOut := filepath.Join(dir, "cross_ov.out")
+		if _, err := DecompressSparseMemory(context.Background(), crossOvPath, crossOvOut, 0); err == nil {
+			t.Fatal("expected error on overlapping logical ranges across chunks")
+		}
+		if _, err := os.Stat(crossOvOut); !os.IsNotExist(err) {
+			t.Fatalf("expected no output file after cross-chunk overlap error, stat err=%v", err)
+		}
+
+		// 8. partitionExtentsFixed never exceeds chunkSize when curBytes == chunkSize.
+		parts := partitionExtentsFixed([]dataExtent{
+			{start: 0, end: 8192},
+			{start: 16384, end: 24576},
+		}, 8192)
+		if len(parts) != 2 {
+			t.Fatalf("partitionExtentsFixed = %d chunks, want 2", len(parts))
+		}
+		for i, p := range parts {
+			var sum int64
+			for _, e := range p {
+				sum += e.end - e.start
+			}
+			if sum > 8192 {
+				t.Fatalf("chunk %d size = %d, exceeds chunkSize 8192", i, sum)
+			}
+		}
 	})
 
 	t.Run("zero_chunk_empty_and_all_zero_roundtrip", func(t *testing.T) {

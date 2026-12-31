@@ -159,6 +159,9 @@ func prepareRestoreMemory(ctx context.Context, actorDirs *ateworkerpb.ActorDirs,
 	if !cinfo.Mode().IsRegular() {
 		return "", "", fmt.Errorf("%s is not a regular file", memoryRangesCompressedFile)
 	}
+	if maxLogicalBytes <= 0 {
+		return "", "", fmt.Errorf("cannot decompress %s without a positive actor memory limit (got %d)", memoryRangesCompressedFile, maxLogicalBytes)
+	}
 	if memDir == "" {
 		return "", "", fmt.Errorf("cannot resolve restore memory staging dir for compressed snapshot %q", cmemPath)
 	}

@@ -239,7 +239,7 @@ func do(ctx context.Context) error {
 	svc := NewService(*podUID, *fcBinary, *guestDebug, *maxActors, tunnel, actorLogger, bootID, disks, WithCompressMemorySnapshots(compressCodec))
 	svc.snapshotStagingDir = *snapshotStagingDir
 	if compressCodec != fc.CodecNone {
-		slog.InfoContext(ctx, "Firecracker local snapshot compression enabled", slog.String("codec", compressCodec.String()))
+		slog.InfoContext(ctx, "Firecracker memory snapshot compression enabled", slog.String("codec", compressCodec.String()))
 	}
 	svc.throttleMemory = cgroup.PSIEnabled(cgroup.Root)
 	_, cgroupKillErr := os.Stat(filepath.Join(cgroup.Root, "cgroup.kill"))

@@ -55,12 +55,13 @@ const (
 	maxCompressedLogicalSize = int64(1) << 40 // 1 TiB upper bound on restored logical file size
 	compressChunkBytes       = 8 << 20        // 8 MiB uncompressed input per chunk (matches parZstdChunk)
 	maxCompressedChunks      = 1 << 17        // 131,072 chunks (covers 1 TiB at 8 MiB/chunk)
+	maxCompressedExtents     = 1 << 20        // 1M SEEK_DATA extents cap (~16 MiB metadata worst case)
 	compressReadChunkBytes   = 1 << 20        // 1 MiB read buffer per worker
 	compressIOBufBytes       = 256 << 10      // 256 KiB stream buffer
 	parallelWorkers          = 2              // 2-way parallel frame encode/decode
-	maxInFlightChunks        = parallelWorkers * 2
-	maxConcurrentOps         = 4       // per-pod decompression concurrency cap
-	decoderMaxWindowBytes    = 8 << 20 // 8 MiB max decoder window (encoder uses 512 KiB)
+	maxInFlightChunks        = 3              // 2 encoding + 1 awaiting flush (~32.4 MiB worst case per snapshot)
+	maxConcurrentOps         = 4              // per-pod decompression concurrency cap
+	decoderMaxWindowBytes    = 8 << 20        // 8 MiB max decoder window (encoder uses 512 KiB)
 )
 
 var (
@@ -68,6 +69,9 @@ var (
 )
 
 func acquireOpSlot(ctx context.Context, sem chan struct{}) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	select {
 	case sem <- struct{}{}:
 		return func() { <-sem }, nil
@@ -171,6 +175,11 @@ func partitionExtentsFixed(exts []dataExtent, chunkSize int64) [][]dataExtent {
 	for _, e := range exts {
 		pos := e.start
 		for pos < e.end {
+			if curBytes >= chunkSize {
+				chunks = append(chunks, cur)
+				cur = nil
+				curBytes = 0
+			}
 			rem := e.end - pos
 			if curBytes+rem > chunkSize {
 				take := chunkSize - curBytes
@@ -205,6 +214,9 @@ func partitionExtentsFixed(exts []dataExtent, chunkSize int64) [][]dataExtent {
 // the chunk offset table via WriteAt.
 func CompressSparseMemory(ctx context.Context, srcPath, dstPath string, codec CompressCodec) (CompressStats, error) {
 	var stats CompressStats
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
 	if codec != CodecZstd && codec != CodecZstdRaw {
 		return stats, fmt.Errorf("CompressSparseMemory called with unsupported codec %v", codec)
 	}
@@ -242,6 +254,9 @@ func CompressSparseMemory(ctx context.Context, srcPath, dstPath string, codec Co
 		}
 		if ds < off || de <= ds || de > totalSize {
 			return stats, fmt.Errorf("invalid or concurrently modified data extent [%d, %d) at offset %d (size %d)", ds, de, off, totalSize)
+		}
+		if len(exts) >= maxCompressedExtents {
+			return stats, fmt.Errorf("data extent count exceeds maximum %d", maxCompressedExtents)
 		}
 		exts = append(exts, dataExtent{start: ds, end: de})
 		off = de
@@ -601,6 +616,7 @@ func DecompressSparseMemory(ctx context.Context, srcPath, dstPath string, maxLog
 	}
 
 	type chunkEntry struct {
+		idx int
 		off int64
 		len int64
 	}
@@ -617,7 +633,7 @@ func DecompressSparseMemory(ctx context.Context, srcPath, dstPath string, maxLog
 		if co != prevEnd || cl <= 0 || co > fileSize || cl > fileSize-co {
 			return 0, fmt.Errorf("invalid, gapped, or overlapping chunk %d range [%d, +%d) in file size %d (want offset %d)", i, co, cl, fileSize, prevEnd)
 		}
-		entries[i] = chunkEntry{off: co, len: cl}
+		entries[i] = chunkEntry{idx: int(i), off: co, len: cl}
 		prevEnd = co + cl
 	}
 	if prevEnd != fileSize {
@@ -645,12 +661,16 @@ func DecompressSparseMemory(ctx context.Context, srcPath, dstPath string, maxLog
 	}
 
 	if len(entries) > 0 {
+		type chunkLogicalRange struct {
+			minOff     int64
+			maxEnd     int64
+			hasExtents bool
+		}
+		bounds := make([]chunkLogicalRange, len(entries))
 		var totalWritten atomic.Int64
 		jobs := make(chan chunkEntry)
 		workers := min(parallelWorkers, len(entries))
-		wctx, writeCancel := context.WithCancel(ctx)
-		defer writeCancel()
-		g, gctx := errgroup.WithContext(wctx)
+		g, gctx := errgroup.WithContext(ctx)
 		g.SetLimit(workers + 1)
 		g.Go(func() error {
 			defer close(jobs)
@@ -671,15 +691,29 @@ func DecompressSparseMemory(ctx context.Context, srcPath, dstPath string, maxLog
 				}
 				defer zr.Close()
 				for ce := range jobs {
-					if err := decodeChunkWith(gctx, src, dst, ce.off, ce.len, totalSize, &totalWritten, zr); err != nil {
+					minOff, maxEnd, hasExt, err := decodeChunkWith(gctx, src, dst, ce.off, ce.len, totalSize, &totalWritten, zr)
+					if err != nil {
 						return err
 					}
+					bounds[ce.idx] = chunkLogicalRange{minOff: minOff, maxEnd: maxEnd, hasExtents: hasExt}
 				}
 				return nil
 			})
 		}
 		if err := g.Wait(); err != nil {
 			return 0, err
+		}
+		var prevMaxEnd int64
+		hasPrev := false
+		for i, b := range bounds {
+			if !b.hasExtents {
+				continue
+			}
+			if hasPrev && b.minOff < prevMaxEnd {
+				return 0, fmt.Errorf("overlapping or out-of-order logical ranges across chunks: chunk %d starts at %d after %d", i, b.minOff, prevMaxEnd)
+			}
+			prevMaxEnd = b.maxEnd
+			hasPrev = true
 		}
 	}
 
@@ -694,11 +728,11 @@ func DecompressSparseMemory(ctx context.Context, srcPath, dstPath string, maxLog
 	return totalSize, nil
 }
 
-func decodeChunkWith(ctx context.Context, src, dst *os.File, chunkOff, chunkLen, totalSize int64, totalWritten *atomic.Int64, zr *zstd.Decoder) error {
+func decodeChunkWith(ctx context.Context, src, dst *os.File, chunkOff, chunkLen, totalSize int64, totalWritten *atomic.Int64, zr *zstd.Decoder) (minOff, maxEnd int64, hasExtent bool, err error) {
 	sr := io.NewSectionReader(src, chunkOff, chunkLen)
 	br := bufio.NewReaderSize(sr, compressIOBufBytes)
 	if err := zr.Reset(br); err != nil {
-		return fmt.Errorf("resetting zstd decoder: %w", err)
+		return 0, 0, false, fmt.Errorf("resetting zstd decoder: %w", err)
 	}
 	defer func() { _ = zr.Reset(nil) }()
 
@@ -708,14 +742,12 @@ func decodeChunkWith(ctx context.Context, src, dst *os.File, chunkOff, chunkLen,
 
 	var offBuf [8]byte
 	var lenBuf [8]byte
-	var lastEnd int64
-	hasExtent := false
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return 0, 0, false, err
 		}
 		if _, err := io.ReadFull(zr, offBuf[:]); err != nil {
-			return fmt.Errorf("reading extent offset: %w", err)
+			return 0, 0, false, fmt.Errorf("reading extent offset: %w", err)
 		}
 		rawOff := binary.LittleEndian.Uint64(offBuf[:])
 		if rawOff == sparseMemEndSentinel {
@@ -723,32 +755,35 @@ func decodeChunkWith(ctx context.Context, src, dst *os.File, chunkOff, chunkLen,
 		}
 		off := int64(rawOff)
 		if _, err := io.ReadFull(zr, lenBuf[:]); err != nil {
-			return fmt.Errorf("reading extent length: %w", err)
+			return 0, 0, false, fmt.Errorf("reading extent length: %w", err)
 		}
 		length := int64(binary.LittleEndian.Uint64(lenBuf[:]))
 		if off < 0 || length <= 0 || off > totalSize || length > totalSize-off {
-			return fmt.Errorf("invalid extent [%d, +%d) for logical size %d", off, length, totalSize)
+			return 0, 0, false, fmt.Errorf("invalid extent [%d, +%d) for logical size %d", off, length, totalSize)
 		}
-		if hasExtent && off < lastEnd {
-			return fmt.Errorf("overlapping or out-of-order extent [%d, +%d) after %d", off, length, lastEnd)
+		if hasExtent && off < maxEnd {
+			return 0, 0, false, fmt.Errorf("overlapping or out-of-order extent [%d, +%d) after %d", off, length, maxEnd)
 		}
-		lastEnd = off + length
+		if !hasExtent {
+			minOff = off
+		}
+		maxEnd = off + length
 		hasExtent = true
 		if totalWritten.Add(length) > totalSize {
-			return fmt.Errorf("decompressed bytes exceed logical size %d", totalSize)
+			return 0, 0, false, fmt.Errorf("decompressed bytes exceed logical size %d", totalSize)
 		}
 		rem := length
 		pos := off
 		for rem > 0 {
 			if err := ctx.Err(); err != nil {
-				return err
+				return 0, 0, false, err
 			}
 			n := min(int64(len(copyBuf)), rem)
 			if _, err := io.ReadFull(zr, copyBuf[:n]); err != nil {
-				return fmt.Errorf("decompressing extent @%d+%d: %w", pos, n, err)
+				return 0, 0, false, fmt.Errorf("decompressing extent @%d+%d: %w", pos, n, err)
 			}
 			if _, err := dst.WriteAt(copyBuf[:n], pos); err != nil {
-				return fmt.Errorf("writing extent @%d+%d: %w", pos, n, err)
+				return 0, 0, false, fmt.Errorf("writing extent @%d+%d: %w", pos, n, err)
 			}
 			pos += n
 			rem -= n
@@ -757,7 +792,7 @@ func decodeChunkWith(ctx context.Context, src, dst *os.File, chunkOff, chunkLen,
 	// Drain to EOF so zstd verifies the trailing frame checksum and rejects trailing data.
 	var trailing [1]byte
 	if n, err := zr.Read(trailing[:]); n != 0 || !errors.Is(err, io.EOF) {
-		return fmt.Errorf("verifying compressed chunk EOF/CRC: n=%d err=%w", n, err)
+		return 0, 0, false, fmt.Errorf("verifying compressed chunk EOF/CRC: n=%d err=%w", n, err)
 	}
-	return nil
+	return minOff, maxEnd, hasExtent, nil
 }
