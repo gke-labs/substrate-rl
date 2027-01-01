@@ -285,6 +285,11 @@ func (s *AteWorkerService) recordCompletedCheckpoint(
 		SnapshotFiles:     snapshotFiles,
 		DataSnapshotFiles: durableFiles,
 	}
+	if slices.Contains(snapshotFiles, memoryRangesCompressedFile) {
+		resp.Capabilities = &ateworkerpb.SnapshotCapabilities{
+			Required: []string{capFirecrackerCompressedMemory},
+		}
+	}
 	if err := ateworker.RecordCheckpoint(checkpointDir, s.bootID, scope, resp); err != nil {
 		slog.WarnContext(ctx, "Failed to record checkpoint completion marker", slog.String("actorUID", attr.UID), slog.Any("err", err))
 	}
@@ -307,7 +312,7 @@ func (s *AteWorkerService) snapshotVMState(
 
 	borrowed, doneWrite, releaseAll := s.acquireSnapshotMemoryAllowance(ctx, ra, actorUID)
 	defer doneWrite()
-	snapErr := snapshotFirecrackerVM(ctx, client, ra, checkpointDir, s.snapshotStagingDir)
+	snapErr := snapshotFirecrackerVM(ctx, client, ra, checkpointDir, s.snapshotStagingDir, s.compressSnapshots)
 	s.writeBackSnapshot(ctx, actorUID, checkpointDir, borrowed)
 	if snapErr != nil {
 		releaseAll()
@@ -390,7 +395,7 @@ func (s *AteWorkerService) writeBackSnapshot(ctx context.Context, actorUID, chec
 		return
 	}
 	var written []string
-	for _, name := range []string{vmStateFile, memoryRangesFile, fcLayoutFile} {
+	for _, name := range []string{vmStateFile, memoryRangesFile, memoryRangesCompressedFile, fcLayoutFile} {
 		p := filepath.Join(checkpointDir, name)
 		if _, err := os.Stat(p); err == nil {
 			written = append(written, p)
@@ -444,6 +449,11 @@ func (s *AteWorkerService) teardownActor(
 	if stageDir := snapshotStageDir(actorDirs.GetRootDir(), actorDirs.GetCheckpointDir()); stageDir != "" {
 		if err := os.RemoveAll(stageDir); err != nil {
 			slog.WarnContext(ctx, "Failed to remove snapshot stage dir", slog.String("actorUID", id), slog.Any("err", err))
+		}
+	}
+	if memDir := restoreMemDir(actorDirs.GetRootDir(), actorDirs.GetCheckpointDir()); memDir != "" {
+		if err := os.RemoveAll(memDir); err != nil {
+			slog.WarnContext(ctx, "Failed to remove restore memory dir", slog.String("actorUID", id), slog.Any("err", err))
 		}
 	}
 	if err := imagecache.UnmountAllUnder(actorDirs.GetOciBundleDir()); err != nil && !errors.Is(err, os.ErrNotExist) {

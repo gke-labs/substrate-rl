@@ -42,9 +42,10 @@ import (
 )
 
 const (
-	vmStateFile      = "fc-vmstate"
-	memoryRangesFile = "memory-ranges"
-	fcLayoutFile     = "fc-layout.json"
+	vmStateFile                = "fc-vmstate"
+	memoryRangesFile           = "memory-ranges"
+	memoryRangesCompressedFile = "memory-ranges.cmem"
+	fcLayoutFile               = "fc-layout.json"
 
 	serialRateSizeBytes  = 65536
 	serialRateRefillMS   = 1000
@@ -73,6 +74,7 @@ type runningActor struct {
 	memoryBytes           int64
 	memory                cgroup.MemoryGuard
 	restoreSourceDir      string
+	restoreMemPath        string
 	preserveRestoreSource bool
 	snapshotted           bool
 	coldFlushed           bool
@@ -226,7 +228,7 @@ func waitFCAPISocket(ctx context.Context, proc *child.Process, apiSocket, consol
 
 // snapshotFirecrackerVM writes a Diff snapshot on the first attempt and switches to Full on retries
 // because Firecracker clears its dirty-page bitmap on every /snapshot/create call.
-func snapshotFirecrackerVM(ctx context.Context, client *fc.Client, ra *runningActor, checkpointDir, stagingDir string) error {
+func snapshotFirecrackerVM(ctx context.Context, client *fc.Client, ra *runningActor, checkpointDir, stagingDir string, compressCodec fc.CompressCodec) error {
 	if ra != nil && ra.snapshotStage != "" {
 		stagingDir = ra.snapshotStage
 	}
@@ -247,10 +249,53 @@ func snapshotFirecrackerVM(ctx context.Context, client *fc.Client, ra *runningAc
 	}
 
 	merge := ra != nil && ra.restoreSourceDir != "" && !full
-	if err := finalizeSnapshotFiles(ctx, stage, checkpointDir, full, merge); err != nil {
+	if err := finalizeSnapshotFiles(ctx, stage, checkpointDir, full, merge, compressCodec != fc.CodecNone); err != nil {
 		return err
 	}
-	return finishSnapshotMetadata(ctx, ra, checkpointDir, merge)
+	if err := finishSnapshotMetadata(ctx, ra, checkpointDir, merge); err != nil {
+		return err
+	}
+	if compressCodec != fc.CodecNone {
+		if err := compressSnapshotMemory(ctx, checkpointDir, compressCodec, !full && !merge); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func compressSnapshotMemory(ctx context.Context, checkpointDir string, codec fc.CompressCodec, sparsifyOnFallback bool) error {
+	rawPath := filepath.Join(checkpointDir, memoryRangesFile)
+	cmemPath := filepath.Join(checkpointDir, memoryRangesCompressedFile)
+	if _, err := fc.CompressSparseMemory(ctx, rawPath, cmemPath, codec); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Source read and invalid-extent errors indicate a damaged or unreadable
+		// memory-ranges file; surface them instead of silently falling back.
+		if errors.Is(err, fc.ErrSourceRead) {
+			return fmt.Errorf("compressing %s: %w", memoryRangesFile, err)
+		}
+		// Never report success if the raw memory-ranges file is absent or non-regular.
+		if fi, serr := os.Lstat(rawPath); serr != nil || !fi.Mode().IsRegular() {
+			return fmt.Errorf("compressing %s: %w", memoryRangesFile, err)
+		}
+		// Remove any stale .cmem so only the complete uncompressed memory-ranges remains.
+		if rerr := os.Remove(cmemPath); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			return fmt.Errorf("compressing %s (%w); also failed to remove stale %s: %w", memoryRangesFile, err, memoryRangesCompressedFile, rerr)
+		}
+		if sparsifyOnFallback {
+			if serr := sparsifyInPlace(ctx, rawPath); serr != nil {
+				return fmt.Errorf("sparsifying uncompressed %s after compression fallback: %w", memoryRangesFile, serr)
+			}
+		}
+		slog.WarnContext(ctx, "Snapshot memory compression failed; keeping uncompressed memory-ranges",
+			slog.String("path", rawPath), slog.String("codec", codec.String()), slog.Any("err", err))
+		return nil
+	}
+	if err := os.Remove(rawPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("removing uncompressed %s: %w", memoryRangesFile, err)
+	}
+	return nil
 }
 
 func finishSnapshotMetadata(ctx context.Context, ra *runningActor, checkpointDir string, merge bool) error {
@@ -258,7 +303,7 @@ func finishSnapshotMetadata(ctx context.Context, ra *runningActor, checkpointDir
 		return nil
 	}
 	if merge {
-		if err := mergeSnapshotDelta(ctx, ra.restoreSourceDir, checkpointDir, ra.preserveRestoreSource); err != nil {
+		if err := mergeSnapshotDelta(ctx, ra.restoreSourceDir, ra.restoreMemPath, checkpointDir, ra.preserveRestoreSource); err != nil {
 			return err
 		}
 	}
@@ -288,7 +333,7 @@ func chooseSnapshotFn(client *fc.Client, ra *runningActor) (bool, func(context.C
 	return false, client.SnapshotDiff
 }
 
-func finalizeSnapshotFiles(ctx context.Context, stage, checkpointDir string, full, merge bool) error {
+func finalizeSnapshotFiles(ctx context.Context, stage, checkpointDir string, full, merge, willCompress bool) error {
 	if stage != checkpointDir {
 		moved, err := tryMoveSnapshotFiles(stage, checkpointDir)
 		if err != nil {
@@ -309,7 +354,10 @@ func finalizeSnapshotFiles(ctx context.Context, stage, checkpointDir string, ful
 			return nil
 		}
 	}
-	if full || !merge {
+	// Keep sparsifyInPlace on full snapshots (SnapshotFull retries) to release
+	// all-zero tmpfs pages before compression; for non-full non-merge snapshots
+	// that will be compressed, CompressSparseMemory skips all-zero pages on the fly.
+	if full || (!willCompress && !merge) {
 		return sparsifyInPlace(ctx, filepath.Join(checkpointDir, memoryRangesFile))
 	}
 	return nil
@@ -398,9 +446,14 @@ func sparsifyInPlace(ctx context.Context, path string) error {
 	return os.Rename(tmp, path)
 }
 
-func mergeSnapshotDelta(ctx context.Context, restoreSourceDir, checkpointDir string, preserveSource bool) error {
-	base := filepath.Join(restoreSourceDir, memoryRangesFile)
+func mergeSnapshotDelta(ctx context.Context, restoreSourceDir, restoreMemPath, checkpointDir string, preserveSource bool) error {
 	delta := filepath.Join(checkpointDir, memoryRangesFile)
+	if restoreMemPath != "" {
+		// restoreMemPath is always a per-actor private decompressed copy (never shared
+		// with restoreSourceDir), so merge directly in place without doubling tmpfs.
+		return fc.MergeDeltaIntoBase(ctx, restoreMemPath, delta)
+	}
+	base := filepath.Join(restoreSourceDir, memoryRangesFile)
 	if preserveSource {
 		return fc.MergeSparseOverlay(ctx, base, delta, delta)
 	}

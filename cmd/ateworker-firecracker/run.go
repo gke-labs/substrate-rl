@@ -240,6 +240,9 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	}()
 
 	s.cleanupSandboxState(ctx, p.actorUID)
+	if memDir := restoreMemDir(p.actorDirs.GetRootDir(), p.actorDirs.GetCheckpointDir()); memDir != "" {
+		_ = os.RemoveAll(memDir)
+	}
 	if err := os.MkdirAll(kata.VMDir(p.actorUID), 0o700); err != nil {
 		return fmt.Errorf("while creating VM dir: %w", err)
 	}
@@ -309,7 +312,7 @@ func (s *AteWorkerService) bootColdFirecrackerVM(
 		return nil, "", nil, err
 	}
 	defer leaf.Close()
-	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), p.actorDirs.GetCheckpointDir(), rootfsUpperDir(p.actorDirs), kernel, image, "", disks.drivePaths())
+	jail, err := newJailLaunch(p.assetPaths[assetJailer], p.actorUID, p.actorDirs.GetRootDir(), p.actorDirs.GetCheckpointDir(), rootfsUpperDir(p.actorDirs), kernel, image, "", "", disks.drivePaths())
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -416,6 +419,11 @@ func (s *AteWorkerService) cleanupFailedActivation(
 	if stageDir := snapshotStageDir(actorDirs.GetRootDir(), actorDirs.GetCheckpointDir()); stageDir != "" {
 		if err := os.RemoveAll(stageDir); err != nil {
 			slog.WarnContext(cleanupCtx, "Failed to remove snapshot stage dir after failure", slog.Any("err", err))
+		}
+	}
+	if memDir := restoreMemDir(actorDirs.GetRootDir(), actorDirs.GetCheckpointDir()); memDir != "" {
+		if err := os.RemoveAll(memDir); err != nil {
+			slog.WarnContext(cleanupCtx, "Failed to remove restore memory dir after failure", slog.Any("err", err))
 		}
 	}
 	if err := imagecache.UnmountAllUnder(actorDirs.GetOciBundleDir()); err != nil && !errors.Is(err, os.ErrNotExist) {

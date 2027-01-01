@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -88,9 +89,18 @@ var (
 
 	tunnelConfig = atunnel.RegisterFlags(pflag.CommandLine)
 
-	readinessListenAddress = pflag.String("readiness-listen-address", "0.0.0.0:8080", "Address for the HTTP /readyz and /healthz probes")
-	maxActors              = pflag.Int("max-actors", 4000, "How many actors this worker will host at once")
-	usageSampleInterval    = pflag.Duration("usage-sample-interval", time.Minute, "How often the ateworker samples actor resource usage.")
+	readinessListenAddress  = pflag.String("readiness-listen-address", "0.0.0.0:8080", "Address for the HTTP /readyz and /healthz probes")
+	maxActors               = pflag.Int("max-actors", 4000, "How many actors this worker will host at once")
+	usageSampleInterval     = pflag.Duration("usage-sample-interval", time.Minute, "How often the ateworker samples actor resource usage.")
+	compressMemorySnapshots = pflag.String("compress-memory-snapshots", "off", "Compress Firecracker MEMORY checkpoint memory-ranges files in userspace (off, none, zstd, or zstd-raw). Applies to all MEMORY checkpoints written by this worker (including durable/promoted snapshots). Env ATE_FC_COMPRESS_SNAPSHOTS overrides when the flag is unset.")
+)
+
+const (
+	// capFirecrackerCompressedMemory is advertised by workers able to restore
+	// ATEFCMEM v2 memory-ranges.cmem snapshots (even when compression writes are off)
+	// and stamped in CheckpointWorkloadResponse.Capabilities.Required when a
+	// checkpoint produces memory-ranges.cmem.
+	capFirecrackerCompressedMemory = "firecracker-compressed-memory-v2"
 )
 
 func main() {
@@ -139,6 +149,14 @@ func do(ctx context.Context) error {
 	}
 	if *usageSampleInterval < minUsageSampleInterval {
 		return fmt.Errorf("--usage-sample-interval must be at least %v, got %v", minUsageSampleInterval, *usageSampleInterval)
+	}
+	compressCodec, err := resolveCompressMemorySnapshots(
+		*compressMemorySnapshots,
+		pflag.CommandLine.Changed("compress-memory-snapshots"),
+		os.Getenv("ATE_FC_COMPRESS_SNAPSHOTS"),
+	)
+	if err != nil {
+		return fmt.Errorf("--compress-memory-snapshots: %w", err)
 	}
 	bootID, err := bootid.Read(bootid.Path)
 	if err != nil {
@@ -218,8 +236,11 @@ func do(ctx context.Context) error {
 	}
 	disks := newDefaultDiskStore(*blockDiskBytes)
 	disks.prewarmUpperTemplate()
-	svc := NewService(*podUID, *fcBinary, *guestDebug, *maxActors, tunnel, actorLogger, bootID, disks)
+	svc := NewService(*podUID, *fcBinary, *guestDebug, *maxActors, tunnel, actorLogger, bootID, disks, WithCompressMemorySnapshots(compressCodec))
 	svc.snapshotStagingDir = *snapshotStagingDir
+	if compressCodec != fc.CodecNone {
+		slog.InfoContext(ctx, "Firecracker memory snapshot compression enabled", slog.String("codec", compressCodec.String()))
+	}
 	svc.throttleMemory = cgroup.PSIEnabled(cgroup.Root)
 	_, cgroupKillErr := os.Stat(filepath.Join(cgroup.Root, "cgroup.kill"))
 	svc.cgroupKillAvailable = cgroupKillErr == nil
@@ -272,10 +293,10 @@ func do(ctx context.Context) error {
 		AteletSPIFFEID:       tunnelConfig.BrokerIdentity,
 		Actors:               *maxActors,
 		PodIPs:               register.ParsePodIPs(*podIPs),
-		MemoryReservedBytes:  memoryReservedBytes,
+		MemoryReservedBytes:  workerMemoryReservedBytes(compressCodec),
 		ActorOverhead:        actorOverhead,
 		RuntimeAttributes:    kvmTSCAttrs,
-		Capabilities:         []string{hardware.CapFirecrackerCPUTemplate},
+		Capabilities:         []string{hardware.CapFirecrackerCPUTemplate, capFirecrackerCompressedMemory},
 		SandboxClass:         string(atev1.SandboxClassMicroVM),
 		RuntimesFile:         nodepath.WorkerSandboxRuntimesPath(*podUID),
 	}
@@ -313,6 +334,7 @@ type AteWorkerService struct {
 	selfExe             string
 	fcBinary            string
 	snapshotStagingDir  string
+	compressSnapshots   fc.CompressCodec
 	guestDebug          bool
 	disks               *diskStore
 	snapshotWrites      chan struct{}
@@ -373,6 +395,26 @@ func NewService(
 	}
 	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory}
 	return s
+}
+
+// WithCompressMemorySnapshots configures userspace sparse compression for
+// Firecracker MEMORY checkpoint memory-ranges files and bounds concurrent
+// snapshot writes when compression is enabled.
+func WithCompressMemorySnapshots(codec fc.CompressCodec) ServiceOption {
+	return func(s *AteWorkerService) {
+		s.compressSnapshots = codec
+		if codec != fc.CodecNone {
+			s.snapshotWrites = make(chan struct{}, compressedSnapshotWriteSlots)
+		}
+	}
+}
+
+func resolveCompressMemorySnapshots(flagVal string, flagChanged bool, envVal string) (fc.CompressCodec, error) {
+	mode := flagVal
+	if !flagChanged && strings.TrimSpace(envVal) != "" {
+		mode = envVal
+	}
+	return fc.ParseCompressCodec(mode)
 }
 
 // beginRPC registers before checking the drain flag so shutdown cannot miss it.

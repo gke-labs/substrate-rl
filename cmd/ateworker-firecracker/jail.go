@@ -184,7 +184,10 @@ func jailRoot(fcBinary, actorUID string) string {
 	return filepath.Join(jailDir(fcBinary, actorUID), "root")
 }
 
-const snapshotStageDirName = "fc-snapshot-stage"
+const (
+	snapshotStageDirName = "fc-snapshot-stage"
+	restoreMemDirName    = "fc-restore-mem"
+)
 
 // snapshotStageDir is where a jailed VMM writes snapshots. It stays for the
 // VM's life, unlike checkpoint_dir, which is recreated before each snapshot
@@ -193,17 +196,28 @@ const snapshotStageDirName = "fc-snapshot-stage"
 // rename rather than writing gigabytes of guest RAM to the node boot disk and
 // copying across filesystems.
 func snapshotStageDir(actorRootDir, checkpointDir string) string {
+	return siblingTempDir(actorRootDir, checkpointDir, snapshotStageDirName)
+}
+
+// restoreMemDir holds the per-actor decompressed sparse memory-ranges while a
+// microVM restored from a compressed snapshot is awake. It lives beside
+// checkpoint_dir (on tmpfs) and is removed on teardown or failed activation.
+func restoreMemDir(actorRootDir, checkpointDir string) string {
+	return siblingTempDir(actorRootDir, checkpointDir, restoreMemDirName)
+}
+
+func siblingTempDir(actorRootDir, checkpointDir, name string) string {
 	if checkpointDir != "" {
 		clean := filepath.Clean(checkpointDir)
 		parent := filepath.Dir(clean)
 		if parent != "/" && parent != "." && parent != clean {
-			return filepath.Join(parent, snapshotStageDirName)
+			return filepath.Join(parent, name)
 		}
 	}
 	if actorRootDir == "" {
 		return ""
 	}
-	return filepath.Join(filepath.Clean(actorRootDir), snapshotStageDirName)
+	return filepath.Join(filepath.Clean(actorRootDir), name)
 }
 
 // jailLaunch selects the jailer for one VMM launch.
@@ -225,7 +239,7 @@ func (j *jailLaunch) owner(actorUID string) (int, int) {
 // newJailLaunch returns the jail for a VMM, or nil when the SandboxConfig has
 // no jailer asset. rw are the actor's own directories; ro are the kernel, the
 // guest image, restoreDir if set, and the directories of drives outside rw.
-func newJailLaunch(jailer, actorUID, actorRootDir, checkpointDir, upperDir, kernel, image, restoreDir string, drivePaths []string) (*jailLaunch, error) {
+func newJailLaunch(jailer, actorUID, actorRootDir, checkpointDir, upperDir, kernel, image, restoreDir, restoreMemDirPath string, drivePaths []string) (*jailLaunch, error) {
 	if jailer == "" {
 		return nil, nil
 	}
@@ -243,7 +257,7 @@ func newJailLaunch(jailer, actorUID, actorRootDir, checkpointDir, upperDir, kern
 	stageDir := snapshotStageDir(actorRootDir, checkpointDir)
 	spec := jailSpec{
 		rw:            []string{kata.VMDir(actorUID), upperDir, stageDir},
-		ro:            []string{kernel, image, restoreDir},
+		ro:            []string{kernel, image, restoreDir, restoreMemDirPath},
 		snapshotStage: stageDir,
 	}
 	for _, p := range drivePaths {

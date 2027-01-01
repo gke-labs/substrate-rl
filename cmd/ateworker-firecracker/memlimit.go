@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/fc"
 	"go.ate.dev/substrate/internal/ateattr"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
@@ -32,11 +33,28 @@ import (
 const (
 	snapshotWriteHeadroom = 16 << 20
 	snapshotWriteSlots    = 8
+	// When compression is enabled, cap concurrent compressed writes to 2 and
+	// budget 96 MiB/op for compressed writes (78-90 MiB/op HeapInuse was measured
+	// on 1 GiB incompressible data before switching to the 3-buffer reusable pool;
+	// 2x128 MiB incompressible writes + 4 restores measured ~140 MiB HeapInuse delta)
+	// plus 96 MiB for up to 4 concurrent decompressions on top of the 64 MiB worker
+	// base (352 MiB budgeted reserve, not a hard RSS guarantee).
+	compressedSnapshotWriteSlots    = 2
+	compressedSnapshotWriteHeadroom = 96 << 20
+	compressedDecompressHeadroom    = 96 << 20
 	// Baseline Go worker memory reserve plus concurrent snapshot write headroom;
 	// per-actor Go/netns/VMM overhead scales via actorOverhead (4 MiB/actor).
-	workerBaseReserveBytes = 64 << 20
-	memoryReservedBytes    = workerBaseReserveBytes + snapshotWriteSlots*snapshotWriteHeadroom
+	workerBaseReserveBytes        = 64 << 20
+	memoryReservedBytes           = workerBaseReserveBytes + snapshotWriteSlots*snapshotWriteHeadroom
+	compressedMemoryReservedBytes = workerBaseReserveBytes + compressedSnapshotWriteSlots*compressedSnapshotWriteHeadroom + compressedDecompressHeadroom
 )
+
+func workerMemoryReservedBytes(codec fc.CompressCodec) int64 {
+	if codec != fc.CodecNone {
+		return compressedMemoryReservedBytes
+	}
+	return memoryReservedBytes
+}
 
 var (
 	actorOverhead = &ateletpb.RuntimeOverhead{MemoryBytes: 4 << 20, MemoryBytesPerGib: 8 << 20}
@@ -55,7 +73,7 @@ func actorBooking(memoryBytes, limitMemoryBytes int64) int64 {
 }
 
 func (s *AteWorkerService) unbookedMemory(podLimit int64) int64 {
-	unbooked := podLimit - memoryReservedBytes
+	unbooked := podLimit - workerMemoryReservedBytes(s.compressSnapshots)
 	s.actorsMu.RLock()
 	defer s.actorsMu.RUnlock()
 	for _, h := range s.actors {
@@ -116,11 +134,22 @@ func restoreMemoryRangesSize(ctx context.Context, restoreDir string, fallbackByt
 	}
 	if restoreDir != "" {
 		memPath := filepath.Join(restoreDir, memoryRangesFile)
-		if fi, err := os.Stat(memPath); err == nil && fi.Size() > 0 {
+		fi, err := os.Lstat(memPath)
+		if err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
 			return min(fi.Size(), fallbackBytes)
-		} else if err != nil {
-			slog.WarnContext(ctx, "Failed to stat restore memory-ranges; using guest RAM size for shmem allowance",
-				slog.String("path", memPath), slog.Any("err", err))
+		}
+		cmemPath := filepath.Join(restoreDir, memoryRangesCompressedFile)
+		logicalSize, cerr := fc.ReadCompressedLogicalSize(cmemPath)
+		if cerr == nil && logicalSize > 0 {
+			return min(logicalSize, fallbackBytes)
+		}
+		if err == nil {
+			slog.WarnContext(ctx, "Restore memory-ranges is non-regular or empty; using guest RAM size for shmem allowance",
+				slog.String("path", memPath), slog.String("mode", fi.Mode().String()), slog.Int64("size", fi.Size()))
+		} else {
+			slog.WarnContext(ctx, "Failed to read restore memory-ranges or compressed snapshot header; using guest RAM size for shmem allowance",
+				slog.String("memPath", memPath), slog.Any("memErr", err),
+				slog.String("cmemPath", cmemPath), slog.Any("cmemErr", cerr))
 		}
 	}
 	return fallbackBytes

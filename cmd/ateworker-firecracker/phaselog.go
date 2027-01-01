@@ -29,6 +29,7 @@ const (
 	phaseBundles     = "bundles"
 	phaseUpperJoin   = "upper_join"
 	phaseLowers      = "lowers"
+	phaseDecompress  = "decompress"
 	phaseTap         = "tap"
 	phaseVMMLaunch   = "vmm_launch"
 	phaseVMRestore   = "vm_restore"
