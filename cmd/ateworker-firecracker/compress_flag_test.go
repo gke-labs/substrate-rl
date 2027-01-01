@@ -19,11 +19,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"go.ate.dev/substrate/cmd/ateworker-firecracker/internal/fc"
@@ -246,18 +248,21 @@ func TestPrepareRestoreMemoryCleanupAndSymlinkRejection(t *testing.T) {
 	})
 
 	t.Run("compress_snapshot_memory_keeps_raw_on_error_and_fails_on_cancel_or_missing_raw", func(t *testing.T) {
-		// 1. Non-canceled compression error keeps valid raw memory-ranges and removes any stale .cmem.
+		// 1. Non-canceled compression error keeps valid raw memory-ranges, removes stale .cmem,
+		// and sparsifies in place when sparsifyOnFallback is true (non-full, non-merge).
 		dir := t.TempDir()
 		rawPath := filepath.Join(dir, memoryRangesFile)
 		cmemPath := filepath.Join(dir, memoryRangesCompressedFile)
-		rawData := bytes.Repeat([]byte{0x55}, 4096)
+		// 1 MiB of all-zero pages + 4 KiB non-zero page, written densely.
+		rawData := make([]byte, (1<<20)+4096)
+		copy(rawData[1<<20:], bytes.Repeat([]byte{0x55}, 4096))
 		if err := os.WriteFile(rawPath, rawData, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(cmemPath, []byte("stale"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := compressSnapshotMemory(context.Background(), dir, fc.CompressCodec(99)); err != nil {
+		if err := compressSnapshotMemory(context.Background(), dir, fc.CompressCodec(99), true); err != nil {
 			t.Fatalf("expected nil fallback error with valid raw file, got %v", err)
 		}
 		gotRaw, err := os.ReadFile(rawPath)
@@ -267,17 +272,39 @@ func TestPrepareRestoreMemoryCleanupAndSymlinkRejection(t *testing.T) {
 		if _, err := os.Stat(cmemPath); !os.IsNotExist(err) {
 			t.Fatalf("expected stale %q to be removed on fallback, stat err=%v", cmemPath, err)
 		}
+		if fi, err := os.Stat(rawPath); err != nil {
+			t.Fatal(err)
+		} else if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Blocks*512 >= fi.Size() {
+			t.Fatalf("expected fallback sparsifyInPlace to punch zero pages: allocated=%d >= size=%d", st.Blocks*512, fi.Size())
+		}
 
 		// 2. Missing raw file returns an error (never falls back to success).
 		emptyDir := t.TempDir()
-		if err := compressSnapshotMemory(context.Background(), emptyDir, fc.CodecZstd); err == nil {
+		if err := compressSnapshotMemory(context.Background(), emptyDir, fc.CodecZstd, false); err == nil {
 			t.Fatal("expected error when raw memory-ranges is missing")
+		} else if !errors.Is(err, fc.ErrSourceRead) {
+			t.Fatalf("expected fc.ErrSourceRead for missing raw file, got %v", err)
 		}
 
-		// 3. Canceled context returns context.Canceled.
+		// 3. Unreadable regular raw file (source read error) returns an error instead of falling back.
+		if os.Geteuid() != 0 {
+			unreadableDir := t.TempDir()
+			unreadableRaw := filepath.Join(unreadableDir, memoryRangesFile)
+			if err := os.WriteFile(unreadableRaw, bytes.Repeat([]byte{0x11}, 4096), 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(unreadableRaw, 0o600) })
+			if err := compressSnapshotMemory(context.Background(), unreadableDir, fc.CodecZstd, true); err == nil {
+				t.Fatal("expected error when raw memory-ranges is unreadable")
+			} else if !errors.Is(err, fc.ErrSourceRead) {
+				t.Fatalf("expected fc.ErrSourceRead for unreadable raw file, got %v", err)
+			}
+		}
+
+		// 4. Canceled context returns context.Canceled.
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if err := compressSnapshotMemory(ctx, dir, fc.CodecZstd); err != context.Canceled {
+		if err := compressSnapshotMemory(ctx, dir, fc.CodecZstd, false); err != context.Canceled {
 			t.Fatalf("compressSnapshotMemory(canceled) = %v, want context.Canceled", err)
 		}
 	})

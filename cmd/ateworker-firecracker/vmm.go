@@ -256,19 +256,24 @@ func snapshotFirecrackerVM(ctx context.Context, client *fc.Client, ra *runningAc
 		return err
 	}
 	if compressCodec != fc.CodecNone {
-		if err := compressSnapshotMemory(ctx, checkpointDir, compressCodec); err != nil {
+		if err := compressSnapshotMemory(ctx, checkpointDir, compressCodec, !full && !merge); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func compressSnapshotMemory(ctx context.Context, checkpointDir string, codec fc.CompressCodec) error {
+func compressSnapshotMemory(ctx context.Context, checkpointDir string, codec fc.CompressCodec, sparsifyOnFallback bool) error {
 	rawPath := filepath.Join(checkpointDir, memoryRangesFile)
 	cmemPath := filepath.Join(checkpointDir, memoryRangesCompressedFile)
 	if _, err := fc.CompressSparseMemory(ctx, rawPath, cmemPath, codec); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		// Source read and invalid-extent errors indicate a damaged or unreadable
+		// memory-ranges file; surface them instead of silently falling back.
+		if errors.Is(err, fc.ErrSourceRead) {
+			return fmt.Errorf("compressing %s: %w", memoryRangesFile, err)
 		}
 		// Never report success if the raw memory-ranges file is absent or non-regular.
 		if fi, serr := os.Lstat(rawPath); serr != nil || !fi.Mode().IsRegular() {
@@ -277,6 +282,11 @@ func compressSnapshotMemory(ctx context.Context, checkpointDir string, codec fc.
 		// Remove any stale .cmem so only the complete uncompressed memory-ranges remains.
 		if rerr := os.Remove(cmemPath); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 			return fmt.Errorf("compressing %s (%w); also failed to remove stale %s: %w", memoryRangesFile, err, memoryRangesCompressedFile, rerr)
+		}
+		if sparsifyOnFallback {
+			if serr := sparsifyInPlace(ctx, rawPath); serr != nil {
+				return fmt.Errorf("sparsifying uncompressed %s after compression fallback: %w", memoryRangesFile, serr)
+			}
 		}
 		slog.WarnContext(ctx, "Snapshot memory compression failed; keeping uncompressed memory-ranges",
 			slog.String("path", rawPath), slog.String("codec", codec.String()), slog.Any("err", err))

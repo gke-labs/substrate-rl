@@ -326,15 +326,23 @@ func (s *AteWorkerService) restoreMemoryFidelity(
 		return err
 	}
 
-	dWakeup := time.Since(tResume)
-	dTotal := time.Since(tStart)
+	tEnd := time.Now()
+	dWakeup := tEnd.Sub(tResume)
+	dTotal := tEnd.Sub(tStart)
+	var dDecompress, dTap time.Duration
+	if restoreMemDirPath != "" {
+		dDecompress = tMem.Sub(tMemStart)
+		dTap = tMemStart.Sub(tDisks) + tTap.Sub(tMem)
+	} else {
+		dTap = tTap.Sub(tDisks)
+	}
 	phaselog.LogSnapshotPhases(ctx, "Restore timing breakdown", p.attribution(), scope,
 		phaselog.RestoreDurationKey, nil, []phaselog.Phase{
 			{Name: phasePrep, D: tPrep.Sub(tStart)},
 			{Name: phaseBundles, D: tBundles.Sub(tPrep)},
 			{Name: phaseUpperJoin, D: tDisks.Sub(tBundles)},
-			{Name: phaseDecompress, D: tMem.Sub(tMemStart)},
-			{Name: phaseTap, D: tTap.Sub(tMem)},
+			{Name: phaseDecompress, D: dDecompress},
+			{Name: phaseTap, D: dTap},
 			{Name: phaseVMMLaunch, D: tLaunch.Sub(tTap)},
 			{Name: phaseVMRestore, D: tVMRestore.Sub(tLaunch)},
 			{Name: phaseResume, D: tResume.Sub(tVMRestore)},

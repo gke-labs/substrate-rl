@@ -127,6 +127,11 @@ func newChunkDecoder() (*zstd.Decoder, error) {
 	)
 }
 
+// ErrSourceRead marks errors reading or validating the source memory file
+// (open, stat, non-regular, size bounds, SEEK_DATA/SEEK_HOLE, invalid extents,
+// or ReadAt) so callers do not silently fall back to keeping a damaged source.
+var ErrSourceRead = errors.New("sparse memory source error")
+
 // ParseCompressCodec parses a flag/env string ("off", "none", "zstd", "zstd-raw").
 func ParseCompressCodec(s string) (CompressCodec, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
@@ -242,20 +247,20 @@ func compressSparseMemoryWithExtentCap(ctx context.Context, srcPath, dstPath str
 	}
 	src, err := os.OpenFile(srcPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return stats, fmt.Errorf("opening sparse memory source %q: %w", srcPath, err)
+		return stats, fmt.Errorf("%w: opening sparse memory source %q: %w", ErrSourceRead, srcPath, err)
 	}
 	defer func() { _ = src.Close() }()
 
 	si, err := src.Stat()
 	if err != nil {
-		return stats, fmt.Errorf("stat sparse memory source %q: %w", srcPath, err)
+		return stats, fmt.Errorf("%w: stat sparse memory source %q: %w", ErrSourceRead, srcPath, err)
 	}
 	if !si.Mode().IsRegular() {
-		return stats, fmt.Errorf("sparse memory source %q is not a regular file", srcPath)
+		return stats, fmt.Errorf("%w: sparse memory source %q is not a regular file", ErrSourceRead, srcPath)
 	}
 	totalSize := si.Size()
 	if totalSize < 0 || totalSize > maxCompressedLogicalSize {
-		return stats, fmt.Errorf("sparse memory source %q size %d exceeds maximum %d", srcPath, totalSize, maxCompressedLogicalSize)
+		return stats, fmt.Errorf("%w: sparse memory source %q size %d exceeds maximum %d", ErrSourceRead, srcPath, totalSize, maxCompressedLogicalSize)
 	}
 
 	dst, err := os.CreateTemp(filepath.Dir(dstPath), filepath.Base(dstPath)+".*.tmp")
@@ -319,13 +324,13 @@ func writeCompressedSparseMemory(ctx context.Context, src *os.File, out io.Write
 		}
 		ds, de, done, err := nextDataExtent(sfd, off)
 		if err != nil {
-			return nil, stats, fmt.Errorf("seeking data extent @%d: %w", off, err)
+			return nil, stats, fmt.Errorf("%w: seeking data extent @%d: %w", ErrSourceRead, off, err)
 		}
 		if done {
 			break
 		}
 		if ds < off || de <= ds || de > totalSize {
-			return nil, stats, fmt.Errorf("invalid or concurrently modified data extent [%d, %d) at offset %d (size %d)", ds, de, off, totalSize)
+			return nil, stats, fmt.Errorf("%w: invalid or concurrently modified data extent [%d, %d) at offset %d (size %d)", ErrSourceRead, ds, de, off, totalSize)
 		}
 		exts = appendExtentCoalesced(exts, ds, de, maxExtents)
 		off = de
@@ -470,6 +475,9 @@ func writeCompressedSparseMemory(ctx context.Context, src *os.File, out io.Write
 		}
 		waitErr := g.Wait()
 		if writeErr != nil {
+			if waitErr != nil && errors.Is(waitErr, ErrSourceRead) {
+				return nil, stats, errors.Join(writeErr, waitErr)
+			}
 			return nil, stats, writeErr
 		}
 		if waitErr != nil {
@@ -526,7 +534,7 @@ func encodeChunkWith(ctx context.Context, src *os.File, part []dataExtent, zw *z
 			n := min(int64(len(buf)), e.end-pos)
 			if _, err := src.ReadAt(buf[:n], pos); err != nil {
 				zw.Reset(nil)
-				return 0, fmt.Errorf("reading extent @%d+%d: %w", pos, n, err)
+				return 0, fmt.Errorf("%w: reading extent @%d+%d: %w", ErrSourceRead, pos, n, err)
 			}
 			if err := emitNonZeroRuns(pos, buf[:n], writeRun); err != nil {
 				zw.Reset(nil)
@@ -630,8 +638,11 @@ func parseHeaderAndChunkTableV2(r io.Reader, fileSize int64) (totalSize int64, e
 	if err != nil {
 		return 0, nil, err
 	}
-	entries = make([]chunkEntry, numChunks)
 	dataStart := int64(sparseMemHeaderBytesV2) + int64(numChunks)*16
+	if dataStart > fileSize {
+		return 0, nil, fmt.Errorf("compressed snapshot truncated before chunk table end (need %d bytes, file size %d)", dataStart, fileSize)
+	}
+	entries = make([]chunkEntry, numChunks)
 	prevEnd := dataStart
 	if numChunks > 0 {
 		tableBuf := make([]byte, int(numChunks)*16)

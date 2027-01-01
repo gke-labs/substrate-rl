@@ -24,6 +24,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -691,8 +692,14 @@ func TestCompressDecompressValidationAndBounds(t *testing.T) {
 		if _, err := DecompressSparseMemory(context.Background(), cmem, dst, pages*sparseBlock); err != nil {
 			t.Fatalf("DecompressSparseMemory: %v", err)
 		}
-		want, _ := os.ReadFile(src)
-		got, _ := os.ReadFile(dst)
+		want, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", src, err)
+		}
+		got, err := os.ReadFile(dst)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", dst, err)
+		}
 		if !bytes.Equal(got, want) {
 			t.Fatal("coalesced extent round-trip mismatch")
 		}
@@ -772,4 +779,46 @@ func (w *cancelOnChunkWriter) Write(p []byte) (int, error) {
 		w.cancel()
 	}
 	return len(p), nil
+}
+
+func TestTruncatedHeaderMaxChunksRejectsBeforeAlloc(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "truncated-max-chunks.cmem")
+
+	// Craft a 36-byte file with valid header CRC claiming maxCompressedChunks.
+	var hdr [sparseMemHeaderBytesV2]byte
+	copy(hdr[0:8], sparseMemMagic)
+	binary.LittleEndian.PutUint32(hdr[8:12], sparseMemVersionV2)
+	hdr[12] = uint8(CodecZstd)
+	binary.LittleEndian.PutUint64(hdr[16:24], uint64(sparseBlock))
+	binary.LittleEndian.PutUint32(hdr[24:28], maxCompressedChunks)
+	stampHeaderV2(&hdr, nil)
+	if err := os.WriteFile(path, hdr[:], 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both ReadCompressedLogicalSize and DecompressSparseMemory must fail
+	// immediately on dataStart > fileSize without allocating the ~5 MiB table.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := ReadCompressedLogicalSize(path)
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "truncated before chunk table end") {
+		t.Fatalf("ReadCompressedLogicalSize = %v, want truncated before chunk table end", err)
+	}
+	// entries (131072 * 24B = 3 MiB) + tableBuf (131072 * 16B = 2 MiB) would allocate >5 MiB.
+	if delta := after.TotalAlloc - before.TotalAlloc; delta >= 1<<20 {
+		t.Fatalf("ReadCompressedLogicalSize allocated %d bytes on 36-byte truncated header, want < 1 MiB", delta)
+	}
+
+	dst := filepath.Join(dir, "out.raw")
+	runtime.ReadMemStats(&before)
+	_, err = DecompressSparseMemory(context.Background(), path, dst, sparseBlock)
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "truncated before chunk table end") {
+		t.Fatalf("DecompressSparseMemory = %v, want truncated before chunk table end", err)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta >= 1<<20 {
+		t.Fatalf("DecompressSparseMemory allocated %d bytes on 36-byte truncated header, want < 1 MiB", delta)
+	}
 }

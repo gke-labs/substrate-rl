@@ -900,7 +900,7 @@ func TestCompressedSnapshotRoundTripAndDeltaMerge(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ckpt1, memoryRangesFile), baseMem, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := compressSnapshotMemory(context.Background(), ckpt1, fc.CodecZstd); err != nil {
+	if err := compressSnapshotMemory(context.Background(), ckpt1, fc.CodecZstd, false); err != nil {
 		t.Fatalf("compressSnapshotMemory(1): %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(ckpt1, memoryRangesFile)); !os.IsNotExist(err) {
@@ -952,7 +952,7 @@ func TestCompressedSnapshotRoundTripAndDeltaMerge(t *testing.T) {
 	if err := mergeSnapshotDelta(context.Background(), ckpt1, memBackend, ckpt2, true); err != nil {
 		t.Fatalf("mergeSnapshotDelta: %v", err)
 	}
-	if err := compressSnapshotMemory(context.Background(), ckpt2, fc.CodecZstd); err != nil {
+	if err := compressSnapshotMemory(context.Background(), ckpt2, fc.CodecZstd, false); err != nil {
 		t.Fatalf("compressSnapshotMemory(2): %v", err)
 	}
 
