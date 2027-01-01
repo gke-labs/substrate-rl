@@ -246,10 +246,7 @@ func TestProxyAuthCacheActiveCap(t *testing.T) {
 	for i := 0; i < proxyAuthCacheMaxEntries+500; i++ {
 		proxy.recordAuthOK(fmt.Sprintf("host|repo|digest|user-%d", i))
 	}
-	proxy.authMu.RLock()
-	gotMap := len(proxy.authCache)
-	gotList := proxy.authOrder.Len()
-	proxy.authMu.RUnlock()
+	gotMap, gotList := proxy.authCache.Len()
 	if gotMap != proxyAuthCacheMaxEntries || gotList != proxyAuthCacheMaxEntries {
 		t.Fatalf("authCache size = (%d, %d), want (%d, %d)", gotMap, gotList, proxyAuthCacheMaxEntries, proxyAuthCacheMaxEntries)
 	}

@@ -15,7 +15,6 @@
 package main
 
 import (
-	"container/list"
 	"context"
 	"crypto/subtle"
 	"errors"
@@ -25,7 +24,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,11 +34,6 @@ const (
 	proxyAuthCacheTTL        = 60 * time.Second
 	proxyAuthCacheMaxEntries = 8192
 )
-
-type proxyAuthEntry struct {
-	key string
-	exp time.Time
-}
 
 // rangeProxyOptions configures rangeCacheProxy security and cache behavior.
 type rangeProxyOptions struct {
@@ -64,9 +57,7 @@ type rangeCacheProxy struct {
 	proxyAuthToken    string
 	allowHTTPUpstream bool
 
-	authMu    sync.RWMutex
-	authCache map[string]*list.Element // host|repo|digest|authHash -> *proxyAuthEntry
-	authOrder *list.List               // front=newest, back=oldest (fixed TTL => expiry-ordered)
+	authCache *ttlSetCache // host|repo|digest|authHash -> bounded TTL set
 
 	hits        atomic.Int64
 	misses      atomic.Int64
@@ -93,8 +84,7 @@ func newRangeCacheProxy(store *BlobStore, opts rangeProxyOptions) *rangeCachePro
 		allowedHosts:      allowed,
 		proxyAuthToken:    strings.TrimSpace(opts.ProxyAuthToken),
 		allowHTTPUpstream: opts.AllowHTTPUpstream,
-		authCache:         make(map[string]*list.Element),
-		authOrder:         list.New(),
+		authCache:         newTTLSetCache(proxyAuthCacheMaxEntries),
 	}
 }
 
@@ -208,51 +198,11 @@ func (p *rangeCacheProxy) parseUpstream(r *http.Request) (scheme, host string, s
 }
 
 func (p *rangeCacheProxy) isAuthCached(key string) bool {
-	now := time.Now()
-	p.authMu.RLock()
-	el, ok := p.authCache[key]
-	var exp time.Time
-	if ok {
-		exp = el.Value.(*proxyAuthEntry).exp
-	}
-	p.authMu.RUnlock()
-	return ok && now.Before(exp)
+	return p.authCache.Has(key)
 }
 
 func (p *rangeCacheProxy) recordAuthOK(key string) {
-	now := time.Now()
-	exp := now.Add(proxyAuthCacheTTL)
-	p.authMu.Lock()
-	if el, ok := p.authCache[key]; ok {
-		el.Value.(*proxyAuthEntry).exp = exp
-		p.authOrder.MoveToFront(el)
-		p.authMu.Unlock()
-		return
-	}
-	// Evict expired entries from the oldest tail in O(1) amortized.
-	for back := p.authOrder.Back(); back != nil; {
-		prev := back.Prev()
-		ent := back.Value.(*proxyAuthEntry)
-		if now.Before(ent.exp) {
-			break
-		}
-		delete(p.authCache, ent.key)
-		p.authOrder.Remove(back)
-		back = prev
-	}
-	// Hard-cap active entries at proxyAuthCacheMaxEntries via LRU eviction.
-	for len(p.authCache) >= proxyAuthCacheMaxEntries {
-		back := p.authOrder.Back()
-		if back == nil {
-			break
-		}
-		ent := back.Value.(*proxyAuthEntry)
-		delete(p.authCache, ent.key)
-		p.authOrder.Remove(back)
-	}
-	el := p.authOrder.PushFront(&proxyAuthEntry{key: key, exp: exp})
-	p.authCache[key] = el
-	p.authMu.Unlock()
+	p.authCache.Add(key, proxyAuthCacheTTL)
 }
 
 // verifyCallerAccess checks caller authorization against upstream using HEAD

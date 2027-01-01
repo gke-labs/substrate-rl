@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -40,6 +41,19 @@ func validateRangeProxyTLS(tlsCert, tlsKey string) error {
 		return fmt.Errorf("--proxy-tls-cert and --proxy-tls-key must either both be set or both be empty")
 	}
 	return nil
+}
+
+func validateBootCacheFlags(bootDiskCacheMiB int64, accessVerifyTTL time.Duration) (int64, time.Duration, error) {
+	if bootDiskCacheMiB < 0 {
+		return 0, 0, fmt.Errorf("--boot-disk-cache-mib must be >= 0 (got %d)", bootDiskCacheMiB)
+	}
+	if bootDiskCacheMiB > math.MaxInt64>>20 {
+		return 0, 0, fmt.Errorf("--boot-disk-cache-mib %d exceeds max %d", bootDiskCacheMiB, int64(math.MaxInt64>>20))
+	}
+	if accessVerifyTTL < 0 {
+		return 0, 0, fmt.Errorf("--access-verify-ttl must be >= 0 (got %v)", accessVerifyTTL)
+	}
+	return bootDiskCacheMiB << 20, accessVerifyTTL, nil
 }
 
 // detectCgroupMemoryLimit returns the tightest container cgroup v2 or v1 memory
@@ -214,6 +228,8 @@ func main() {
 		drainCompleteFile   = flag.String("drain-complete-file", "/run/ate/drain-complete", "File touched after graceful shutdown and FUSE unmount")
 		drainTimeout        = flag.Duration("drain-timeout", 5*time.Minute, "Max time to wait for active leases to release during graceful drain")
 		chunkCacheMiB       = flag.Int64("chunk-cache-mib", 512, "In-memory content-addressed decompressed chunk LRU size (MiB)")
+		bootDiskCacheMiB    = flag.Int64("boot-disk-cache-mib", 0, "Max MiB of unleased .boot/.config.json files to retain on disk LRU (0 = immediate delete on lease release)")
+		accessVerifyTTL     = flag.Duration("access-verify-ttl", 0, "Optional TTL to cache per-credential upstream manifest access verification (0 = verify on every PrepareImage)")
 		windowCacheMiB      = flag.Int64("window-cache-mib", 512, "In-memory HTTP Range window LRU size (MiB)")
 		maxCacheBytes       = flag.Int64("max-cache-bytes", 0, "Optional combined cap (bytes) across chunk + window LRU caches (0 = auto from container memory limit)")
 		maxMemoryMiB        = flag.Int64("max-memory-mib", 0, "Optional container memory budget (MiB) for GOMEMLIMIT and cache auto-sizing (0 = auto-detect cgroup limit)")
@@ -251,6 +267,12 @@ func main() {
 		}
 		runRangeProxy(*proxyListen, *proxyCacheMiB, *maxMemoryMiB, strings.TrimSpace(*warmupRegistry), allowed, tok, *allowAmbientGCEAuth, *proxyTLSCertFile, *proxyTLSKeyFile)
 		return
+	}
+
+	maxBootDiskBytes, verifiedAccessTTL, err := validateBootCacheFlags(*bootDiskCacheMiB, *accessVerifyTTL)
+	if err != nil {
+		slog.Error("invalid boot cache configuration", slog.Any("err", err))
+		os.Exit(1)
 	}
 
 	// Clean any stale FUSE mount BEFORE os.MkdirAll: a disconnected FUSE
@@ -346,6 +368,8 @@ func main() {
 	_ = os.Chmod(*listenSocket, 0o660)
 
 	srv := newNydusEROFSServer(store, root, *mountDir, *cacheDir)
+	srv.maxBootDiskBytes = maxBootDiskBytes
+	srv.accessVerifyTTL = verifiedAccessTTL
 	grpcSrv := grpc.NewServer()
 	imageprovider.RegisterImageProviderPluginServer(grpcSrv, srv)
 

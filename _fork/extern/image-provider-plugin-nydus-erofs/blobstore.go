@@ -322,6 +322,9 @@ type leaseAuth struct {
 	host      string
 	header    string
 	updatedAt int64
+	verified  bool   // true when verified upstream (not solely via TTL cache)
+	rejected  bool   // true after upstream 401/403 rejected this credential
+	verifyKey string // optional accessVerifyCache key to evict on 401/403
 }
 
 // authManager manages lease-scoped explicit registry credentials and optional
@@ -337,6 +340,7 @@ type authManager struct {
 	seq             atomic.Int64
 	leaseHeaders    map[string]leaseAuth           // leaseID -> leaseAuth
 	digestLeases    map[string]map[string]struct{} // digestHex -> set of leaseID
+	onAuthRejected  func(verifyKey string)
 }
 
 func newAuthManager(httpClient *http.Client, allowAmbientGCE bool) *authManager {
@@ -348,7 +352,17 @@ func newAuthManager(httpClient *http.Client, allowAmbientGCE bool) *authManager 
 	}
 }
 
+func (a *authManager) SetOnAuthRejected(fn func(verifyKey string)) {
+	a.mu.Lock()
+	a.onAuthRejected = fn
+	a.mu.Unlock()
+}
+
 func (a *authManager) SetLeaseAuth(leaseID, digestHex, host string, auth *imageprovider.RegistryAuth) {
+	a.SetLeaseAuthVerified(leaseID, digestHex, host, auth, true, "")
+}
+
+func (a *authManager) SetLeaseAuthVerified(leaseID, digestHex, host string, auth *imageprovider.RegistryAuth, verified bool, verifyKey string) {
 	if leaseID == "" || digestHex == "" {
 		return
 	}
@@ -374,6 +388,9 @@ func (a *authManager) SetLeaseAuth(leaseID, digestHex, host string, auth *imagep
 		host:      host,
 		header:    hdr,
 		updatedAt: seq,
+		verified:  verified,
+		rejected:  false,
+		verifyKey: verifyKey,
 	}
 	set := a.digestLeases[digestHex]
 	if set == nil {
@@ -383,25 +400,38 @@ func (a *authManager) SetLeaseAuth(leaseID, digestHex, host string, auth *imagep
 	set[leaseID] = struct{}{}
 }
 
-func (a *authManager) RefreshLeaseAuth(leaseID string, auth *imageprovider.RegistryAuth) bool {
+func (a *authManager) RefreshLeaseAuth(leaseID string, auth *imageprovider.RegistryAuth, verifyKey string) bool {
 	if leaseID == "" {
 		return false
 	}
 	hdr := authHeaderFromProto(auth)
-	seq := a.seq.Add(1)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	rec, ok := a.leaseHeaders[leaseID]
 	if !ok {
 		return false
 	}
+	newHost := rec.host
 	if auth != nil && auth.GetServerAddress() != "" {
 		if valid, err := parseStrictUpstreamHost(auth.GetServerAddress()); err == nil {
-			rec.host = valid
+			newHost = valid
 		}
 	}
+	// Preserve updatedAt, verified/rejected state, and verifyKey when neither
+	// credential nor host changed (e.g., periodic no-op RefreshAuth ticks).
+	if hdr == rec.header && newHost == rec.host {
+		if rec.verifyKey == "" && verifyKey != "" {
+			rec.verifyKey = verifyKey
+			a.leaseHeaders[leaseID] = rec
+		}
+		return true
+	}
+	rec.host = newHost
 	rec.header = hdr
-	rec.updatedAt = seq
+	rec.updatedAt = a.seq.Add(1)
+	rec.verified = true
+	rec.rejected = false
+	rec.verifyKey = verifyKey
 	a.leaseHeaders[leaseID] = rec
 	return true
 }
@@ -504,39 +534,202 @@ func (a *authManager) ResolveAuth(ctx context.Context, host, explicitHdr string,
 	return ""
 }
 
-// AuthHeaderForDigest returns the freshest explicit credential bound to an
-// active lease for digestHex on host. Only when no lease for digestHex carries
-// explicit credentials (and allowAmbientGCE is enabled) does it fall back to
-// the ambient GCE metadata token.
-func (a *authManager) AuthHeaderForDigest(ctx context.Context, digestHex, host string, forceRefresh bool) string {
-	var bestHdr string
-	var bestSeq int64
-	if digestHex != "" {
-		a.mu.RLock()
-		for leaseID := range a.digestLeases[digestHex] {
-			rec, ok := a.leaseHeaders[leaseID]
-			if !ok || rec.header == "" {
-				continue
-			}
-			if rec.host != "" && rec.host != host {
-				continue
-			}
-			if rec.updatedAt >= bestSeq {
-				bestSeq = rec.updatedAt
-				bestHdr = rec.header
-			}
-		}
+func leaseAuthRank(verified, rejected bool) int {
+	if rejected {
+		return 2
+	}
+	if verified {
+		return 0
+	}
+	return 1
+}
+
+// explicitAuthHeadersPartitioned returns distinct explicit credentials bound to
+// active leases for digestHex on host, split into non-rejected (upstream-verified
+// newest-first, then TTL-cached newest-first) and rejected (newest-first).
+func (a *authManager) explicitAuthHeadersPartitioned(digestHex, host string) (nonRejected, rejected []string) {
+	if digestHex == "" {
+		return nil, nil
+	}
+	type authCandidate struct {
+		header    string
+		rank      int
+		updatedAt int64
+	}
+	a.mu.RLock()
+	leaseSet := a.digestLeases[digestHex]
+	if len(leaseSet) == 0 {
 		a.mu.RUnlock()
+		return nil, nil
 	}
-	if bestHdr != "" {
-		return bestHdr
+	cands := make([]authCandidate, 0, len(leaseSet))
+	for leaseID := range leaseSet {
+		rec, ok := a.leaseHeaders[leaseID]
+		if !ok || rec.header == "" {
+			continue
+		}
+		if rec.host != "" && rec.host != host {
+			continue
+		}
+		cands = append(cands, authCandidate{
+			header:    rec.header,
+			rank:      leaseAuthRank(rec.verified, rec.rejected),
+			updatedAt: rec.updatedAt,
+		})
 	}
-	if a.allowAmbientGCE && isGoogleRegistry(host) {
-		if tok, err := a.getGCEToken(ctx, forceRefresh); err == nil && tok != "" {
-			return "Bearer " + tok
+	a.mu.RUnlock()
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	slices.SortFunc(cands, func(a, b authCandidate) int {
+		if a.rank != b.rank {
+			if a.rank < b.rank {
+				return -1
+			}
+			return 1
+		}
+		if a.updatedAt > b.updatedAt {
+			return -1
+		}
+		if a.updatedAt < b.updatedAt {
+			return 1
+		}
+		return 0
+	})
+	seen := make(map[string]struct{}, len(cands))
+	for _, c := range cands {
+		if _, dup := seen[c.header]; dup {
+			continue
+		}
+		seen[c.header] = struct{}{}
+		if c.rank == 2 {
+			rejected = append(rejected, c.header)
+		} else {
+			nonRejected = append(nonRejected, c.header)
 		}
 	}
-	return ""
+	return nonRejected, rejected
+}
+
+// ExplicitAuthHeadersForDigest returns distinct explicit credentials bound to
+// active leases for digestHex on host, ordered strictly across three tiers:
+// upstream-verified (newest first) -> TTL-cached (newest first) -> rejected (newest first).
+func (a *authManager) ExplicitAuthHeadersForDigest(digestHex, host string) []string {
+	nonRejected, rejected := a.explicitAuthHeadersPartitioned(digestHex, host)
+	if len(nonRejected) == 0 && len(rejected) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(nonRejected)+len(rejected))
+	out = append(out, nonRejected...)
+	out = append(out, rejected...)
+	return out
+}
+
+// HasAmbientLeaseForDigest reports whether at least one active lease for
+// digestHex on host carries no explicit credential (header == ""), permitting
+// anonymous or ambient GCE fallback.
+func (a *authManager) HasAmbientLeaseForDigest(digestHex, host string) bool {
+	if digestHex == "" {
+		return false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for leaseID := range a.digestLeases[digestHex] {
+		rec, ok := a.leaseHeaders[leaseID]
+		if !ok || rec.header != "" {
+			continue
+		}
+		if rec.host != "" && rec.host != host {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// MarkAuthRejected demotes active leases for digestHex on host carrying header
+// (including header == "" for anonymous/ambient leases) into the rejected tier
+// and invokes any registered callback (outside a.mu) to evict associated
+// access-verify cache entries.
+func (a *authManager) MarkAuthRejected(digestHex, host, header string) {
+	if digestHex == "" {
+		return
+	}
+	var keysToEvict []string
+	seenKeys := make(map[string]struct{})
+	a.mu.Lock()
+	cb := a.onAuthRejected
+	for leaseID := range a.digestLeases[digestHex] {
+		rec, ok := a.leaseHeaders[leaseID]
+		if !ok || rec.header != header {
+			continue
+		}
+		if rec.host != "" && rec.host != host {
+			continue
+		}
+		if rec.verified || !rec.rejected {
+			rec.verified = false
+			rec.rejected = true
+			a.leaseHeaders[leaseID] = rec
+		}
+		if rec.verifyKey != "" {
+			if _, dup := seenKeys[rec.verifyKey]; !dup {
+				seenKeys[rec.verifyKey] = struct{}{}
+				keysToEvict = append(keysToEvict, rec.verifyKey)
+			}
+		}
+	}
+	a.mu.Unlock()
+	if cb != nil {
+		for _, k := range keysToEvict {
+			cb(k)
+		}
+	}
+}
+
+// MarkAuthAccepted promotes active leases for digestHex on host carrying header
+// out of the rejected tier after a successful read so transient 401/403 errors
+// do not permanently demote a valid credential.
+func (a *authManager) MarkAuthAccepted(digestHex, host, header string) {
+	if digestHex == "" {
+		return
+	}
+	a.mu.Lock()
+	for leaseID := range a.digestLeases[digestHex] {
+		rec, ok := a.leaseHeaders[leaseID]
+		if !ok || rec.header != header {
+			continue
+		}
+		if rec.host != "" && rec.host != host {
+			continue
+		}
+		if rec.rejected || !rec.verified {
+			rec.rejected = false
+			rec.verified = true
+			a.leaseHeaders[leaseID] = rec
+		}
+	}
+	a.mu.Unlock()
+}
+
+// AuthHeaderForDigest returns the highest-priority explicit credential bound to
+// an active lease for digestHex on host (upstream-verified leases outrank
+// TTL-cached leases). When every explicit credential has been rejected and an
+// ambient/anonymous lease exists for (digestHex, host), it prefers the ambient
+// or anonymous credential instead of returning a rejected explicit credential.
+// Explicit-only digests never fall back to ambient GCE.
+func (a *authManager) AuthHeaderForDigest(ctx context.Context, digestHex, host string, forceRefresh bool) string {
+	nonRejected, rejected := a.explicitAuthHeadersPartitioned(digestHex, host)
+	if len(nonRejected) > 0 {
+		return nonRejected[0]
+	}
+	if a.HasAmbientLeaseForDigest(digestHex, host) {
+		return a.ResolveAuth(ctx, host, "", forceRefresh)
+	}
+	if len(rejected) > 0 {
+		return rejected[0]
+	}
+	return a.ResolveAuth(ctx, host, "", forceRefresh)
 }
 
 // BlobStoreOptions configures BlobStore caches, windowing, and optional mirror proxy.
@@ -789,9 +982,113 @@ func (s *BlobStore) doAuthHeadRequestWithAuth(ctx context.Context, host, targetU
 }
 
 func (s *BlobStore) doAuthRequestForDigest(ctx context.Context, digestHex, host, targetURL string, extraHeaders map[string]string) (*http.Response, error) {
-	return s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, false, func(forceRefresh bool) string {
-		return s.auth.AuthHeaderForDigest(ctx, digestHex, host, forceRefresh)
+	const maxExplicitAuthAttempts = 32
+	tried := make(map[string]struct{})
+	var lastAuthResp *http.Response
+
+	closeLastAuthResp := func() {
+		if lastAuthResp != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(lastAuthResp.Body, 512))
+			_ = lastAuthResp.Body.Close()
+			lastAuthResp = nil
+		}
+	}
+
+	tryExplicit := func(pick func() []string) (*http.Response, error) {
+		for len(tried) < maxExplicitAuthAttempts {
+			candidates := pick()
+			nextHdr := ""
+			for _, hdr := range candidates {
+				if _, seen := tried[hdr]; !seen {
+					nextHdr = hdr
+					break
+				}
+			}
+			if nextHdr == "" {
+				return nil, nil
+			}
+			closeLastAuthResp()
+			tried[nextHdr] = struct{}{}
+			resp, err := s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, true, func(bool) string {
+				return nextHdr
+			})
+			if err != nil {
+				return nil, err
+			}
+			if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+				if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+					s.auth.MarkAuthAccepted(digestHex, host, nextHdr)
+				}
+				return resp, nil
+			}
+			s.auth.MarkAuthRejected(digestHex, host, nextHdr)
+			lastAuthResp = resp
+		}
+		return nil, nil
+	}
+
+	// 1. Try non-rejected explicit credentials first (verified -> TTL-cached).
+	if resp, err := tryExplicit(func() []string {
+		nonRejected, _ := s.auth.explicitAuthHeadersPartitioned(digestHex, host)
+		return nonRejected
+	}); err != nil || resp != nil {
+		return resp, err
+	}
+
+	// 2. When no non-rejected explicit credential remains and an ambient/anonymous
+	// lease exists for (digestHex, host), try ambient/anonymous BEFORE retrying
+	// already-rejected explicit credentials.
+	triedAmbient := false
+	if s.auth.HasAmbientLeaseForDigest(digestHex, host) {
+		triedAmbient = true
+		resp, err := s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, false, func(forceRefresh bool) string {
+			return s.auth.ResolveAuth(ctx, host, "", forceRefresh)
+		})
+		if err != nil {
+			closeLastAuthResp()
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+			closeLastAuthResp()
+			if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+				s.auth.MarkAuthAccepted(digestHex, host, "")
+			}
+			return resp, nil
+		}
+		s.auth.MarkAuthRejected(digestHex, host, "")
+		closeLastAuthResp()
+		lastAuthResp = resp
+	}
+
+	// 3. Fall back to previously rejected explicit credentials (in case a transient
+	// upstream 401/403 recovered), still capped by maxExplicitAuthAttempts.
+	if resp, err := tryExplicit(func() []string {
+		_, rejected := s.auth.explicitAuthHeadersPartitioned(digestHex, host)
+		return rejected
+	}); err != nil || resp != nil {
+		return resp, err
+	}
+
+	if lastAuthResp != nil {
+		return lastAuthResp, nil
+	}
+	if triedAmbient {
+		return nil, errors.New("ambient auth request failed without response")
+	}
+
+	// 4. Unleased digest (no explicit or ambient lease recorded): use ambient/anonymous resolver.
+	resp, err := s.doRequestWithResolver(ctx, http.MethodGet, targetURL, extraHeaders, false, func(forceRefresh bool) string {
+		return s.auth.ResolveAuth(ctx, host, "", forceRefresh)
 	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		s.auth.MarkAuthRejected(digestHex, host, "")
+	} else if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		s.auth.MarkAuthAccepted(digestHex, host, "")
+	}
+	return resp, nil
 }
 
 func (s *BlobStore) doRequestWithResolver(ctx context.Context, method, targetURL string, extraHeaders map[string]string, hasExplicitAuth bool, resolveAuth func(forceRefresh bool) string) (*http.Response, error) {
