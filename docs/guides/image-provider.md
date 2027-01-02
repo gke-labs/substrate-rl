@@ -57,7 +57,10 @@ For each image a Run or Restore needs, atelet:
 2. Otherwise, with the gate on, asks the plugin with `CanProvide`, and if it
    serves the image, calls `PrepareImage` with the registry credentials atelet
    resolves for it.
-3. Pulls into the image cache when the plugin declines the image or fails.
+3. Pulls into the image cache when the plugin declines the image or fails,
+   unless the caller context is already done or `PrepareImage` reports a
+   transport or DNS failure directly against the target image's registry
+   authority (avoiding a redundant pull against the same unreachable registry).
 
 atelet records each request on `ate.imageprovider.requests` and
 `ate.imageprovider.duration`. See [Observability](observability.md).

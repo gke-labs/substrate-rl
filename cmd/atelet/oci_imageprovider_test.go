@@ -17,6 +17,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,6 +37,8 @@ import (
 	"go.ate.dev/substrate/internal/imagecache"
 	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const testStreamedDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
@@ -220,6 +224,232 @@ func TestImageSourceEnsure(t *testing.T) {
 			}
 			if got := len(provider.PrepareCalls); got != tc.wantPrepares {
 				t.Errorf("PrepareImage calls = %d, want %d", got, tc.wantPrepares)
+			}
+			if got := len(provider.ReleaseCalls); got != tc.wantReleases {
+				t.Errorf("ReleaseImage calls = %d, want %d", got, tc.wantReleases)
+			}
+			if got := providerOutcome(t, reader); got != tc.wantOutcome {
+				t.Errorf("recorded outcome = %q, want %q", got, tc.wantOutcome)
+			}
+		})
+	}
+}
+
+func TestIsSameRegistryTransportFailure(t *testing.T) {
+	const digestRef = "192.0.2.1:443/repo/image@" + testStreamedDigest
+
+	for _, tc := range []struct {
+		name string
+		ref  string
+		err  error
+		want bool
+	}{{
+		name: "exact same-authority GET /v2/ dial tcp timeout",
+		ref:  digestRef,
+		err:  &prepareImageError{err: status.Error(codes.Unknown, `Get "https://192.0.2.1:443/v2/repo/image/manifests/`+testStreamedDigest+`": dial tcp 192.0.2.1:443: i/o timeout`)},
+		want: true,
+	}, {
+		name: "same-registry DNS error",
+		ref:  "unreachable-reg.invalid/app@" + testStreamedDigest,
+		err:  &prepareImageError{err: &net.DNSError{Err: "no such host", Name: "unreachable-reg.invalid"}},
+		want: true,
+	}, {
+		name: "same-registry gRPC-serialized DNS lookup with resolver address",
+		ref:  "unreachable-reg.invalid/app@" + testStreamedDigest,
+		err:  &prepareImageError{err: status.Error(codes.Unknown, "lookup unreachable-reg.invalid on 10.96.0.10:53: no such host")},
+		want: true,
+	}, {
+		name: "RFC1918 implicit http port 80 matches dial tcp :80",
+		ref:  "10.0.0.5/app@" + testStreamedDigest,
+		err:  &prepareImageError{err: errors.New(`dial tcp 10.0.0.5:80: i/o timeout`)},
+		want: true,
+	}, {
+		name: "RFC1918 implicit http port 80 rejects mismatched dial tcp :443",
+		ref:  "10.0.0.5/app@" + testStreamedDigest,
+		err:  &prepareImageError{err: errors.New(`dial tcp 10.0.0.5:443: i/o timeout`)},
+		want: false,
+	}, {
+		name: "RFC1918 explicit port 443 honors explicit port",
+		ref:  "10.0.0.5:443/app@" + testStreamedDigest,
+		err:  &prepareImageError{err: errors.New(`dial tcp 10.0.0.5:443: i/o timeout`)},
+		want: true,
+	}, {
+		name: "conflicting proxyconnect endpoint preserves fallback",
+		ref:  "target.example/app:v1",
+		err:  &prepareImageError{err: errors.New(`Get "https://target.example/v2/": proxyconnect tcp: dial tcp 10.0.0.5:4010: i/o timeout`)},
+		want: false,
+	}, {
+		name: "conflicting mirror dial endpoint preserves fallback",
+		ref:  "target.example/app:v1",
+		err:  &prepareImageError{err: errors.New(`Get "https://target.example/v2/": dial tcp 10.0.0.5:4010: i/o timeout`)},
+		want: false,
+	}, {
+		name: "localhost ref preserves fallback for localhost-registry-replacement",
+		ref:  "localhost:5000/app:v1",
+		err:  &prepareImageError{err: errors.New(`dial tcp localhost:5000: i/o timeout`)},
+		want: false,
+	}, {
+		name: "loopback IP ref preserves fallback for localhost-registry-replacement",
+		ref:  "127.0.0.1:5000/app:v1",
+		err:  &prepareImageError{err: errors.New(`dial tcp 127.0.0.1:5000: i/o timeout`)},
+		want: false,
+	}, {
+		name: "generic gRPC DeadlineExceeded preserves fallback",
+		ref:  digestRef,
+		err:  &prepareImageError{err: status.Error(codes.DeadlineExceeded, "rpc deadline exceeded")},
+		want: false,
+	}, {
+		name: "typed Unix socket timeout preserves fallback",
+		ref:  digestRef,
+		err:  &prepareImageError{err: &net.OpError{Op: "dial", Net: "unix", Err: os.ErrDeadlineExceeded}},
+		want: false,
+	}, {
+		name: "unrelated DNS error preserves fallback",
+		ref:  "target.example/app:v1",
+		err:  &prepareImageError{err: &net.DNSError{Err: "no such host", Name: "mirror.invalid"}},
+		want: false,
+	}, {
+		name: "unwrapped CanProvide error preserves fallback",
+		ref:  digestRef,
+		err:  errors.New(`dial tcp 192.0.2.1:443: i/o timeout`),
+		want: false,
+	}, {
+		name: "errProviderDeclined preserves fallback",
+		ref:  digestRef,
+		err:  fmt.Errorf("%w: dial tcp 192.0.2.1:443: i/o timeout", errProviderDeclined),
+		want: false,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isSameRegistryTransportFailure(tc.ref, tc.err); got != tc.want {
+				t.Errorf("isSameRegistryTransportFailure(%q, %v) = %v, want %v", tc.ref, tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestImageSourceEnsureSameRegistryFallbackPolicy(t *testing.T) {
+	host := imageVolumeTestRegistry(t)
+	ref := pushTestImage(t, host+"/app:v1", singleFileLayer(t, "app-bin", "hello"))
+	keychain := authn.NewMultiKeychain()
+
+	sameRegErr := errors.New(`Get "https://192.0.2.1:443/v2/repo/manifests/` + testStreamedDigest + `": dial tcp 192.0.2.1:443: i/o timeout`)
+	sameDNSErr := &net.DNSError{Err: "no such host", Name: "unreachable-reg.invalid"}
+
+	for _, tc := range []struct {
+		name         string
+		refOverride  string
+		cancelCtx    bool
+		canProvide   func(context.Context, *providerclient.PrepareRequest) (bool, error)
+		prepareErr   error
+		wantFallback bool
+		wantErr      error
+		wantOutcome  string
+		wantReleases int
+	}{{
+		name:         "same-registry GET /v2/ dial timeout skips fallback and preserves provider error",
+		refOverride:  "192.0.2.1:443/repo@" + testStreamedDigest,
+		prepareErr:   sameRegErr,
+		wantFallback: false,
+		wantErr:      sameRegErr,
+		wantOutcome:  ateattr.ImageProviderOutcomeError,
+		wantReleases: 1,
+	}, {
+		name:         "same-registry DNS error skips fallback and preserves provider error",
+		refOverride:  "unreachable-reg.invalid/app@" + testStreamedDigest,
+		prepareErr:   sameDNSErr,
+		wantFallback: false,
+		wantErr:      sameDNSErr,
+		wantOutcome:  ateattr.ImageProviderOutcomeError,
+		wantReleases: 1,
+	}, {
+		name:         "parent ctx canceled during declined PrepareImage returns ctx.Err",
+		cancelCtx:    true,
+		prepareErr:   providerclient.ErrNotSupported,
+		wantFallback: false,
+		wantErr:      context.Canceled,
+		wantOutcome:  ateattr.ImageProviderOutcomeError,
+		wantReleases: 1,
+	}, {
+		name:         "localhost test registry error preserves fallback",
+		prepareErr:   fmt.Errorf(`Get "http://%s/v2/app/manifests/v1": dial tcp %s: i/o timeout`, host, host),
+		wantFallback: true,
+		wantOutcome:  ateattr.ImageProviderOutcomeFallback,
+		wantReleases: 1,
+	}, {
+		name:         "conflicting proxy timeout preserves fallback to healthy registry",
+		prepareErr:   errors.New(`Get "https://target.example/v2/": proxyconnect tcp: dial tcp 10.0.0.5:4010: i/o timeout`),
+		wantFallback: true,
+		wantOutcome:  ateattr.ImageProviderOutcomeFallback,
+		wantReleases: 1,
+	}, {
+		name:         "different registry timeout preserves fallback to healthy registry",
+		prepareErr:   sameRegErr,
+		wantFallback: true,
+		wantOutcome:  ateattr.ImageProviderOutcomeFallback,
+		wantReleases: 1,
+	}, {
+		name:         "generic PrepareImage DeadlineExceeded preserves fallback",
+		prepareErr:   status.Error(codes.DeadlineExceeded, "rpc deadline exceeded"),
+		wantFallback: true,
+		wantOutcome:  ateattr.ImageProviderOutcomeFallback,
+		wantReleases: 1,
+	}, {
+		name:         "typed Unix socket timeout preserves fallback",
+		prepareErr:   &net.OpError{Op: "dial", Net: "unix", Err: os.ErrDeadlineExceeded},
+		wantFallback: true,
+		wantOutcome:  ateattr.ImageProviderOutcomeFallback,
+		wantReleases: 1,
+	}, {
+		name: "CanProvide timeout preserves fallback",
+		canProvide: func(context.Context, *providerclient.PrepareRequest) (bool, error) {
+			return false, sameRegErr
+		},
+		wantFallback: true,
+		wantOutcome:  ateattr.ImageProviderOutcomeFallback,
+		wantReleases: 0,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			gates := preview.NewForTest(t, string(preview.GateImageProviderPlugin))
+			inst, reader := newTestInstruments(t)
+			provider := providermock.New("nydus")
+			provider.CanProvideFunc = tc.canProvide
+			provider.PrepareImageFunc = func(_ context.Context, _ *providerclient.PrepareRequest) (*providerclient.PrepareResult, error) {
+				if tc.cancelCtx {
+					cancel()
+				}
+				return nil, tc.prepareErr
+			}
+			images := imageSource{
+				cache:       newImageVolumeStore(t),
+				provider:    provider,
+				keychain:    keychain,
+				authModes:   &providerAuthModes{},
+				instruments: inst,
+				gates:       gates,
+			}
+
+			targetRef := ref
+			if tc.refOverride != "" {
+				targetRef = tc.refOverride
+			}
+			img, err := images.ensure(ctx, targetRef, "actor-1/app")
+			if tc.wantFallback {
+				if err != nil {
+					t.Fatalf("ensure returned err = %v, want cache fallback success", err)
+				}
+				if img == nil || img.LeaseID != "" {
+					t.Fatalf("ensure returned img = %+v, want non-nil cached image with empty LeaseID", img)
+				}
+			} else {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ensure returned err = %v, want errors.Is(_, %v)", err, tc.wantErr)
+				}
+				if img != nil {
+					t.Fatalf("ensure returned img = %+v, want nil", img)
+				}
 			}
 			if got := len(provider.ReleaseCalls); got != tc.wantReleases {
 				t.Errorf("ReleaseImage calls = %d, want %d", got, tc.wantReleases)
