@@ -22,17 +22,21 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	imageprovider "github.com/ai-on-gke/image-provider-plugin/api/imageprovider/v1alpha1"
 	providerclient "github.com/ai-on-gke/image-provider-plugin/client"
 	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/moby/sys/user"
 	"go.ate.dev/substrate/cmd/atelet/internal/ateletpath"
@@ -61,10 +65,164 @@ const (
 // an image, which is not a failure of the plugin.
 var errProviderDeclined = errors.New("the image provider plugin declined the image")
 
+// prepareImageError wraps an error returned by provider.PrepareImage so
+// imageSource.ensure can distinguish failures during PrepareImage from
+// CanProvide or declined-image outcomes.
+type prepareImageError struct {
+	err error
+}
+
+func (e *prepareImageError) Error() string { return e.err.Error() }
+func (e *prepareImageError) Unwrap() error { return e.err }
+
+var (
+	dialTCPPattern   = regexp.MustCompile(`dial tcp\s+([^\s:]+|\[[^\]]+\]):(\d+)`)
+	dnsLookupPattern = regexp.MustCompile(`lookup\s+([^\s:]+)(?:\s+on\s+[^\s:]+(?::\d+)?)?:`)
+)
+
+func registryHostPort(authority, defaultPort string) (string, string) {
+	a := strings.ToLower(strings.TrimSpace(authority))
+	if h, p, err := net.SplitHostPort(a); err == nil {
+		return strings.Trim(h, "[]"), p
+	}
+	return strings.Trim(a, "[]"), defaultPort
+}
+
+func isLocalRegistryHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func sameRegistryHost(candidateHost, targetHost string) bool {
+	if candidateHost == targetHost {
+		return true
+	}
+	// Docker Hub canonical aliases: index.docker.io <-> registry-1.docker.io.
+	if (targetHost == "index.docker.io" || targetHost == "registry-1.docker.io") &&
+		(candidateHost == "index.docker.io" || candidateHost == "registry-1.docker.io") {
+		return true
+	}
+	return false
+}
+
+func isUnixSocketError(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		switch opErr.Net {
+		case "unix", "unixgram", "unixpacket":
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "dial unix")
+}
+
+// isSameRegistryTransportFailure reports whether err is a PrepareImage error
+// containing positive, non-conflicting evidence of a direct dial or DNS
+// failure against ref's own non-local registry authority (excluding proxies,
+// mirrors, local/loopback refs that cache.parseRef may rewrite, Unix sockets,
+// and generic/ambiguous provider timeouts).
+func isSameRegistryTransportFailure(ref string, err error) bool {
+	if err == nil || errors.Is(err, errProviderDeclined) {
+		return false
+	}
+	var prepErr *prepareImageError
+	if !errors.As(err, &prepErr) {
+		return false
+	}
+	inner := prepErr.err
+	if inner == nil || isUnixSocketError(inner) {
+		return false
+	}
+
+	parsedRef, parseErr := name.ParseReference(ref)
+	if parseErr != nil {
+		return false
+	}
+	defaultPort := "443"
+	if strings.EqualFold(parsedRef.Context().Registry.Scheme(), "http") {
+		defaultPort = "80"
+	}
+	targetHost, targetPort := registryHostPort(parsedRef.Context().RegistryStr(), defaultPort)
+	if targetHost == "" || isLocalRegistryHost(targetHost) {
+		return false
+	}
+
+	lower := strings.ToLower(inner.Error())
+	if strings.Contains(lower, "proxyconnect") {
+		return false
+	}
+
+	hasTransportFailure := false
+	var netErr net.Error
+	if errors.As(inner, &netErr) && netErr.Timeout() {
+		hasTransportFailure = true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(inner, &dnsErr) {
+		hasTransportFailure = true
+	}
+	if errors.Is(inner, syscall.ENETUNREACH) || errors.Is(inner, syscall.EHOSTUNREACH) {
+		hasTransportFailure = true
+	}
+	if !hasTransportFailure {
+		for _, marker := range []string{
+			"i/o timeout",
+			"context deadline exceeded",
+			"no such host",
+			"network is unreachable",
+			"no route to host",
+			"connection refused",
+		} {
+			if strings.Contains(lower, marker) {
+				hasTransportFailure = true
+				break
+			}
+		}
+	}
+	if !hasTransportFailure {
+		return false
+	}
+
+	// If any dial tcp endpoint is present, every dialed endpoint must match ref's
+	// exact registry host:port (rejecting conflicting proxy/mirror endpoints).
+	dialMatches := dialTCPPattern.FindAllStringSubmatch(lower, -1)
+	if len(dialMatches) > 0 {
+		for _, m := range dialMatches {
+			dHost := strings.Trim(m[1], "[]")
+			dPort := m[2]
+			if !sameRegistryHost(dHost, targetHost) || dPort != targetPort {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Otherwise, match an explicit DNS lookup failure naming ref's exact host.
+	if dnsErr != nil {
+		return sameRegistryHost(strings.ToLower(dnsErr.Name), targetHost)
+	}
+	lookupMatches := dnsLookupPattern.FindAllStringSubmatch(lower, -1)
+	if len(lookupMatches) > 0 {
+		for _, m := range lookupMatches {
+			if !sameRegistryHost(m[1], targetHost) {
+				return false
+			}
+		}
+		return true
+	}
+
+	return false
+}
+
 // imageSource resolves container and volume images. With the
 // ImageProviderPlugin preview gate on, it asks the image provider plugin first
 // when one is configured, and pulls into the image cache when the plugin
-// declines or fails. With the gate off, it only pulls into the image cache.
+// declines or fails, except when the caller context is already done or
+// PrepareImage reports a transport/DNS failure directly against ref's own
+// registry authority. With the gate off, it only pulls into the image cache.
 type imageSource struct {
 	cache *imagecache.Store
 	// provider is nil when --image-provider-socket is empty.
@@ -103,6 +261,16 @@ func (s imageSource) ensure(ctx context.Context, ref, leaseID string) (*imagecac
 		s.instruments.recordImageProvider(ctx, s.provider.Name(), ateattr.ImageProviderOutcomeSuccess, time.Since(start))
 		return img, nil
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		s.instruments.recordImageProvider(ctx, s.provider.Name(), ateattr.ImageProviderOutcomeError, time.Since(start))
+		return nil, ctxErr
+	}
+	if isSameRegistryTransportFailure(ref, err) {
+		slog.WarnContext(ctx, "Image provider plugin failed reaching target registry; skipping redundant image cache fallback",
+			slog.String("image", ref), slog.String("provider", s.provider.Name()), slog.Any("err", err))
+		s.instruments.recordImageProvider(ctx, s.provider.Name(), ateattr.ImageProviderOutcomeError, time.Since(start))
+		return nil, err
+	}
 	if !errors.Is(err, errProviderDeclined) {
 		slog.WarnContext(ctx, "Image provider plugin failed; pulling into the image cache",
 			slog.String("image", ref), slog.String("provider", s.provider.Name()), slog.Any("err", err))
@@ -118,7 +286,8 @@ func (s imageSource) ensure(ctx context.Context, ref, leaseID string) (*imagecac
 
 // prepare has the provider prepare ref's layers under the lease leaseID. It
 // returns an error wrapping errProviderDeclined if the provider does not
-// serve ref.
+// serve ref, and wraps PrepareImage failures in prepareImageError so ensure
+// can distinguish them from CanProvide errors.
 func (s imageSource) prepare(ctx context.Context, ref, leaseID string) (*imagecache.Image, error) {
 	if s.keychain != nil {
 		ctx = providerclient.WithKeychainContext(ctx, s.keychain)
@@ -141,7 +310,7 @@ func (s imageSource) prepare(ctx context.Context, ref, leaseID string) (*imageca
 		return nil, fmt.Errorf("%w: %w", errProviderDeclined, err)
 	}
 	if err != nil {
-		return nil, err
+		return nil, &prepareImageError{err: err}
 	}
 	img, err := streamedImage(res, leaseID, s.effectiveForm())
 	if err != nil {

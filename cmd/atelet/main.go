@@ -123,7 +123,7 @@ var (
 	imageCredentialProviderBinDir = pflag.String("image-credential-provider-bin-dir", "", "Directory holding the credential provider executables named by --image-credential-provider-config. Required when that flag is set.")
 
 	localhostRegistryReplacement = pflag.String("localhost-registry-replacement", "", "The replacement registry endpoint for localhost and/or loopback IP addresses, useful for local development. for example kind-registry:5000")
-	imageProviderSocket          = pflag.String("image-provider-socket", providerclient.DefaultSocketPath, "Unix socket of the node's image provider plugin. While the socket exists, atelet asks the plugin to prepare each image, and pulls into the image cache when the plugin declines or fails. Empty disables the plugin.")
+	imageProviderSocket          = pflag.String("image-provider-socket", providerclient.DefaultSocketPath, "Unix socket of the node's image provider plugin. While the socket exists, atelet asks the plugin to prepare each image, and pulls into the image cache when the plugin declines or fails, except when the request context is done or PrepareImage fails with a transport/DNS error directly against the target image's registry. Empty disables the plugin.")
 	imageCacheDir                = pflag.String("image-cache-dir", ateletpath.ImageCacheDir, "Directory for the node-local OCI image layer cache. Must be on the volume shared with the worker pods (the cached layers are their overlay lowerdirs), and on a disk sized for both capacity and IOPS: unpack throughput is gated by the volume's IOPS.")
 
 	showVersion  = pflag.Bool("version", false, "Print version and exit.")
